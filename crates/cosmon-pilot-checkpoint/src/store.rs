@@ -64,7 +64,20 @@ impl CheckpointStore {
     /// The directory holding one mission's checkpoints.
     #[must_use]
     pub fn mission_dir(&self, mission: &MissionId) -> PathBuf {
-        self.root.join(mission.as_str())
+        // Mission IDs are case-sensitive even when their filesystem paths
+        // alias (APFS). Keep the common lowercase layout and give an ID with
+        // an uppercase byte its own directory keyed by the exact ID, so two
+        // missions that differ only by case never share a record.
+        if mission
+            .as_str()
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+        {
+            let case_key = cosmon_hash::Hash::of_bytes(mission.as_str().as_bytes());
+            self.root.join(format!("case-{case_key}"))
+        } else {
+            self.root.join(mission.as_str())
+        }
     }
 
     /// The path a checkpoint occupies.
@@ -212,9 +225,15 @@ impl CheckpointStore {
 
         // A failed put must leave no admission. If creation of the admission
         // fails after put, a retry can reuse the verified host blob.
-        bytes
-            .put(body)
-            .map_err(|source| CheckpointError::EvidenceIo { source })?;
+        // The first admission of a digest by this mission does the full write
+        // whether or not the host already holds the bytes; only a repeat by the
+        // same mission may take the verified shortcut.
+        let stored = if existing.is_none() {
+            bytes.put_first(body)
+        } else {
+            bytes.put(body)
+        };
+        stored.map_err(|source| CheckpointError::EvidenceIo { source })?;
         if existing.is_none() {
             write_admission(&dir, &path, &reference).map_err(|source| custody_io(&path, source))?;
         }
@@ -269,20 +288,7 @@ impl CheckpointStore {
     }
 
     fn evidence_dir(&self, mission: &MissionId) -> PathBuf {
-        let dir = self.mission_dir(mission).join("evidence");
-        // Mission IDs are case-sensitive even when their filesystem paths
-        // alias. Keep the common lowercase layout and scope case variants by
-        // the exact ID under the same checkpoint tree.
-        if mission
-            .as_str()
-            .bytes()
-            .any(|byte| byte.is_ascii_uppercase())
-        {
-            let case_key = cosmon_hash::Hash::of_bytes(mission.as_str().as_bytes());
-            dir.join(format!("case-{case_key}"))
-        } else {
-            dir
-        }
+        self.mission_dir(mission).join("evidence")
     }
 
     /// Load one checkpoint by id.
@@ -304,7 +310,9 @@ impl CheckpointStore {
         if !path.exists() {
             return Ok(None);
         }
-        read_record(&path).map(Some)
+        // A record of another mission is not this mission's checkpoint,
+        // whatever path aliasing brought it here.
+        Ok(Some(read_record(&path)?).filter(|record| record.mission_id == *mission))
     }
 
     /// Every checkpoint published for `mission`, oldest first.
@@ -347,7 +355,10 @@ impl CheckpointStore {
             {
                 continue;
             }
-            out.push(read_record(&path)?);
+            let record = read_record(&path)?;
+            if record.mission_id == *mission {
+                out.push(record);
+            }
         }
 
         out.sort_by(|x, y| {
@@ -605,6 +616,44 @@ mod tests {
                 .unwrap()
                 .contains("\"schema\""),
             "loading is not a migration or rewrite"
+        );
+    }
+
+    #[test]
+    fn a_record_of_another_mission_found_under_this_path_is_not_this_missions_checkpoint() {
+        // What a case-insensitive filesystem does when two mission ids alias
+        // one path: the record on disk names a different mission.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(tmp.path());
+        let other =
+            PilotCheckpoint::new("cp-1", "task-20260731-aaaa", "sess-a", 1, at(100)).unwrap();
+        let asked = MissionId::new("task-20260731-bbbb").unwrap();
+        let path = store.path_of(&asked, &other.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+
+        assert_eq!(store.load(&asked, &other.id).unwrap(), None);
+        assert!(store.list(&asked).unwrap().is_empty());
+    }
+
+    #[test]
+    fn missions_differing_only_by_case_keep_separate_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(tmp.path());
+        let lower =
+            PilotCheckpoint::new("cp-1", "task-20260731-b000", "sess-a", 1, at(100)).unwrap();
+        let mut upper =
+            PilotCheckpoint::new("cp-1", "task-20260731-B000", "sess-a", 1, at(100)).unwrap();
+        upper.open_risks.push("other mission".to_owned());
+        store.publish(&lower).unwrap();
+        assert!(store.publish(&upper).unwrap().written);
+        assert_eq!(
+            store.load(&lower.mission_id, &lower.id).unwrap(),
+            Some(lower.clone())
+        );
+        assert_eq!(
+            store.load(&upper.mission_id, &upper.id).unwrap(),
+            Some(upper)
         );
     }
 

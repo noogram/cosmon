@@ -23,12 +23,14 @@ fn a_v2_checkpoint_round_trips_content_addressed_references() {
 
 use cosmon_core::cas::{CasStore, ContentHash};
 use cosmon_filestore::cas::FileCas;
+use cosmon_pilot_checkpoint::MissionId;
 use cosmon_pilot_checkpoint::{
     compare, compare_with_evidence, completeness, CheckpointError, CheckpointStore, Claim,
     DriftClass, EvidenceBytes, EvidenceCompleteness, EvidenceRead, EvidenceRef, EvidenceStatus,
     LegacyEvidenceRef, Scope, Side, Stance, Verdict, CHECKPOINT_SCHEMA_V2, MAX_EVIDENCE_BYTES,
     MAX_MISSION_EVIDENCE_BYTES, MAX_MISSION_EVIDENCE_DIGESTS,
 };
+use sha2::Digest as _;
 use std::io;
 
 fn hash() -> ContentHash {
@@ -619,4 +621,59 @@ fn missions_that_differ_only_in_case_have_independent_admissions() {
             EvidenceRead::Readable(b"abc".to_vec())
         );
     }
+}
+
+/// Which write path each admission took, observed instead of timed.
+struct Recording<'a> {
+    cas: &'a FileCas,
+    calls: std::cell::RefCell<Vec<&'static str>>,
+}
+
+impl EvidenceBytes for Recording<'_> {
+    fn put(&self, bytes: &[u8]) -> io::Result<()> {
+        self.calls.borrow_mut().push("put");
+        EvidenceBytes::put(self.cas, bytes)
+    }
+
+    fn put_first(&self, bytes: &[u8]) -> io::Result<()> {
+        self.calls.borrow_mut().push("put_first");
+        EvidenceBytes::put_first(self.cas, bytes)
+    }
+
+    fn read_bounded(&self, sha256: &ContentHash, limit: u64) -> io::Result<Vec<u8>> {
+        EvidenceBytes::read_bounded(self.cas, sha256, limit)
+    }
+}
+
+/// F2 of the adversarial review: the first admission of a digest by a mission
+/// takes the full write path whether or not the host already holds the bytes,
+/// so a faster answer cannot tell the caller that another mission uploaded
+/// them. Only a repeat inside the same mission may take the shortcut.
+#[test]
+fn the_first_admission_in_a_mission_never_takes_the_already_held_shortcut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(tmp.path());
+    let cas = FileCas::new(tmp.path().join("cas"));
+    let recording = Recording {
+        cas: &cas,
+        calls: std::cell::RefCell::new(Vec::new()),
+    };
+    let body = b"bytes another mission already uploaded";
+    let digest = ContentHash::new(format!("{:x}", sha2::Sha256::digest(body))).unwrap();
+    let mission_a = MissionId::new("task-20261128-aaaa").unwrap();
+    let mission_b = MissionId::new("task-20261128-bbbb").unwrap();
+
+    store
+        .admit_evidence(&mission_a, &digest, body, &recording)
+        .unwrap();
+    // The host now holds the blob. Mission B's first admission must still write.
+    store
+        .admit_evidence(&mission_b, &digest, body, &recording)
+        .unwrap();
+    // A repeat inside mission B is the only case that may verify and return.
+    store
+        .admit_evidence(&mission_b, &digest, body, &recording)
+        .unwrap();
+
+    assert_eq!(*recording.calls.borrow(), ["put_first", "put_first", "put"]);
 }

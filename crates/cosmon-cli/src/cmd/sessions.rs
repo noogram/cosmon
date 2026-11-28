@@ -62,16 +62,18 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use cosmon_core::cas::ContentHash;
 use cosmon_core::id::{MoleculeId, SessionId};
 use cosmon_core::operator_attestation::{GrantChallenge, OperatorGestureVerifier};
 use cosmon_core::pilot_lease::{LeaseDecision, LeaseEpoch, RefusalReason, RequestId};
 use cosmon_core::pilot_message::MessageId;
 use cosmon_core::presence::Presence;
+use cosmon_filestore::cas::FileCas;
 use cosmon_filestore::{FileStore, PresenceStore};
 use cosmon_filestore::{MinisignOperatorVerifier, TAKEOVER_PUBKEY_ENV, TAKEOVER_PUBKEY_REL};
 use cosmon_pilot_checkpoint::{
-    compare, CheckpointStore, Claim, EvidenceCitation, LegacyEvidenceRef, MissionId,
-    PilotCheckpoint, Scope, SessionId as CheckpointSessionId, Stance,
+    compare, CheckpointStore, Claim, EvidenceCitation, EvidenceRead, LegacyEvidenceRef, MissionId,
+    PilotCheckpoint, Scope, SessionId as CheckpointSessionId, Stance, MAX_EVIDENCE_BYTES,
 };
 use cosmon_session_probe::{
     ClaudeProbe, CodexProbe, Cursor, DiscoveryFilter, ProbeRegistry, ProviderSessionRef,
@@ -79,6 +81,7 @@ use cosmon_session_probe::{
 };
 use cosmon_state::{MoleculeFilter, StateStore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::presence;
 use super::Context;
@@ -103,7 +106,7 @@ quota, timeout or heuristic moves them.
 
 The verbs come in the order you meet them: find a session (discover, show),
 take a seat (attach, list, peers), talk (send, inbox), hand over (checkpoint,
-drift, takeover). `hook` wires the routine ones into the agent itself.
+evidence, drift, takeover). `hook` wires the routine ones into the agent itself.
 `lifecycle` accepts content-free observations from a client that already owns
 a Codex app-server connection; cosmon does not open that connection. It
 requires a presence row previously established by attach or a provider hook.
@@ -118,6 +121,13 @@ pilot mailbox: the attachment's mailbox is named by its attachment id, and
 `cs sessions send --to <attachment>` reaches it from the host. A remote send
 is at most 65536 bytes, the remote inbox reads without acknowledging, and
 the remote ack is explicit.
+`cosmon-remote pilot checkpoint publish/show/compare` and
+`pilot evidence put/get` hand over through the same host: a remote checkpoint
+declares `cosmon.checkpoint/v2` and cites evidence only as a SHA-256 and a size
+of bytes already admitted for the mission, so a reader can fetch every one of
+them. `cs sessions evidence put --mission <ID> <FILE>` admits a host file the
+same way and prints that reference; `evidence get` reads it back. Admission is
+per mission, a blob is at most 1048576 bytes, and no verb removes evidence.
 
 Both seats are live sessions of the SAME mission, and only a human signature
 moves the controls between them. For separate molecules — each with its own
@@ -166,6 +176,11 @@ pub enum Sub {
     /// Leave — or read — the note that lets someone else resume this mission.
     #[command(subcommand)]
     Checkpoint(CheckpointSub),
+    /// Admit a host file as evidence of a mission, or read admitted evidence
+    /// back, by SHA-256 — what a checkpoint cites, and what a remote pilot
+    /// can then read.
+    #[command(subcommand)]
+    Evidence(EvidenceSub),
     /// Compare what two sessions concluded — `AGREE`, `FINDING` or
     /// `INCONCLUSIVE`, never a score.
     Drift(DriftArgs),
@@ -465,6 +480,45 @@ pub struct CheckpointPublishArgs {
     pub from_file: Option<PathBuf>,
 }
 
+/// `cs sessions evidence <sub>` — evidence bytes of a mission (collaboration
+/// contract §4, S-EVPUT and S-EVGET).
+#[derive(clap::Subcommand)]
+pub enum EvidenceSub {
+    /// Admit a file of this host as evidence of a mission and print the
+    /// reference `{"sha256", "size"}` a v2 checkpoint cites. The file is read
+    /// here, on the host; at most 1048576 bytes and never empty. Repeating it
+    /// is safe. A mission admits at most 1000 digests and 104857600 bytes, and
+    /// nothing removes them.
+    Put(EvidencePutArgs),
+    /// Write the bytes admitted for a mission under a SHA-256 to `--out`, or
+    /// to stdout. Refuses a digest the mission never admitted, bytes that
+    /// are gone and bytes that no longer match.
+    Get(EvidenceGetArgs),
+}
+
+/// Arguments for `cs sessions evidence put`.
+#[derive(clap::Args)]
+pub struct EvidencePutArgs {
+    /// The mission the evidence is admitted for.
+    #[arg(long, value_name = "MOLECULE_ID")]
+    pub mission: String,
+    /// The file to admit.
+    pub file: std::path::PathBuf,
+}
+
+/// Arguments for `cs sessions evidence get`.
+#[derive(clap::Args)]
+pub struct EvidenceGetArgs {
+    /// The mission the evidence was admitted for.
+    #[arg(long, value_name = "MOLECULE_ID")]
+    pub mission: String,
+    /// 64 lowercase hexadecimal characters.
+    pub sha256: String,
+    /// Write here instead of stdout; the file must not exist.
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<std::path::PathBuf>,
+}
+
 /// Arguments for `cs sessions checkpoint list`.
 #[derive(clap::Args, Default)]
 pub struct CheckpointListArgs {
@@ -661,6 +715,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         Sub::Inbox(a) => run_inbox(ctx, a),
         Sub::Ack(a) => run_ack(ctx, a),
         Sub::Checkpoint(a) => run_checkpoint(ctx, a),
+        Sub::Evidence(a) => run_evidence(ctx, a),
         Sub::Drift(a) => run_drift(ctx, a),
         Sub::Takeover(a) => run_takeover(ctx, a),
         Sub::Launch(a) => super::sessions_launch::run(a),
@@ -1891,6 +1946,107 @@ fn default_checkpoint_id(session: &str, now: DateTime<Utc>) -> String {
         now.format("%Y%m%dT%H%M%S"),
         now.timestamp_subsec_nanos()
     )
+}
+
+/// Read a host file of at most `limit` bytes; one byte more is refused.
+fn read_host_file(path: &std::path::Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|e| anyhow::anyhow!("could not read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(anyhow::anyhow!(
+            "{} is over the {limit}-byte evidence limit",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn evidence_cas(ctx: &Context) -> FileCas {
+    FileCas::new(presence::state_root(ctx).join("cas"))
+}
+
+fn run_evidence(ctx: &Context, sub: &EvidenceSub) -> anyhow::Result<()> {
+    match sub {
+        EvidenceSub::Put(a) => run_evidence_put(ctx, a),
+        EvidenceSub::Get(a) => run_evidence_get(ctx, a),
+    }
+}
+
+/// `cs sessions evidence put` — the host-local counterpart of S-EVPUT. The
+/// path is read by the host, on the host; nothing here takes a path over the
+/// wire.
+fn run_evidence_put(ctx: &Context, args: &EvidencePutArgs) -> anyhow::Result<()> {
+    let mission = MissionId::new(args.mission.clone())?;
+    let bytes = read_host_file(&args.file, MAX_EVIDENCE_BYTES)?;
+    let sha256 = ContentHash::new(format!("{:x}", Sha256::digest(&bytes)))?;
+    let reference =
+        checkpoints(ctx).admit_evidence(&mission, &sha256, &bytes, &evidence_cas(ctx))?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "mission": mission,
+                "sha256": reference.sha256().as_str(),
+                "size": reference.size(),
+            })
+        );
+    } else {
+        println!(
+            "admitted {sha256} ({size} bytes) for {mission}",
+            sha256 = reference.sha256(),
+            size = reference.size(),
+        );
+    }
+    Ok(())
+}
+
+/// `cs sessions evidence get` — the host-local counterpart of S-EVGET.
+fn run_evidence_get(ctx: &Context, args: &EvidenceGetArgs) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mission = MissionId::new(args.mission.clone())?;
+    let sha256 = ContentHash::new(args.sha256.clone())
+        .map_err(|_| anyhow::anyhow!("the digest must be 64 lowercase hexadecimal characters"))?;
+    let bytes = match checkpoints(ctx).read_evidence(&mission, &sha256, &evidence_cas(ctx))? {
+        EvidenceRead::Readable(bytes) => bytes,
+        EvidenceRead::Unknown => {
+            return Err(anyhow::anyhow!(
+                "evidence {sha256} was never admitted for {mission}"
+            ))
+        }
+        EvidenceRead::Missing => {
+            return Err(anyhow::anyhow!(
+                "evidence {sha256} was admitted for {mission} but its bytes are gone"
+            ))
+        }
+        EvidenceRead::Mismatched => {
+            return Err(anyhow::anyhow!(
+                "evidence {sha256} is corrupt: the stored bytes do not match it"
+            ))
+        }
+    };
+    match &args.out {
+        Some(path) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"sha256": sha256.as_str(), "size": bytes.len(), "out": path})
+                );
+            } else {
+                println!("wrote {} bytes to {}", bytes.len(), path.display());
+            }
+        }
+        None => std::io::stdout().write_all(&bytes)?,
+    }
+    Ok(())
 }
 
 fn run_checkpoint(ctx: &Context, sub: &CheckpointSub) -> anyhow::Result<()> {

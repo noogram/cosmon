@@ -207,6 +207,19 @@ pub trait EvidenceBytes {
     /// Returns the underlying custody failure.
     fn put(&self, bytes: &[u8]) -> io::Result<()>;
 
+    /// Store bytes for a mission's first admission of their digest. Success
+    /// means the complete bytes are in custody, and the work done must not
+    /// depend on whether the store already held them, because a faster answer
+    /// would tell the caller that another mission admitted the same bytes.
+    /// The default is [`EvidenceBytes::put`], for stores with no such shortcut.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying custody failure.
+    fn put_first(&self, bytes: &[u8]) -> io::Result<()> {
+        self.put(bytes)
+    }
+
     /// Read at most `limit + 1` bytes at the given address.
     ///
     /// # Errors
@@ -219,6 +232,10 @@ pub trait EvidenceBytes {
 impl EvidenceBytes for FileCas {
     fn put(&self, bytes: &[u8]) -> io::Result<()> {
         CasStore::put(self, bytes).map(drop).map_err(cas_io)
+    }
+
+    fn put_first(&self, bytes: &[u8]) -> io::Result<()> {
+        self.put_replacing(bytes).map(drop).map_err(cas_io)
     }
 
     fn read_bounded(&self, sha256: &ContentHash, limit: u64) -> io::Result<Vec<u8>> {
