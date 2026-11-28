@@ -20,7 +20,7 @@
 //!   (Ctrl-D, or the terminal closing) ends it with the last run's status.
 //!
 //! The terminal handling (line editing with no length limit, bracketed paste)
-//! is the agy driver's, shared through [`crate::agy_pane::feed_messages`].
+//! is the agy driver's, shared through `agy_pane::feed_messages`.
 //! The renderer is display only: usage and status are read from the receipt.
 
 use std::collections::HashMap;
