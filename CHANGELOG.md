@@ -19,6 +19,7 @@ this stage.
 
 ## [Unreleased]
 
+- `cs tackle --adapter dsh [--model <provider>/<model>]` runs a DeepSeek Harness worker under a hidden `cs dsh-pane` driver: one headless `dsh --json` run per turn, the brief first, each line typed into the pane or sent with `cs whisper` resuming the same dsh Session. Raw run events are appended to `dsh-stream.jsonl`, and `cs peek` and `cs pulse --json` show cumulative usage, the latest run's outcome, and quota or rate-limit refusals. `cs tackle` refuses any dsh version but the tested 0.2.3-alpha.3, a model pin without a provider route, and `--harness` (#244).
 - `cs peek` and `cs pulse --json` show OpenCode 2 worker tokens, reported cost, provider/model, and terminal rate-limit or quota refusals (#243).
 - `cs peek` shows agy token usage and quota stops with the provider's reset delay. The existing usage event stream supplies agy totals to `cs pulse` (#241).
 - An agy worker's pane is readable and stays open after the brief: agy runs in its multi-turn print mode under a hidden `cs agy-pane` driver, a line typed into the pane or sent with `cs whisper` is the next turn, and the raw stream is still appended to `agy-stream.jsonl`, so `cs peek` keeps reading usage and quota stops. The pane ends when agy exits, with agy's exit status in the pane and in `agy-exit.code` (#240).
