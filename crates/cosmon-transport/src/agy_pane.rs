@@ -228,7 +228,9 @@ pub struct RenderState {
 /// Longest tool parameter or output excerpt shown on one pane line.
 const EXCERPT_CHARS: usize = 120;
 
-fn excerpt(text: &str) -> String {
+/// The first line of `text`, cut to [`EXCERPT_CHARS`] and marked with `…` when
+/// anything was left out. Shared with the dsh pane renderer.
+pub(crate) fn excerpt(text: &str) -> String {
     let first = text.lines().next().unwrap_or_default().trim();
     let mut out: String = first.chars().take(EXCERPT_CHARS).collect();
     if first.chars().count() > EXCERPT_CHARS || text.trim().lines().nth(1).is_some() {
@@ -384,7 +386,7 @@ pub fn restore_terminal(fd: impl std::os::fd::AsFd, saved: &nix::sys::termios::T
 
 /// Exit status of a finished child, as a shell would report it: the code, or
 /// 128 plus the signal number when a signal ended it.
-fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+pub(crate) fn exit_status_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
@@ -463,7 +465,13 @@ pub fn run(
         let first = user_message_line(&config.prompt);
         let sent = first.is_none_or(|line| stdin.write_all(line.as_bytes()).is_ok());
         if sent {
-            std::thread::spawn(move || feed(input, stdin, echo));
+            std::thread::spawn(move || {
+                // `ChildStdin` is unbuffered: a written message is already agy's.
+                feed_messages(input, echo, |message| {
+                    user_message_line(&message)
+                        .is_none_or(|line| stdin.write_all(line.as_bytes()).is_ok())
+                });
+            });
         }
     }
 
@@ -512,13 +520,16 @@ fn forward(stream: Box<dyn Read + Send>, sink: &Mutex<Sink>) {
     }
 }
 
-/// Forward terminal lines to agy as messages until the terminal closes or the
-/// operator presses Ctrl-D, then close agy's stdin so the session ends after
-/// its current turn.
-fn feed(
+/// Read the terminal until it closes or the operator presses Ctrl-D, and hand
+/// each complete, non-blank message to `deliver`, in order. Stops early when
+/// `deliver` returns `false` (the worker can take no more input).
+///
+/// Shared by the agy driver, which writes each message to agy's open stdin,
+/// and the dsh driver, which queues it as the next run's task.
+pub(crate) fn feed_messages(
     input: impl Read,
-    mut stdin: std::process::ChildStdin,
     mut echo: Option<Box<dyn Write + Send>>,
+    mut deliver: impl FnMut(String) -> bool,
 ) {
     let mut editor = LineEditor::default();
     let mut assembler = MessageAssembler::default();
@@ -547,11 +558,10 @@ fn feed(
             let Some(message) = assembler.push(&line) else {
                 continue;
             };
-            let Some(encoded) = user_message_line(&message) else {
+            if message.trim().is_empty() {
                 continue;
-            };
-            // `ChildStdin` is unbuffered: a written message is already agy's.
-            if stdin.write_all(encoded.as_bytes()).is_err() {
+            }
+            if !deliver(message) {
                 return;
             }
         }

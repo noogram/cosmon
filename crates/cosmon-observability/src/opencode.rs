@@ -26,20 +26,11 @@ impl OpencodeStatus {
         format: impl Fn(u64) -> String,
         separator: &str,
     ) -> String {
-        use std::fmt::Write as _;
-
-        let counters = crate::usage_projection::format_usage_token_columns(usage, format);
-        let mut text = format!(
-            "{counters}{separator}{}",
-            crate::usage_projection::format_api_equivalent(usage.map_or(&[], std::slice::from_ref))
-        );
-        if let Some(model) = &self.model {
-            let _ = write!(text, "{separator}{model}");
-        }
-        if let Some(refusal) = self.refusal {
-            let _ = write!(text, "{separator}{refusal}");
-        }
-        text
+        let words = [
+            self.model.clone(),
+            self.refusal.as_ref().map(ToString::to_string),
+        ];
+        crate::usage_projection::format_receipt_usage(usage, format, separator, words.iter())
     }
 }
 
