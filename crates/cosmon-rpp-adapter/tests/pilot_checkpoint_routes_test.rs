@@ -1065,3 +1065,29 @@ async fn missions_differing_only_by_case_do_not_see_each_others_checkpoints() {
     let (_, own) = fx.request("case-pilot", "GET", &upper("/cp-1"), None).await;
     assert_eq!(own["completeness"], "none_cited");
 }
+
+/// F3 of the adversarial review: the record bound is checked before any
+/// evidence is resolved, so an oversized record that cites references is
+/// refused as too large without hashing a byte of them. The observable
+/// difference is the answer: resolving first would say `evidence_unreadable`.
+#[tokio::test]
+async fn an_oversized_record_is_refused_before_its_evidence_is_resolved() {
+    let fx = fixture(&["laptop"], &[], &[]).await;
+    let (digest, size) = reference(b"never admitted");
+    let mut big = body("cp-big-cited", &[(&digest, size)]);
+    big["open_risks"] = json!(["x".repeat(300_000)]);
+    let before = fx.snapshot();
+    let (status, refused) = fx.publish("laptop", big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{refused}");
+    assert_eq!(refused["error"], "payload_too_large");
+    assert_eq!(fx.snapshot(), before);
+}
+
+#[tokio::test]
+async fn a_record_just_under_the_262144_byte_bound_is_accepted() {
+    let fx = fixture(&["laptop"], &[], &[]).await;
+    let mut near = body("cp-near", &[]);
+    near["open_risks"] = json!(["x".repeat(262_144 - 1_000)]);
+    let (status, published) = fx.publish("laptop", near).await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+}

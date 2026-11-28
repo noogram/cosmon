@@ -31,7 +31,8 @@ use cosmon_filestore::cas::FileCas;
 use cosmon_pilot_checkpoint::{
     compare_with_evidence, CheckpointError, CheckpointId, CheckpointStore, Claim, EvidenceCitation,
     EvidenceCompleteness, EvidenceRead, EvidenceResolution, EvidenceStatus, MissionId,
-    PilotCheckpoint, Scope, CHECKPOINT_SCHEMA_V2, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_REFS,
+    PilotCheckpoint, Scope, CHECKPOINT_SCHEMA_V2, MAX_CHECKPOINT_BYTES, MAX_EVIDENCE_BYTES,
+    MAX_EVIDENCE_REFS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -264,6 +265,13 @@ pub(crate) async fn publish(
         return Err(invalid());
     }
     if checkpoint.all_evidence().count() > MAX_EVIDENCE_REFS {
+        return Err(too_large());
+    }
+    // The record bound is the store's own measure (the pretty-printed record).
+    // Check it before resolving, so a record that will be refused as too large
+    // costs no hashing of the evidence it cites.
+    let record_bytes = serde_json::to_vec_pretty(&checkpoint).map_err(|_| corrupt())?;
+    if record_bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
         return Err(too_large());
     }
 
