@@ -4466,25 +4466,8 @@ fn age_since(ts: DateTime<Utc>) -> String {
     }
 }
 
-/// Fold every session + molecule in `snap` into at most one row per
-/// molecule id.
-///
-/// The runtime-vs-cognition split means a
-/// single macro-molecule may be bound to two tmux sessions — one for the
-/// resident runtime, one for the cognitive worker. Before this pass the
-/// TUI rendered each session as its own row, so a pair showed up as two
-/// identical-looking entries and operators lost track of the bijection
-/// "one molecule ≡ one line". This function does the fusion:
-///
-/// 1. Build a base row from each session (preferring cognition over
-///    runtime when both are present).
-/// 2. Merge energy totals across every worker tied to the same mol id.
-/// 3. Compose [`RowView::role_glyphs`] so the operator still sees both
-///    roles at a glance via the 🎛️ / 🧠 markers.
-/// 4. Emit orphaned / pending / frozen molecules as standalone rows the
-///    same way the session loop would.
 /// The energy cell of a peek row: counters, API valuation and, for a worker
-/// whose usage comes from its own receipt (agy, OpenCode, dsh), the adapter's
+/// whose usage comes from its own receipt (agy, `OpenCode`, dsh), the adapter's
 /// status words, one per line. A measured zero prints `0`; an unknown count
 /// prints `-`.
 fn energy_cell(r: &RowView) -> String {
@@ -4538,6 +4521,23 @@ fn energy_cell(r: &RowView) -> String {
     )
 }
 
+/// Fold every session + molecule in `snap` into at most one row per
+/// molecule id.
+///
+/// The runtime-vs-cognition split means a
+/// single macro-molecule may be bound to two tmux sessions — one for the
+/// resident runtime, one for the cognitive worker. Before this pass the
+/// TUI rendered each session as its own row, so a pair showed up as two
+/// identical-looking entries and operators lost track of the bijection
+/// "one molecule ≡ one line". This function does the fusion:
+///
+/// 1. Build a base row from each session (preferring cognition over
+///    runtime when both are present).
+/// 2. Merge energy totals across every worker tied to the same mol id.
+/// 3. Compose [`RowView::role_glyphs`] so the operator still sees both
+///    roles at a glance via the 🎛️ / 🧠 markers.
+/// 4. Emit orphaned / pending / frozen molecules as standalone rows the
+///    same way the session loop would.
 pub(crate) fn snapshot_to_rows(snap: &FleetSnapshot) -> Vec<RowView> {
     use std::collections::HashMap;
 
