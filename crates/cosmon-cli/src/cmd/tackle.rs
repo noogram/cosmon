@@ -16279,6 +16279,7 @@ needs = ["answer"]
             "claude".into(),
             "aider".into(),
             "codex".into(),
+            "dsh".into(),
             "openai".into(),
             "anthropic".into(),
         ];
@@ -16293,6 +16294,10 @@ needs = ["answer"]
         assert!(
             adapter_uses_tmux(&v("codex")),
             "codex is tmux-backed per delib-20260518-5178 §D4"
+        );
+        assert!(
+            adapter_uses_tmux(&v("dsh")),
+            "dsh runs in a pane under cs dsh-pane (#244)"
         );
         assert!(
             !adapter_uses_tmux(&v("openai")),

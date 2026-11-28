@@ -667,3 +667,52 @@ fn tackle_refuses_harness_settings_and_a_model_without_a_provider() {
     );
     assert_eq!(runs(&record), 0, "no dsh run started");
 }
+
+/// `[adapters.dsh]`: a non-empty `extra_args` replaces the default permission
+/// words on every run, and a `base_url` is refused before any pane exists.
+#[test]
+fn adapters_dsh_config_replaces_permissions_and_refuses_a_gateway() {
+    let Some(rig) = TmuxRig::new() else { return };
+    let record = rig.root.path().join("record");
+    fake_dsh(&rig.bins, &record);
+    let config = rig.root.path().join(".cosmon/config.toml");
+    let base = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "{base}[adapters.dsh]\nextra_args = [\"--permission-mode\", \"workspace-write\"]\n"
+        ),
+    )
+    .unwrap();
+    let id = rig.nucleate();
+    rig.cs(&["tackle", &id, "--adapter", "dsh", "--name", "dsh-perm"]);
+    assert!(wait_for(Duration::from_secs(60), || runs(&record) == 1));
+    assert_eq!(
+        argv(&record, 1),
+        [
+            "--profile",
+            "headless",
+            "--json",
+            "--permission-mode",
+            "workspace-write",
+            "-"
+        ]
+    );
+
+    fs::write(
+        &config,
+        format!(
+            "{base}[adapters.dsh]\nbase_url = \"https://gateway.example\"\napi_key_env = \"K\"\n"
+        ),
+    )
+    .unwrap();
+    let id = rig.nucleate();
+    let out = rig.cs_output(&["tackle", &id, "--adapter", "dsh", "--name", "dsh-gw"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[adapters.dsh].base_url is not supported"),
+        "{stderr}"
+    );
+    assert_eq!(runs(&record), 1, "the refused dispatch started no dsh run");
+}
