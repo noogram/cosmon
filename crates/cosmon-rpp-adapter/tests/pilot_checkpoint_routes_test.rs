@@ -985,3 +985,41 @@ async fn another_mission_in_the_path_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(fx.snapshot(), before);
 }
+
+#[tokio::test]
+async fn a_record_over_262144_bytes_is_refused_as_too_large_and_writes_nothing() {
+    let fx = fixture(&["laptop"], &[], &[]).await;
+    let before = fx.snapshot();
+    let mut big = body("cp-big", &[]);
+    big["open_risks"] = json!(["x".repeat(300_000)]);
+    let (status, refused) = fx.publish("laptop", big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{refused}");
+    assert_eq!(refused["error"], "payload_too_large");
+    assert_eq!(fx.snapshot(), before);
+}
+
+#[tokio::test]
+async fn concurrent_publications_of_one_id_with_different_content_leave_one_winner() {
+    let fx = fixture(&["laptop"], &[], &[]).await;
+    let variant = |n: u8| {
+        let mut candidate = body("cp-race", &[]);
+        candidate["open_risks"] = json!([format!("variant {n}")]);
+        candidate
+    };
+    let (a, b, c, d) = tokio::join!(
+        fx.publish("laptop", variant(0)),
+        fx.publish("laptop", variant(1)),
+        fx.publish("laptop", variant(2)),
+        fx.publish("laptop", variant(3)),
+    );
+    let results = [a, b, c, d];
+    let created = results
+        .iter()
+        .filter(|(status, body)| *status == StatusCode::OK && body["duplicate"] == false)
+        .count();
+    assert_eq!(created, 1, "{results:?}");
+    for (status, body) in results.iter().filter(|(s, _)| *s != StatusCode::OK) {
+        assert_eq!(*status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "key_collision");
+    }
+}
