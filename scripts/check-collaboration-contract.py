@@ -15,6 +15,7 @@ Exit:  0 when the contract is complete, 1 with one line per finding otherwise.
 import argparse
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,11 +35,10 @@ CUSTODY_COLUMNS = ["Writer", "Record class", "Location"]
 EFFECTS = {"read-only", "observation-write", "advisory-write"}
 RETRIES = {"idempotent-key", "idempotent-ack", "safe-repeat", "bounded-redelivery"}
 PHASES = {"W4", "W7"}
-# Routes mounted so far, by the phase their row must declare. W4 shipped the
+# Delivered routes, by the phase their row must declare. W4 shipped the
 # five work routes; W7a (issue #212) ships the four presence routes, W7b the
 # three mailbox routes and W7c the three checkpoint and two evidence routes.
-# Every other session route stays proposed until its own W7 increment updates
-# this exact exposure set.
+# W7d closes this exposure set. Takeover remains refused.
 SHIPPED_ROUTES = {
     "W4": {
         "GET /v1/work/{owner}",
@@ -104,11 +104,16 @@ def empty(value):
 
 
 def mounted_routes(surface_path):
-    mounted = set()
+    mounted = Counter()
     for line in surface_path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("#") or "|" not in line:
+        fields = cells(line)
+        if line.startswith("#") or len(fields) < 6:
             continue
-        mounted.add(line.split("|")[0].strip())
+        route, exposure = fields[0], fields[5]
+        if exposure == "withdrawn":
+            mounted.pop(route, None)
+        else:
+            mounted[route] += 1
     return mounted
 
 
@@ -142,8 +147,8 @@ def check(spec_text, surface_path):
             if empty(value):
                 findings.append(f"custody table: {row[0] or '?'} has empty {name}")
 
-    mounted = mounted_routes(surface_path) if surface_path.exists() else set()
-    seen_ids, seen_routes = set(), set()
+    mounted = mounted_routes(surface_path) if surface_path.exists() else Counter()
+    seen_ids, seen_routes, declared_w7 = set(), set(), set()
     routes = rows_of(ROUTE_COLUMNS, "route table")
     if not routes and find(all_tables, ROUTE_COLUMNS):
         findings.append("route table has no rows")
@@ -162,6 +167,8 @@ def check(spec_text, surface_path):
             if rec["Route"] in seen_routes:
                 findings.append(f"route {rid}: duplicate route {rec['Route']}")
             seen_routes.add(rec["Route"])
+            if rec["Phase"] == "W7":
+                declared_w7.add(rec["Route"])
             shipped = rec["Route"] in SHIPPED_ROUTES.get(rec["Phase"], set())
             if rec["Route"] in mounted and not shipped:
                 findings.append(f"route {rid}: {rec['Route']} is already mounted; "
@@ -188,6 +195,18 @@ def check(spec_text, surface_path):
         if not empty(rec["Phase"]) and rec["Phase"] not in PHASES:
             findings.append(f"route {rid}: Phase {rec['Phase']!r} not in {sorted(PHASES)}")
 
+    for route in sorted(SHIPPED_ROUTES["W7"] - declared_w7):
+        findings.append(f"missing W7 declaration: {route}")
+    for route in sorted(declared_w7 - SHIPPED_ROUTES["W7"]):
+        findings.append(f"unexpected W7 declaration: {route}")
+    for route, count in sorted(mounted.items()):
+        path = route.partition(" ")[2]
+        if path == "/v1/pilot" or path.startswith("/v1/pilot/"):
+            if route not in SHIPPED_ROUTES["W7"]:
+                findings.append(f"unexpected pilot route: {route}")
+            elif count > 1:
+                findings.append(f"duplicate live W7 route: {route}")
+
     refused = rows_of(REFUSED_COLUMNS, "refused-operations table")
     for row in refused:
         rec = dict(zip(REFUSED_COLUMNS, row))
@@ -196,6 +215,8 @@ def check(spec_text, surface_path):
                 findings.append(f"refused {rec['ID'] or '?'}: empty {name}")
         if rec["Disposition"] != "refused":
             findings.append(f"refused {rec['ID']}: Disposition must be 'refused'")
+    if sum(row[0] == "X-TAKEOVER" for row in refused) != 1:
+        findings.append("missing X-TAKEOVER refusal or duplicate refusal row")
     named = " ".join(r[1].lower() for r in refused)
     for keyword in REQUIRED_REFUSALS:
         if refused and keyword not in named:
