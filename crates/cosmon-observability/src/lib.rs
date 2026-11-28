@@ -35,6 +35,7 @@
 pub mod account_usage;
 pub mod aggregate;
 pub mod agy;
+pub mod dsh;
 pub mod event;
 pub mod fixture;
 pub mod molecule;

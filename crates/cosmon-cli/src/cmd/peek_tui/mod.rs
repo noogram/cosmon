@@ -271,6 +271,7 @@ pub(crate) struct RowView {
     pub(crate) usage: Vec<cosmon_core::usage::UsageRecord>,
     pub(crate) agy_receipt: Option<cosmon_observability::agy::AgyReceipt>,
     pub(crate) opencode: Option<cosmon_observability::opencode::OpencodeStatus>,
+    pub(crate) dsh: Option<cosmon_observability::dsh::DshStatus>,
     pub(crate) context_window: Option<u64>,
     pub(crate) latest_turn_input_tokens: Option<u64>,
     pub(crate) session: Option<String>,
@@ -3452,20 +3453,23 @@ impl App {
                 let (whisper_glyph_s, whisper_style) = whisper_token(r.whisper_fresh);
                 let energy = r.agy_receipt.as_ref().map_or_else(
                     || {
+                        let humanize = |n| {
+                            if n == 0 {
+                                "0".to_owned()
+                            } else {
+                                humanize_tokens(n)
+                            }
+                        };
                         if let Some(status) = &r.opencode {
                             return format!(
                                 "     · {}",
-                                status.format_usage(
-                                    r.usage.first(),
-                                    |n| {
-                                        if n == 0 {
-                                            "0".to_owned()
-                                        } else {
-                                            humanize_tokens(n)
-                                        }
-                                    },
-                                    "\n",
-                                )
+                                status.format_usage(r.usage.first(), humanize, "\n")
+                            );
+                        }
+                        if let Some(status) = &r.dsh {
+                            return format!(
+                                "     · {}",
+                                status.format_usage(r.usage.first(), humanize, "\n")
                             );
                         }
                         format_energy(
@@ -4560,17 +4564,20 @@ pub(crate) fn snapshot_to_rows(snap: &FleetSnapshot) -> Vec<RowView> {
 
     let receipt_workers: HashMap<_, _> = snap
         .workers()
-        .filter(|w| w.energy.agy_receipt.is_some() || w.energy.opencode.is_some())
+        .filter(|w| {
+            w.energy.agy_receipt.is_some() || w.energy.opencode.is_some() || w.energy.dsh.is_some()
+        })
         .filter_map(|w| w.molecule_id.as_deref().map(|id| (id, &w.energy)))
         .collect();
     for m in snap.molecules() {
         let id = m.id.to_string();
         let receipt_energy = receipt_workers.get(id.as_str());
         if let Some(row) = by_mol.get_mut(&id) {
-            if row.agy_receipt.is_none() && row.opencode.is_none() {
+            if row.agy_receipt.is_none() && row.opencode.is_none() && row.dsh.is_none() {
                 if let Some(energy) = receipt_energy {
                     row.agy_receipt.clone_from(&energy.agy_receipt);
                     row.opencode.clone_from(&energy.opencode);
+                    row.dsh.clone_from(&energy.dsh);
                     row.usage.extend(energy.usage.clone());
                 }
             }
@@ -4606,6 +4613,7 @@ pub(crate) fn snapshot_to_rows(snap: &FleetSnapshot) -> Vec<RowView> {
                     .collect(),
                 agy_receipt: receipt_energy.and_then(|energy| energy.agy_receipt.clone()),
                 opencode: receipt_energy.and_then(|energy| energy.opencode.clone()),
+                dsh: receipt_energy.and_then(|energy| energy.dsh.clone()),
                 context_window: None,
                 latest_turn_input_tokens: None,
                 session: None,
@@ -4668,6 +4676,9 @@ fn merge_row(
     existing.usage.extend(fresh.usage);
     if existing.opencode.is_none() {
         existing.opencode = fresh.opencode;
+    }
+    if existing.dsh.is_none() {
+        existing.dsh = fresh.dsh;
     }
     if existing.agy_receipt.is_none() {
         existing.agy_receipt = fresh.agy_receipt;
@@ -4819,6 +4830,7 @@ fn row_view_from(
         usage: energy.usage.into_iter().collect(),
         agy_receipt: energy.agy_receipt,
         opencode: energy.opencode,
+        dsh: energy.dsh,
         context_window: energy.context_window,
         latest_turn_input_tokens: energy.latest_turn_input_tokens,
         session: Some(s.name.clone()),
@@ -5303,6 +5315,7 @@ fn populate_snapshot(
                     usage: e.usage.clone(),
                     agy_receipt: e.agy_receipt.clone(),
                     opencode: e.opencode.clone(),
+                    dsh: e.dsh.clone(),
                     context_window: e.context_window,
                     latest_turn_input_tokens: e.latest_turn_input_tokens,
                 }
@@ -6247,6 +6260,7 @@ mod tests {
             usage: Vec::new(),
             agy_receipt: None,
             opencode: None,
+            dsh: None,
             context_window: None,
             latest_turn_input_tokens: None,
             session: None,
@@ -6855,6 +6869,7 @@ mod tests {
                 usage: None,
                 agy_receipt: None,
                 opencode: None,
+                dsh: None,
                 context_window: None,
                 latest_turn_input_tokens: None,
             },
@@ -6996,6 +7011,7 @@ mod tests {
                     usage: None,
                     agy_receipt: None,
                     opencode: None,
+                    dsh: None,
                     context_window: Some(1_000_000),
                     latest_turn_input_tokens: None,
                 },
@@ -7017,6 +7033,7 @@ mod tests {
                     usage: None,
                     agy_receipt: None,
                     opencode: None,
+                    dsh: None,
                     context_window: Some(1_000_000),
                     latest_turn_input_tokens: None,
                 },

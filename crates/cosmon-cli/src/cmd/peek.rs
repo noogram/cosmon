@@ -37,6 +37,7 @@ use cosmon_core::run_state::GhostKind;
 use cosmon_filestore::FileStore;
 use cosmon_observability::account_usage::AccountWindow;
 use cosmon_observability::agy::{AgyReceipt, AgyTokenCounts};
+use cosmon_observability::dsh::{DshRefusal, DshStatus};
 use cosmon_observability::opencode::{OpencodeRefusalKind, OpencodeStatus};
 use cosmon_state::{MoleculeFilter, StateStore};
 use cosmon_transport::TmuxBackend;
@@ -768,6 +769,9 @@ struct PeekMoleculeJson {
     /// `OpenCode`'s observed provider/model and any terminal refusal.
     #[serde(skip_serializing_if = "Option::is_none")]
     opencode: Option<OpencodeStatus>,
+    /// A `dsh` worker's latest outcome and any provider refusal (#244).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsh: Option<DshStatus>,
     /// Provider quota evidence for a stopped worker.
     #[serde(skip_serializing_if = "Option::is_none")]
     ghost: Option<GhostKind>,
@@ -1005,6 +1009,10 @@ fn snapshot_to_json(
                 .as_ref()
                 .and_then(|status| status.refusal)
                 .is_some_and(|refusal| refusal.kind == OpencodeRefusalKind::QuotaExhausted);
+            let dsh_quota = row
+                .dsh
+                .as_ref()
+                .is_some_and(|status| status.refusal == Some(DshRefusal::QuotaExhausted));
             Some(PeekMoleculeJson {
                 id: row.mol_id.clone(),
                 project: row.project.clone(),
@@ -1016,7 +1024,9 @@ fn snapshot_to_json(
                 usage: row.usage,
                 agy_usage: row.agy_receipt.as_ref().and_then(|receipt| receipt.usage),
                 opencode: row.opencode,
-                ghost: (quota.is_some() || opencode_quota).then_some(GhostKind::QuotaExhausted),
+                dsh: row.dsh,
+                ghost: (quota.is_some() || opencode_quota || dsh_quota)
+                    .then_some(GhostKind::QuotaExhausted),
                 quota_reset_delay: quota.and_then(|stop| stop.reset_delay.clone()),
             })
         })
@@ -1089,7 +1099,7 @@ fn run_canonical_snapshot(ctx: &Context, args: &Args) -> anyhow::Result<()> {
 struct ReceiptWatch {
     fold: crate::energy_probe::JournalFold,
     previous: HashMap<MoleculeId, AgyReceipt>,
-    previous_opencode: HashMap<MoleculeId, String>,
+    previous_status_line: HashMap<MoleculeId, String>,
 }
 
 impl ReceiptWatch {
@@ -1097,7 +1107,7 @@ impl ReceiptWatch {
         Self {
             fold: crate::energy_probe::JournalFold::new(state_dir),
             previous: HashMap::new(),
-            previous_opencode: HashMap::new(),
+            previous_status_line: HashMap::new(),
         }
     }
 
@@ -1111,7 +1121,7 @@ impl ReceiptWatch {
     ) -> std::io::Result<()> {
         self.fold.catch_up();
         let mut current = HashMap::new();
-        let mut current_opencode = HashMap::new();
+        let mut current_status_line = HashMap::new();
         let adapters: BTreeMap<_, _> = self.fold.last_adapters().into_iter().collect();
         for (id, adapter) in adapters {
             let Some(row) = snapshot
@@ -1121,19 +1131,27 @@ impl ReceiptWatch {
             else {
                 continue;
             };
-            if adapter == "opencode" {
+            if adapter == "opencode" || adapter == "dsh" {
                 if let Some(worker) = &row.assigned_worker {
-                    let energy =
-                        crate::energy_probe::read_opencode_worker_energy(state_dir, &id, worker);
-                    let status = energy.opencode.unwrap_or_default();
-                    let line =
-                        status.format_usage(energy.usage.as_ref(), |count| count.to_string(), "  ");
-                    if self.previous_opencode.get(&id) != Some(&line) {
+                    let count = |count: u64| count.to_string();
+                    let line = if adapter == "dsh" {
+                        let energy =
+                            crate::energy_probe::read_dsh_worker_energy(state_dir, &id, worker);
+                        let status = energy.dsh.unwrap_or_default();
+                        status.format_usage(energy.usage.as_ref(), count, "  ")
+                    } else {
+                        let energy = crate::energy_probe::read_opencode_worker_energy(
+                            state_dir, &id, worker,
+                        );
+                        let status = energy.opencode.unwrap_or_default();
+                        status.format_usage(energy.usage.as_ref(), count, "  ")
+                    };
+                    if self.previous_status_line.get(&id) != Some(&line) {
                         clear_line(stdout, tty)?;
-                        writeln!(stdout, "~ {id} opencode IN/CACHED/OUT/RSN {line}")?;
+                        writeln!(stdout, "~ {id} {adapter} IN/CACHED/OUT/RSN {line}")?;
                         stdout.flush()?;
                     }
-                    current_opencode.insert(id, line);
+                    current_status_line.insert(id, line);
                 }
                 continue;
             }
@@ -1157,7 +1175,7 @@ impl ReceiptWatch {
             current.insert(id, receipt);
         }
         self.previous = current;
-        self.previous_opencode = current_opencode;
+        self.previous_status_line = current_status_line;
         Ok(())
     }
 }
@@ -1394,7 +1412,7 @@ fn emit_energy_ticks(
         last_energy.insert(wid_s.clone(), usage.clone());
 
         let _ = cosmon_state::event_log::emit_one(events_path, event, None);
-        if e.agy_receipt.is_some() || e.opencode.is_some() {
+        if e.agy_receipt.is_some() || e.opencode.is_some() || e.dsh.is_some() {
             continue;
         }
 

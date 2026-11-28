@@ -97,6 +97,9 @@ pub struct EnergyBudget {
     /// Model and terminal refusal observed in an `OpenCode` worker session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<crate::opencode::OpencodeStatus>,
+    /// Final status and provider refusal read from a `dsh` worker's receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh: Option<crate::dsh::DshStatus>,
     /// Context window size, if known.
     pub context_window: Option<u64>,
     /// Input tokens in the latest turn, including cached input.
@@ -155,6 +158,7 @@ impl EnergyBudget {
             usage: None,
             agy_receipt: None,
             opencode: None,
+            dsh: None,
             context_window: None,
             latest_turn_input_tokens: log.turns.last().and_then(|turn| {
                 turn.input_tokens
@@ -302,6 +306,7 @@ mod tests {
             usage: None,
             agy_receipt: None,
             opencode: None,
+            dsh: None,
             context_window: Some(200_000),
             latest_turn_input_tokens: None,
         };
