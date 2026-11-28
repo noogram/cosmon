@@ -19,6 +19,7 @@ this stage.
 
 ## [Unreleased]
 
+- W7d closes the pilot collaboration surface audit (#212). The server refuses remote takeover requests and reads without writing state, and two-machine acceptance and off-host restore verification remain in W8.
 - `cosmon-remote pilot checkpoint publish|show|compare` and `pilot evidence put|get` reach five new RPP routes under `/v1/pilot/{mission}/checkpoints` and `/v1/pilot/{mission}/evidence/{sha256}` (#212 W7c). A remote checkpoint declares `cosmon.checkpoint/v2` and cites evidence only as `{sha256, size}` of bytes already uploaded for the mission; publication is refused, and writes nothing, unless every cited reference is readable. Reads resolve each reference at the time of the read (`readable`, `unknown`, `missing`, `mismatched`, `unresolvable`) and never store completeness; a store failure is `custody_unavailable`, never a status. Evidence is admitted per mission, up to 1000 digests and 104857600 bytes (`evidence_limit`), at most 1048576 bytes a blob, and no route removes it. The comparison requires `against` and never reports AGREE over an incomplete side. New code `unknown_checkpoint` (404).
 - `cs sessions evidence put --mission <ID> <FILE>` admits a host file as evidence of a mission and prints the `{sha256, size}` a v2 checkpoint cites; `evidence get` reads it back. `cs sessions checkpoint publish` and `drift` are unchanged.
 

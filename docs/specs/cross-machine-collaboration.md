@@ -19,8 +19,9 @@ and S-PEERS the same way, and W7b the three mailbox routes S-SEND, S-PULL and
 S-ACK, and W7c the three checkpoint routes S-CKPUT, S-CKGET and S-CKCMP with
 the two evidence routes S-EVPUT and S-EVGET (the 2026-11-21 W7c amendment
 settles their contract, the 2026-11-28 amendment records the implementation).
-The contract checker requires the shipped W4, W7a, W7b and W7c routes and
-continues to refuse other mounted collaboration routes.
+W7d closes W7 by checking the takeover refusal and auditing the delivered
+surface. The contract checker requires the twelve W7 routes exactly once in
+the live surface canon and rejects any other mounted pilot route.
 
 ## 1. Decisions
 
@@ -301,8 +302,10 @@ authority transfer (the host-local lease ledger, reached by no route here).
 
 ## 5. Operations that are refused
 
-Refusal is a stable typed error and a documented absence from the route table.
-It is part of the contract: adding any of these needs an amendment here first.
+These operations are outside the route table in §4. A mounted route that
+refuses a request uses the typed errors in §6. The former takeover paths are
+unmounted and return the router's empty HTTP 404 (X-TAKEOVER). Adding any
+operation below needs an amendment here first.
 
 | ID | Operation | Disposition | Reason |
 |---|---|---|---|
@@ -406,8 +409,8 @@ harvest grants remain mandatory.
 | 3 | W4 | Work routes W-LIST … W-ACK, remote client commands, canon, OpenAPI, help and parity updates | Session routes |
 | 4 | W5 | Portable presence, pilot mailbox acknowledgment and checkpoint custody on the local side: `cs presence detach`, `cs sessions ack`, `cs sessions checkpoint publish\|show\|list`, `cs sessions drift` (done 2026-11-17, see §11) | Lease fencing; evidence-reference resolution |
 | 5 | W6 | Nothing: not shipped, by decision of 2026-11-17 (see §8 and §11) | Fencing of every covered effect; control handover |
-| 6 | W7 | Session routes S-ATTACH … S-CKCMP, the evidence routes S-EVPUT and S-EVGET, and client commands, in four serialized increments. W7a, the presence routes S-ATTACH, S-BEAT, S-DETACH, S-PEERS and `cosmon-remote pilot`, is delivered (2026-11-20, see §11). W7b, the mailbox routes S-SEND, S-PULL, S-ACK and `cosmon-remote pilot send\|inbox\|ack`, is delivered (2026-11-21, see §11). W7c, the checkpoint routes S-CKPUT, S-CKGET, S-CKCMP, the evidence routes S-EVPUT and S-EVGET and `cosmon-remote pilot checkpoint\|evidence`, with the host-local `cs sessions evidence put\|get`, is delivered (2026-11-28, see §11). W7d is not delivered | Remote signing; takeover routes |
-| 7 | W8 | Two-machine acceptance evidence and the off-host restore check, which resolves every evidence reference of every stored checkpoint on the restored host | New features |
+| 6 | W7 | Delivered in four serialized increments (see §11). W7a delivers the presence routes S-ATTACH, S-BEAT, S-DETACH and S-PEERS with `cosmon-remote pilot`. W7b delivers the mailbox routes S-SEND, S-PULL and S-ACK with `cosmon-remote pilot send\|inbox\|ack`. W7c delivers the checkpoint routes S-CKPUT, S-CKGET and S-CKCMP and the evidence routes S-EVPUT and S-EVGET with `cosmon-remote pilot checkpoint\|evidence` and host-local `cs sessions evidence put\|get`. W7d verifies X-TAKEOVER and the lifecycle authority boundary through the built server and reconciles the surface canon, OpenAPI, parity documentation, contract checker and client help with the twelve routes above | Remote signing; takeover routes |
+| 7 | W8 (remaining) | Two-machine acceptance evidence and the off-host restore check, which resolves every evidence reference of every stored checkpoint on the restored host | New features |
 
 W4 is the work-only release boundary. Units that share exports, route
 registration, the surface canon, specs or parity documents are serialized in
@@ -627,6 +630,18 @@ holds the mission, the digest, the size, the admitting attachment or session and
 server time, but the record holds only the digest and the size (the mission
 is its directory); recording the admitting attachment and the time is a
 change of the record that the operator has not decided.
+
+**2026-11-29 amendment (W7d closure).** W7 delivers remote presence, advisory
+pilot messages and acknowledgments, checkpoint publication, reads and
+comparison, and digest-bound evidence exchange for a bound pilot on one
+authoritative host. The four presence, three mailbox, three checkpoint and two
+evidence routes are the full pilot surface. W7d checks that the former
+S-TKREQ and S-TKGET paths return HTTP 404 and write nothing (X-TAKEOVER).
+W6 was not built by the decision of 2026-11-17. Signing and applying grants
+stay host-local (O4), and collaboration scopes confer no lifecycle authority
+(O8). Compatibility between machines is unclaimed until W8 runs on both
+supported machines (O7). W8 also checks off-host restore and evidence
+resolution on the restored host (§9–10).
 
 **Amendments**, recorded in the ADRs themselves:
 
