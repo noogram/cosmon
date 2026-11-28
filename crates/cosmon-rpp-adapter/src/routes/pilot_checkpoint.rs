@@ -109,7 +109,6 @@ fn store_error(error: &CheckpointError) -> ApiError {
             too_large()
         }
         CheckpointError::AlreadyPublished { .. } => api(StatusCode::CONFLICT, "key_collision"),
-        CheckpointError::Malformed { .. } => corrupt(),
         CheckpointError::Io { source, .. } | CheckpointError::EvidenceIo { source } => {
             if source.kind() == ErrorKind::InvalidData {
                 corrupt()
@@ -248,7 +247,7 @@ pub(crate) async fn publish(
         Utc::now(),
     )
     .map_err(|_| invalid())?;
-    checkpoint.schema = CHECKPOINT_SCHEMA_V2.to_owned();
+    CHECKPOINT_SCHEMA_V2.clone_into(&mut checkpoint.schema);
     checkpoint.scope = body.scope;
     checkpoint.current_hypotheses = body.current_hypotheses;
     checkpoint.evidence_refs = body.evidence_refs;
