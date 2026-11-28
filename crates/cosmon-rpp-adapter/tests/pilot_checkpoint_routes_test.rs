@@ -1091,3 +1091,36 @@ async fn a_record_just_under_the_262144_byte_bound_is_accepted() {
     let (status, published) = fx.publish("laptop", near).await;
     assert_eq!(status, StatusCode::OK, "{published}");
 }
+
+/// The bound is inclusive: the largest accepted record is exactly 262144
+/// bytes on disk and one more byte is refused. The server stamps the time, so
+/// the padding that reaches the bound is searched, not computed.
+#[tokio::test]
+async fn the_record_bound_is_inclusive_at_exactly_262144_bytes() {
+    let fx = fixture(&["laptop"], &[], &[]).await;
+    let attempt = |n: usize, pad: usize| {
+        let mut candidate = body(&format!("cp-bound-{n}"), &[]);
+        candidate["open_risks"] = json!(["x".repeat(pad)]);
+        candidate
+    };
+    let (mut accepted, mut refused) = (200_000usize, 300_000usize);
+    let mut n = 0;
+    while refused - accepted > 1 {
+        let pad = usize::midpoint(accepted, refused);
+        n += 1;
+        let (status, answer) = fx.publish("laptop", attempt(n, pad)).await;
+        match status {
+            StatusCode::OK => accepted = pad,
+            StatusCode::PAYLOAD_TOO_LARGE => refused = pad,
+            other => panic!("unexpected {other}: {answer}"),
+        }
+    }
+    let largest = fx
+        .snapshot()
+        .into_iter()
+        .filter(|(path, _)| path.to_string_lossy().contains("/checkpoints/"))
+        .map(|(_, bytes)| bytes.len())
+        .max()
+        .unwrap();
+    assert_eq!(largest, 262_144, "the largest accepted record");
+}
