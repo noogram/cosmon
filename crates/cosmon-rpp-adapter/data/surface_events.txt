@@ -139,3 +139,10 @@ GET /v1/pilot/{mission}/attachments | task-20261120-bb72 | 2026-11-20 | tenant |
 POST /v1/pilot/{mission}/messages | task-20261121-cb2a | 2026-11-21 | tenant | cosmon:sessions:write | adapter-only | Send a pilot message from the bound attachment to a pilot of its mission, idempotent by key
 GET /v1/pilot/{mission}/messages | task-20261121-cb2a | 2026-11-21 | tenant | cosmon:sessions:read | adapter-only | List one page of the bound attachment's unacknowledged messages without consuming them
 POST /v1/pilot/{mission}/messages/{key}/ack | task-20261121-cb2a | 2026-11-21 | tenant | cosmon:sessions:write | adapter-only | Acknowledge one message of the bound attachment's mailbox; safe to repeat
+
+# Issue #212 W7c: checkpoints and their SHA-256 evidence under the checkpoint store and the host CAS; no lease, no lifecycle.
+POST /v1/pilot/{mission}/checkpoints | task-20261128-dc96 | 2026-11-28 | tenant | cosmon:sessions:write | adapter-only | Publish a v2 checkpoint of the bound attachment, idempotent by id, refused unless every cited evidence reference is readable for the mission
+GET /v1/pilot/{mission}/checkpoints/{revision} | task-20261128-dc96 | 2026-11-28 | tenant | cosmon:sessions:read | adapter-only | Read one checkpoint revision with the status of each cited evidence reference resolved at this read
+GET /v1/pilot/{mission}/checkpoints/{revision}/comparison | task-20261128-dc96 | 2026-11-28 | tenant | cosmon:sessions:read | adapter-only | Compare a checkpoint revision against another of the mission, never agreeing over an incomplete side
+PUT /v1/pilot/{mission}/evidence/{sha256} | task-20261128-dc96 | 2026-11-28 | tenant | cosmon:sessions:write | adapter-only | Admit the raw body as evidence of the mission under its SHA-256, at most 1048576 bytes; safe to repeat
+GET /v1/pilot/{mission}/evidence/{sha256} | task-20261128-dc96 | 2026-11-28 | tenant | cosmon:sessions:read | adapter-only | Read the bytes of evidence admitted for the mission, verified at this read

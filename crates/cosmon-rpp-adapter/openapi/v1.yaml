@@ -202,6 +202,138 @@ paths:
         "403": {description: scope_missing, binding_missing or binding_revoked}
         "404": {description: unknown_envelope}
         "503": {description: custody_unavailable; outcome unknown}
+  /v1/pilot/{mission}/checkpoints:
+    post:
+      operationId: publishPilotCheckpoint
+      summary: Publish a v2 checkpoint of the bound attachment (S-CKPUT).
+      tags: [pilot]
+      description: Requires cosmon:sessions:write and attachment proof. The mission is the binding's and the author is the proven attachment; neither, nor a publication time, is a field. `schema` must be cosmon.checkpoint/v2 and every evidence reference the closed object {sha256, size}; a locator, a label, an unknown field or another spelling is invalid_json_body and is not echoed. An identical retry of an existing id is answered before any evidence is resolved; the same id with other content is key_collision. A new checkpoint is accepted only when every cited reference is readable for this mission, otherwise evidence_unreadable lists the status of each and nothing is written. At most 262144 bytes and 100 references.
+      parameters:
+        - {name: cosmon-attachment, in: header, required: true, schema: {type: string}, description: Host-issued attachment identifier.}
+        - {name: cosmon-attachment-proof, in: header, required: true, schema: {type: string, writeOnly: true}, description: Secret attachment proof from the private credential store; never record in logs.}
+        - {name: mission, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PilotCheckpointRequest"}
+      responses:
+        "200":
+          description: The published record, with a duplicate replay indicator.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PilotCheckpointPublishResponse"}
+        "400": {description: Invalid or unknown field, a v1 schema or locator, or a malformed reference}
+        "401": {description: unauthenticated}
+        "403": {description: scope_missing, binding_missing or binding_revoked}
+        "409": {description: key_collision}
+        "413": {description: payload_too_large (record bytes or reference count)}
+        "422":
+          description: evidence_unreadable; lists the status of each cited reference.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PilotEvidenceUnreadable"}
+        "500": {description: corrupt_evidence}
+        "503": {description: custody_unavailable; outcome unknown}
+  /v1/pilot/{mission}/checkpoints/{revision}:
+    get:
+      operationId: getPilotCheckpoint
+      summary: Read one checkpoint revision with the status of each cited reference (S-CKGET).
+      tags: [pilot]
+      description: Requires cosmon:sessions:read (or write), a pilot binding for this exact mission and attachment proof. Completeness is never stored; each reference is resolved at this read (readable, unknown, missing, mismatched or unresolvable for a v1 record) and at most size + 1 bytes of each blob are hashed. A store failure other than absence refuses the whole request with custody_unavailable and yields no status. Complete means the cited bytes exist and match, not that they support the claim. Writes nothing.
+      parameters:
+        - {name: cosmon-attachment, in: header, required: true, schema: {type: string}, description: Host-issued attachment identifier.}
+        - {name: cosmon-attachment-proof, in: header, required: true, schema: {type: string, writeOnly: true}, description: Secret attachment proof from the private credential store; never record in logs.}
+        - {name: mission, in: path, required: true, schema: {type: string}}
+        - {name: revision, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: The record, the status of each cited reference, the completeness and the server time of resolution.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PilotCheckpointResponse"}
+        "400": {description: Invalid revision}
+        "401": {description: unauthenticated}
+        "403": {description: scope_missing, binding_missing or binding_revoked}
+        "404": {description: unknown_checkpoint}
+        "500": {description: corrupt_evidence}
+        "503": {description: custody_unavailable; outcome unknown}
+  /v1/pilot/{mission}/checkpoints/{revision}/comparison:
+    get:
+      operationId: comparePilotCheckpoints
+      summary: Compare a checkpoint revision against another of the same mission (S-CKCMP).
+      tags: [pilot]
+      description: Requires cosmon:sessions:read (or write), a pilot binding for this exact mission and attachment proof. `against` is required and names a revision of the same mission. The response carries the drift report and each side's completeness and no portability field; each reference that is not readable adds an INCONCLUSIVE record of class unresolved_evidence, so the comparison never reports AGREE over an incomplete side. Writes nothing.
+      parameters:
+        - {name: cosmon-attachment, in: header, required: true, schema: {type: string}, description: Host-issued attachment identifier.}
+        - {name: cosmon-attachment-proof, in: header, required: true, schema: {type: string, writeOnly: true}, description: Secret attachment proof from the private credential store; never record in logs.}
+        - {name: mission, in: path, required: true, schema: {type: string}}
+        - {name: revision, in: path, required: true, schema: {type: string}}
+        - {name: against, in: query, required: true, schema: {type: string}, description: The other revision of the same mission.}
+      responses:
+        "200":
+          description: The drift report and each side's completeness.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PilotCheckpointComparison"}
+        "400": {description: Missing or invalid against, invalid revision or unknown parameter}
+        "401": {description: unauthenticated}
+        "403": {description: scope_missing, binding_missing or binding_revoked}
+        "404": {description: unknown_checkpoint}
+        "500": {description: corrupt_evidence}
+        "503": {description: custody_unavailable; outcome unknown}
+  /v1/pilot/{mission}/evidence/{sha256}:
+    put:
+      operationId: putPilotEvidence
+      summary: Admit the raw body as evidence of the mission (S-EVPUT).
+      tags: [pilot]
+      description: Requires cosmon:sessions:write and attachment proof. The body is the evidence bytes, 1 to 1048576 of them, hashed by the host; a body that does not hash to the path digest is digest_mismatch. Any blob the host already holds is verified and replaced if corrupt, the bytes are written before the admission record, and the response does not depend on whether the host already held the blob. The digest is the identity, so a repeat is safe. Admission is per mission; knowing a digest, or holding it as a mailbox body, grants nothing. A mission admits at most 1000 digests and 104857600 bytes; no route removes evidence.
+      parameters:
+        - {name: cosmon-attachment, in: header, required: true, schema: {type: string}, description: Host-issued attachment identifier.}
+        - {name: cosmon-attachment-proof, in: header, required: true, schema: {type: string, writeOnly: true}, description: Secret attachment proof from the private credential store; never record in logs.}
+        - {name: mission, in: path, required: true, schema: {type: string}}
+        - {name: sha256, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{64}$"}, description: SHA-256 of the body as 64 lowercase hexadecimal characters; never normalised.}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        "200":
+          description: The admitted reference.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PilotEvidencePutResponse"}
+        "400": {description: Malformed digest or an empty body}
+        "401": {description: unauthenticated}
+        "403": {description: scope_missing, binding_missing or binding_revoked}
+        "413": {description: payload_too_large}
+        "422": {description: digest_mismatch}
+        "429": {description: evidence_limit}
+        "500": {description: corrupt_evidence}
+        "503": {description: custody_unavailable; outcome unknown}
+    get:
+      operationId: getPilotEvidence
+      summary: Read the bytes of evidence admitted for the mission (S-EVGET).
+      tags: [pilot]
+      description: Requires cosmon:sessions:read (or write), a pilot binding for this exact mission and attachment proof. Returns the bytes of a digest admitted for this mission, re-hashed at this read. A digest no mission admitted is answered exactly as one not admitted for this mission (evidence_unreadable), as is an admitted digest whose bytes are absent. A blob that fails its digest is corrupt_evidence and no bytes are sent. Writes nothing.
+      parameters:
+        - {name: cosmon-attachment, in: header, required: true, schema: {type: string}, description: Host-issued attachment identifier.}
+        - {name: cosmon-attachment-proof, in: header, required: true, schema: {type: string, writeOnly: true}, description: Secret attachment proof from the private credential store; never record in logs.}
+        - {name: mission, in: path, required: true, schema: {type: string}}
+        - {name: sha256, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{64}$"}, description: SHA-256 as 64 lowercase hexadecimal characters; never normalised.}
+      responses:
+        "200":
+          description: The verified bytes.
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "400": {description: Malformed digest}
+        "401": {description: unauthenticated}
+        "403": {description: scope_missing, binding_missing or binding_revoked}
+        "422": {description: evidence_unreadable}
+        "500": {description: corrupt_evidence}
+        "503": {description: custody_unavailable; outcome unknown}
   /v1/work/{owner}:
     get:
       operationId: listWork
@@ -4150,6 +4282,94 @@ components:
         mission: {type: string}
         id: {type: string}
         duplicate: {type: boolean}
+    PilotEvidenceRef:
+      type: object
+      additionalProperties: false
+      required: [sha256, size]
+      properties:
+        sha256: {type: string, pattern: "^[0-9a-f]{64}$", description: SHA-256 of the exact bytes; the algorithm is named by the field because BLAKE3 values have the same shape.}
+        size: {type: integer, minimum: 1, maximum: 1048576, description: Byte length.}
+    PilotCheckpointRequest:
+      type: object
+      additionalProperties: false
+      required: [schema, id, lease_epoch]
+      properties:
+        schema: {type: string, const: cosmon.checkpoint/v2}
+        id: {type: string, description: Checkpoint id, the idempotency key.}
+        lease_epoch: {type: integer, minimum: 0}
+        scope: {type: object, additionalProperties: true}
+        current_hypotheses: {type: array, items: {type: object, additionalProperties: true}}
+        evidence_refs: {type: array, items: {$ref: "#/components/schemas/PilotEvidenceRef"}}
+        completed_actions: {type: array, items: {type: string}}
+        intended_next_actions: {type: array, items: {type: object, additionalProperties: true}}
+        open_risks: {type: array, items: {type: string}}
+        unresolved_questions: {type: array, items: {type: string}}
+    PilotCheckpointPublishResponse:
+      type: object
+      required: [schema_version, received_at, mission, checkpoint, duplicate]
+      properties:
+        schema_version: {type: integer, const: 1}
+        received_at: {type: string, format: date-time}
+        mission: {type: string}
+        checkpoint:
+          type: object
+          required: [id, schema, session_id, created_at]
+          properties:
+            id: {type: string}
+            schema: {type: string}
+            session_id: {type: string, description: The proven attachment's mailbox id.}
+            created_at: {type: string, format: date-time}
+        duplicate: {type: boolean}
+    PilotEvidenceStatus:
+      type: object
+      required: [status]
+      properties:
+        sha256: {type: string, description: Present for a v2 reference.}
+        size: {type: integer}
+        status: {type: string, enum: [readable, unknown, missing, mismatched, unresolvable]}
+    PilotEvidenceUnreadable:
+      type: object
+      required: [error, evidence]
+      properties:
+        error: {type: string, const: evidence_unreadable}
+        evidence:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/PilotEvidenceStatus"}
+    PilotCheckpointResponse:
+      type: object
+      required: [schema_version, received_at, mission, checkpoint, evidence, completeness, resolved_at]
+      properties:
+        schema_version: {type: integer, const: 1}
+        received_at: {type: string, format: date-time}
+        mission: {type: string}
+        checkpoint: {type: object, additionalProperties: true, description: The stored record, schema cosmon.checkpoint/v1 or v2.}
+        evidence:
+          type: array
+          maxItems: 100
+          description: One status per cited reference in record order; not counted toward the 262144-byte record bound.
+          items: {$ref: "#/components/schemas/PilotEvidenceStatus"}
+        completeness: {type: string, enum: [complete, incomplete, none_cited], description: Complete when at least one reference is cited and all are readable; it does not mean the bytes support the claim.}
+        resolved_at: {type: string, format: date-time}
+    PilotCheckpointComparison:
+      type: object
+      required: [schema_version, received_at, mission, drift, revision, against, resolved_at]
+      properties:
+        schema_version: {type: integer, const: 1}
+        received_at: {type: string, format: date-time}
+        mission: {type: string}
+        drift: {type: object, additionalProperties: true, description: The drift report; its verdict is never AGREE over a side with a reference that is not readable.}
+        revision: {type: object, required: [id, completeness], properties: {id: {type: string}, completeness: {type: string, enum: [complete, incomplete, none_cited]}}}
+        against: {type: object, required: [id, completeness], properties: {id: {type: string}, completeness: {type: string, enum: [complete, incomplete, none_cited]}}}
+        resolved_at: {type: string, format: date-time}
+    PilotEvidencePutResponse:
+      type: object
+      required: [schema_version, received_at, mission, evidence]
+      properties:
+        schema_version: {type: integer, const: 1}
+        received_at: {type: string, format: date-time}
+        mission: {type: string}
+        evidence: {$ref: "#/components/schemas/PilotEvidenceRef"}
     WorkSendRequest:
       type: object
       additionalProperties: false
@@ -6018,7 +6238,7 @@ components:
 
 tags:
   - name: pilot
-    description: Bound pilot presence (attach, heartbeat, detach, peers) and pilot messages (send, pull, ack) through the existing pilot mailbox; no lifecycle, checkpoint or lease effects.
+    description: Bound pilot presence (attach, heartbeat, detach, peers), pilot messages (send, pull, ack) through the existing pilot mailbox, and checkpoints with their SHA-256 evidence (publish, show, compare, evidence put and get); no lifecycle or lease effects.
   - name: work
     description: Bound advisory work exchange; no lifecycle, worker or lease effects.
   - name: harvest

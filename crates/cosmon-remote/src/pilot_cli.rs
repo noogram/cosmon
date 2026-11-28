@@ -63,6 +63,72 @@ pub(crate) enum PilotCmd {
     },
     #[command(about = format!("Acknowledge one message after its safe point; safe to repeat ({})", canon::POST_V1_PILOT_MISSION_MESSAGES_KEY_ACK.label()))]
     Ack { mission: String, key: String },
+    /// Checkpoints of the mission; mission and author come from the binding.
+    Checkpoint {
+        #[command(subcommand)]
+        sub: CheckpointCmd,
+    },
+    /// Evidence bytes of the mission, addressed by SHA-256.
+    Evidence {
+        #[command(subcommand)]
+        sub: EvidenceCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CheckpointCmd {
+    #[command(about = format!("Publish a v2 checkpoint from a JSON file, idempotent by id; every cited evidence must be uploaded first ({})", canon::POST_V1_PILOT_MISSION_CHECKPOINTS.label()))]
+    Publish {
+        mission: String,
+        /// JSON file holding the checkpoint (`schema`, `id`, `lease_epoch`, claims); at most 262144 bytes.
+        #[arg(long, value_name = "FILE")]
+        file: std::path::PathBuf,
+    },
+    #[command(about = format!("Show a checkpoint with the status of each cited evidence reference ({})", canon::GET_V1_PILOT_MISSION_CHECKPOINTS_REVISION.label()))]
+    Show { mission: String, revision: String },
+    #[command(about = format!("Compare a checkpoint against another revision of the same mission ({})", canon::GET_V1_PILOT_MISSION_CHECKPOINTS_REVISION_COMPARISON.label()))]
+    Compare {
+        mission: String,
+        revision: String,
+        /// The other revision of the same mission.
+        #[arg(long)]
+        against: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum EvidenceCmd {
+    #[command(about = format!("Upload a file as evidence of the mission, at most 1048576 bytes; safe to repeat ({})", canon::PUT_V1_PILOT_MISSION_EVIDENCE_SHA256.label()))]
+    Put {
+        mission: String,
+        /// File to upload; its SHA-256 is computed here and re-checked by the host.
+        file: std::path::PathBuf,
+    },
+    #[command(about = format!("Download admitted evidence by SHA-256 into a new file ({})", canon::GET_V1_PILOT_MISSION_EVIDENCE_SHA256.label()))]
+    Get {
+        mission: String,
+        /// 64 lowercase hexadecimal characters.
+        sha256: String,
+        /// Destination; it must not exist.
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+    },
+}
+
+/// Read a local file of at most `limit` bytes; one more byte means too large.
+fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|error| Error::Config(format!("cannot read {}: {error}", path.display())))?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::Config(format!(
+            "{} is over the {limit}-byte limit",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 pub(crate) async fn run(
@@ -146,6 +212,57 @@ pub(crate) async fn run(
         PilotCmd::Ack { mission, key } => {
             client.pilot_ack(&mission, &key, attachment, &proof).await?
         }
+        PilotCmd::Checkpoint { sub } => match sub {
+            CheckpointCmd::Publish { mission, file } => {
+                let bytes = read_bounded(&file, 262_144)?;
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(Error::Json)?;
+                client
+                    .pilot_checkpoint_publish(&mission, attachment, &proof, &body)
+                    .await?
+            }
+            CheckpointCmd::Show { mission, revision } => {
+                client
+                    .pilot_checkpoint_show(&mission, &revision, attachment, &proof)
+                    .await?
+            }
+            CheckpointCmd::Compare {
+                mission,
+                revision,
+                against,
+            } => {
+                client
+                    .pilot_checkpoint_compare(&mission, &revision, &against, attachment, &proof)
+                    .await?
+            }
+        },
+        PilotCmd::Evidence { sub } => match sub {
+            EvidenceCmd::Put { mission, file } => {
+                let bytes = read_bounded(&file, cosmon_remote::pilot::MAX_EVIDENCE_BYTES)?;
+                client
+                    .pilot_evidence_put(&mission, bytes, attachment, &proof)
+                    .await?
+            }
+            EvidenceCmd::Get {
+                mission,
+                sha256,
+                out,
+            } => {
+                use std::io::Write as _;
+                let bytes = client
+                    .pilot_evidence_get(&mission, &sha256, attachment, &proof)
+                    .await?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out)
+                    .and_then(|mut file| file.write_all(&bytes))
+                    .map_err(|error| {
+                        Error::Config(format!("cannot write {}: {error}", out.display()))
+                    })?;
+                serde_json::json!({"sha256": sha256, "size": bytes.len(), "written_to": out})
+            }
+        },
     };
     crate::print_json(json, &response);
     Ok(())

@@ -35,9 +35,9 @@ EFFECTS = {"read-only", "observation-write", "advisory-write"}
 RETRIES = {"idempotent-key", "idempotent-ack", "safe-repeat", "bounded-redelivery"}
 PHASES = {"W4", "W7"}
 # Routes mounted so far, by the phase their row must declare. W4 shipped the
-# five work routes; W7a (issue #212) ships the four presence routes and W7b
-# the three mailbox routes. Every
-# other session route stays proposed until its own W7 increment updates
+# five work routes; W7a (issue #212) ships the four presence routes, W7b the
+# three mailbox routes and W7c the three checkpoint and two evidence routes.
+# Every other session route stays proposed until its own W7 increment updates
 # this exact exposure set.
 SHIPPED_ROUTES = {
     "W4": {
@@ -55,6 +55,11 @@ SHIPPED_ROUTES = {
         "POST /v1/pilot/{mission}/messages",
         "GET /v1/pilot/{mission}/messages",
         "POST /v1/pilot/{mission}/messages/{key}/ack",
+        "POST /v1/pilot/{mission}/checkpoints",
+        "GET /v1/pilot/{mission}/checkpoints/{revision}",
+        "GET /v1/pilot/{mission}/checkpoints/{revision}/comparison",
+        "PUT /v1/pilot/{mission}/evidence/{sha256}",
+        "GET /v1/pilot/{mission}/evidence/{sha256}",
     },
 }
 DECISION_STATUS = {"adopted-default", "operator-confirmed"}
@@ -161,8 +166,9 @@ def check(spec_text, surface_path):
             if rec["Route"] in mounted and not shipped:
                 findings.append(f"route {rid}: {rec['Route']} is already mounted; "
                                 "only the five W4 work routes, the four W7a "
-                                "presence routes and the three W7b mailbox "
-                                "routes are shipped")
+                                "presence routes, the three W7b mailbox "
+                                "routes and the five W7c checkpoint and "
+                                "evidence routes are shipped")
             if shipped and rec["Route"] not in mounted:
                 findings.append(f"route {rid}: shipped {rec['Phase']} route is "
                                 "missing from the surface")
