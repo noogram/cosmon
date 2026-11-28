@@ -401,6 +401,7 @@ fn comparison_reports_each_unresolved_occurrence_only_when_supplied_statuses() {
     );
     assert_eq!(unresolved[2].cited_claims[0].statement, "built");
     assert_ne!(unresolved[2].id, unresolved[3].id);
+    assert_eq!(unresolved[0].class.as_str(), "unresolved_evidence");
     assert_eq!(
         serde_json::to_value(unresolved[0]).unwrap()["class"],
         "unresolved_evidence"
@@ -567,8 +568,18 @@ fn an_inconsistent_admission_fails_closed_without_rewriting_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{SHA}.json"));
     let wrong_digest = json!({"sha256": "f".repeat(64), "size": 3});
-    let mut oversized = vec![b' '; 129];
-    oversized.extend(serde_json::to_vec(&reference(3)).unwrap());
+    let cas = FileCas::new(temp.path().join("cas"));
+    CasStore::put(&cas, b"abc").unwrap();
+    let mut exact_size = serde_json::to_vec(&reference(3)).unwrap();
+    exact_size.resize(128, b' ');
+    std::fs::write(&path, &exact_size).unwrap();
+    assert_eq!(
+        store.read_evidence(&cp.mission_id, &hash(), &cas).unwrap(),
+        EvidenceRead::Readable(b"abc".to_vec())
+    );
+    let mut oversized = exact_size;
+    oversized.push(b' ');
+
     for invalid in [serde_json::to_vec(&wrong_digest).unwrap(), oversized] {
         std::fs::write(&path, &invalid).unwrap();
         assert!(matches!(
