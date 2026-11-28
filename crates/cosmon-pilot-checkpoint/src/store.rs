@@ -16,12 +16,18 @@
 //! - **Atomic.** Each publisher writes to its own temporary file in the same
 //!   directory and installs the complete record only if that id is still free.
 
-use std::fs::File;
-use std::io::{Read, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
+
+use cosmon_core::cas::ContentHash;
 
 use crate::checkpoint::{PilotCheckpoint, MAX_CHECKPOINT_BYTES, MAX_EVIDENCE_REFS};
 use crate::error::CheckpointError;
+use crate::evidence::{
+    EvidenceBytes, EvidenceCitation, EvidenceRead, EvidenceRef, EvidenceResolution, EvidenceStatus,
+    MAX_MISSION_EVIDENCE_BYTES, MAX_MISSION_EVIDENCE_DIGESTS,
+};
 use crate::id::{CheckpointId, MissionId, SessionId};
 
 /// What [`CheckpointStore::publish`] did.
@@ -58,7 +64,20 @@ impl CheckpointStore {
     /// The directory holding one mission's checkpoints.
     #[must_use]
     pub fn mission_dir(&self, mission: &MissionId) -> PathBuf {
-        self.root.join(mission.as_str())
+        // Mission IDs are case-sensitive even when their filesystem paths
+        // alias (APFS). Keep the common lowercase layout and give an ID with
+        // an uppercase byte its own directory keyed by the exact ID, so two
+        // missions that differ only by case never share a record.
+        if mission
+            .as_str()
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+        {
+            let case_key = cosmon_hash::Hash::of_bytes(mission.as_str().as_bytes());
+            self.root.join(format!("case-{case_key}"))
+        } else {
+            self.root.join(mission.as_str())
+        }
     }
 
     /// The path a checkpoint occupies.
@@ -89,15 +108,16 @@ impl CheckpointStore {
     /// [`CheckpointError::ClientPathEvidence`], [`CheckpointError::TooLarge`],
     /// [`CheckpointError::AlreadyPublished`] or [`CheckpointError::Io`].
     pub fn publish(&self, checkpoint: &PilotCheckpoint) -> Result<Publication, CheckpointError> {
-        let count = checkpoint.all_evidence().count();
-        if count > MAX_EVIDENCE_REFS {
-            return Err(CheckpointError::TooManyEvidenceRefs {
-                id: checkpoint.id.to_string(),
-                count,
-                limit: MAX_EVIDENCE_REFS,
-            });
-        }
-        if let Some(reference) = checkpoint.all_evidence().find(|e| e.is_client_path()) {
+        validate_evidence(checkpoint)?;
+        if let Some(reference) = checkpoint
+            .all_evidence()
+            .find_map(|citation| match citation {
+                EvidenceCitation::Legacy(reference) if reference.is_client_path() => {
+                    Some(reference)
+                }
+                _ => None,
+            })
+        {
             return Err(CheckpointError::ClientPathEvidence {
                 locator: reference.locator.clone(),
             });
@@ -166,6 +186,111 @@ impl CheckpointStore {
         }
     }
 
+    /// Admit an upload for one mission. Repeating it verifies or restores the
+    /// blob while preserving the immutable admission and the charged allowance.
+    ///
+    /// # Errors
+    ///
+    /// Invalid size, a digest mismatch, an exhausted allowance, or a custody
+    /// failure are returned without writing a new admission.
+    pub fn admit_evidence(
+        &self,
+        mission: &MissionId,
+        sha256: &ContentHash,
+        body: &[u8],
+        bytes: &(impl EvidenceBytes + ?Sized),
+    ) -> Result<EvidenceRef, CheckpointError> {
+        let reference = EvidenceRef::new(sha256.clone(), body.len() as u64)?;
+        if !reference.matches_digest(body) {
+            return Err(CheckpointError::EvidenceDigestMismatch);
+        }
+
+        let dir = self.evidence_dir(mission);
+        let _lock = lock_admissions(&dir).map_err(|source| custody_io(&dir, source))?;
+        let path = admission_path(&dir, sha256);
+        let existing = read_admission(&path)?;
+        match &existing {
+            Some(existing) if *existing != reference => {
+                return Err(custody_io(
+                    &path,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "admission size does not match the upload",
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => check_allowance(&dir, reference.size())?,
+        }
+
+        // A failed put must leave no admission. If creation of the admission
+        // fails after put, a retry can reuse the verified host blob.
+        // The first admission of a digest by this mission does the full write
+        // whether or not the host already holds the bytes; only a repeat by the
+        // same mission may take the verified shortcut.
+        let stored = if existing.is_none() {
+            bytes.put_first(body)
+        } else {
+            bytes.put(body)
+        };
+        stored.map_err(|source| CheckpointError::EvidenceIo { source })?;
+        if existing.is_none() {
+            write_admission(&dir, &path, &reference).map_err(|source| custody_io(&path, source))?;
+        }
+        Ok(reference)
+    }
+
+    /// Resolve and, if readable, fetch the bytes of a mission's admitted digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns a custody failure if the admission or blob cannot be read.
+    pub fn read_evidence(
+        &self,
+        mission: &MissionId,
+        sha256: &ContentHash,
+        bytes: &(impl EvidenceBytes + ?Sized),
+    ) -> Result<EvidenceRead, CheckpointError> {
+        read_mission_evidence(&self.evidence_dir(mission), sha256, None, bytes)
+    }
+
+    /// Resolve every citation against current custody in checkpoint order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a custody failure instead of a partial status list when an
+    /// admission or blob cannot be read, or a validation failure for an
+    /// unsupported schema or an overlong citation list.
+    pub fn resolve_evidence<'a>(
+        &self,
+        checkpoint: &'a PilotCheckpoint,
+        bytes: &(impl EvidenceBytes + ?Sized),
+    ) -> Result<EvidenceResolution<'a>, CheckpointError> {
+        validate_evidence(checkpoint)?;
+        let dir = self.evidence_dir(&checkpoint.mission_id);
+        let statuses = checkpoint
+            .all_evidence()
+            .map(|citation| {
+                let EvidenceCitation::V2(reference) = citation else {
+                    return Ok(EvidenceStatus::Unresolvable);
+                };
+                Ok(
+                    read_mission_evidence(&dir, reference.sha256(), Some(reference.size()), bytes)?
+                        .status(),
+                )
+            })
+            .collect::<Result<_, CheckpointError>>()?;
+
+        Ok(EvidenceResolution {
+            checkpoint,
+            statuses,
+        })
+    }
+
+    fn evidence_dir(&self, mission: &MissionId) -> PathBuf {
+        self.mission_dir(mission).join("evidence")
+    }
+
     /// Load one checkpoint by id.
     ///
     /// Returns `Ok(None)` when it was never published — absence is an ordinary
@@ -185,7 +310,9 @@ impl CheckpointStore {
         if !path.exists() {
             return Ok(None);
         }
-        read_record(&path).map(Some)
+        // A record of another mission is not this mission's checkpoint,
+        // whatever path aliasing brought it here.
+        Ok(Some(read_record(&path)?).filter(|record| record.mission_id == *mission))
     }
 
     /// Every checkpoint published for `mission`, oldest first.
@@ -228,7 +355,10 @@ impl CheckpointStore {
             {
                 continue;
             }
-            out.push(read_record(&path)?);
+            let record = read_record(&path)?;
+            if record.mission_id == *mission {
+                out.push(record);
+            }
         }
 
         out.sort_by(|x, y| {
@@ -277,6 +407,125 @@ impl CheckpointStore {
             .list(mission)?
             .into_iter()
             .rfind(|c| &c.session_id == session && c.lease_epoch == epoch))
+    }
+}
+
+fn validate_evidence(checkpoint: &PilotCheckpoint) -> Result<(), CheckpointError> {
+    let count = checkpoint.all_evidence().count();
+    if count > MAX_EVIDENCE_REFS {
+        return Err(CheckpointError::TooManyEvidenceRefs {
+            id: checkpoint.id.to_string(),
+            count,
+            limit: MAX_EVIDENCE_REFS,
+        });
+    }
+    checkpoint.validate_evidence_schema()
+}
+
+fn admission_path(dir: &Path, sha256: &ContentHash) -> PathBuf {
+    dir.join(format!("{sha256}.json"))
+}
+
+fn custody_io(path: &Path, source: io::Error) -> CheckpointError {
+    CheckpointError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn lock_admissions(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+fn read_admission(path: &Path) -> Result<Option<EvidenceRef>, CheckpointError> {
+    // A compact record with two fields takes under 100 bytes.
+    const MAX_ADMISSION_BYTES: u64 = 128;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(custody_io(path, error)),
+    };
+    let mut body = Vec::new();
+    file.take(MAX_ADMISSION_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(|source| custody_io(path, source))?;
+    let invalid = |message| custody_io(path, io::Error::new(io::ErrorKind::InvalidData, message));
+    if body.len() as u64 > MAX_ADMISSION_BYTES {
+        return Err(invalid("evidence admission exceeds its size bound"));
+    }
+    let admission: EvidenceRef = serde_json::from_slice(&body)
+        .map_err(|source| custody_io(path, io::Error::new(io::ErrorKind::InvalidData, source)))?;
+    if path.file_stem().and_then(|name| name.to_str()) != Some(admission.sha256().as_str()) {
+        return Err(invalid(
+            "evidence admission address does not match its record",
+        ));
+    }
+    Ok(Some(admission))
+}
+
+fn check_allowance(dir: &Path, new_size: u64) -> Result<(), CheckpointError> {
+    let entries = fs::read_dir(dir).map_err(|source| custody_io(dir, source))?;
+    let mut total = new_size;
+    let mut count = 1;
+    for entry in entries {
+        let path = entry.map_err(|source| custody_io(dir, source))?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let admission = read_admission(&path)?.ok_or_else(|| {
+                custody_io(
+                    &path,
+                    io::Error::new(io::ErrorKind::NotFound, "evidence admission disappeared"),
+                )
+            })?;
+            count += 1;
+            total += admission.size();
+            if count > MAX_MISSION_EVIDENCE_DIGESTS || total > MAX_MISSION_EVIDENCE_BYTES {
+                return Err(CheckpointError::EvidenceLimit);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_admission(dir: &Path, path: &Path, reference: &EvidenceRef) -> io::Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".admission-")
+        .tempfile_in(dir)?;
+    serde_json::to_writer(tmp.as_file_mut(), reference)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn read_mission_evidence(
+    dir: &Path,
+    sha256: &ContentHash,
+    cited_size: Option<u64>,
+    bytes: &(impl EvidenceBytes + ?Sized),
+) -> Result<EvidenceRead, CheckpointError> {
+    let Some(admission) = read_admission(&admission_path(dir, sha256))? else {
+        return Ok(EvidenceRead::Unknown);
+    };
+    let size = cited_size.unwrap_or_else(|| admission.size());
+    match bytes.read_bounded(sha256, size) {
+        Ok(body)
+            if body.len() as u64 == size
+                && admission.size() == size
+                && admission.matches_digest(&body) =>
+        {
+            Ok(EvidenceRead::Readable(body))
+        }
+        Ok(_) => Ok(EvidenceRead::Mismatched),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(EvidenceRead::Missing),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(EvidenceRead::Mismatched),
+        Err(source) => Err(CheckpointError::EvidenceIo { source }),
     }
 }
 
@@ -371,6 +620,44 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_another_mission_found_under_this_path_is_not_this_missions_checkpoint() {
+        // What a case-insensitive filesystem does when two mission ids alias
+        // one path: the record on disk names a different mission.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(tmp.path());
+        let other =
+            PilotCheckpoint::new("cp-1", "task-20260731-aaaa", "sess-a", 1, at(100)).unwrap();
+        let asked = MissionId::new("task-20260731-bbbb").unwrap();
+        let path = store.path_of(&asked, &other.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+
+        assert_eq!(store.load(&asked, &other.id).unwrap(), None);
+        assert!(store.list(&asked).unwrap().is_empty());
+    }
+
+    #[test]
+    fn missions_differing_only_by_case_keep_separate_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(tmp.path());
+        let lower =
+            PilotCheckpoint::new("cp-1", "task-20260731-b000", "sess-a", 1, at(100)).unwrap();
+        let mut upper =
+            PilotCheckpoint::new("cp-1", "task-20260731-B000", "sess-a", 1, at(100)).unwrap();
+        upper.open_risks.push("other mission".to_owned());
+        store.publish(&lower).unwrap();
+        assert!(store.publish(&upper).unwrap().written);
+        assert_eq!(
+            store.load(&lower.mission_id, &lower.id).unwrap(),
+            Some(lower.clone())
+        );
+        assert_eq!(
+            store.load(&upper.mission_id, &upper.id).unwrap(),
+            Some(upper)
+        );
+    }
+
+    #[test]
     fn republishing_the_same_content_is_a_no_op_even_with_a_later_stamp() {
         let tmp = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(tmp.path());
@@ -455,7 +742,7 @@ mod tests {
         let mut checkpoint = cp("cp-1", "sess-a", 100);
         checkpoint
             .evidence_refs
-            .push(crate::EvidenceRef::pinned("/home/me/notes.md", "ab"));
+            .push(crate::LegacyEvidenceRef::pinned("/home/me/notes.md", "ab").into());
         assert!(matches!(
             store.publish(&checkpoint),
             Err(CheckpointError::ClientPathEvidence { .. })
@@ -468,7 +755,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(tmp.path());
         let mut checkpoint = cp("cp-refs", "sess-a", 100);
-        let reference = crate::EvidenceRef::new("artifact/notes");
+        let reference: EvidenceCitation = crate::LegacyEvidenceRef::new("artifact/notes").into();
         checkpoint.evidence_refs = vec![reference.clone(); 98];
         for claims in [
             &mut checkpoint.current_hypotheses,

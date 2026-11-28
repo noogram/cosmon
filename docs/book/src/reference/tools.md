@@ -326,7 +326,7 @@ quota, timeout or heuristic moves them.
 
 The verbs come in the order you meet them: find a session (discover, show),
 take a seat (attach, list, peers), talk (send, inbox), hand over (checkpoint,
-drift, takeover). `hook` wires the routine ones into the agent itself.
+evidence, drift, takeover). `hook` wires the routine ones into the agent itself.
 `lifecycle` accepts content-free observations from a client that already owns
 a Codex app-server connection; cosmon does not open that connection. It
 requires a presence row previously established by attach or a provider hook.
@@ -341,6 +341,13 @@ pilot mailbox: the attachment's mailbox is named by its attachment id, and
 `cs sessions send --to <attachment>` reaches it from the host. A remote send
 is at most 65536 bytes, the remote inbox reads without acknowledging, and
 the remote ack is explicit.
+`cosmon-remote pilot checkpoint publish/show/compare` and
+`pilot evidence put/get` hand over through the same host: a remote checkpoint
+declares `cosmon.checkpoint/v2` and cites evidence only as a SHA-256 and a size
+of bytes already admitted for the mission, so a reader can fetch every one of
+them. `cs sessions evidence put --mission <ID> <FILE>` admits a host file the
+same way and prints that reference; `evidence get` reads it back. Admission is
+per mission, a blob is at most 1048576 bytes, and no verb removes evidence.
 
 Both seats are live sessions of the SAME mission, and only a human signature
 moves the controls between them. For separate molecules — each with its own
@@ -473,6 +480,7 @@ cs pilot (cognitive REPL), cs diverge.
 * `inbox` — Read the messages addressed to this session (`--peek` to look without consuming them)
 * `ack` — Acknowledge one mailbox envelope without reading it. Grants no lifecycle authority; duplicate acknowledgments write nothing
 * `checkpoint` — Leave — or read — the note that lets someone else resume this mission
+* `evidence` — Admit a host file as evidence of a mission, or read admitted evidence back, by SHA-256 — what a checkpoint cites, and what a remote pilot can then read
 * `drift` — Compare what two sessions concluded — `AGREE`, `FINDING` or `INCONCLUSIVE`, never a score
 * `takeover` — The controls: who may change the mission, who asked for them, and the signature that hands them over
 * `hook` — Wire the routine gestures — take a seat, read the mailbox, leave a note — into the agent itself, so they happen without being typed
@@ -768,6 +776,52 @@ Show one checkpoint in full
 * `--id <ID>` — The checkpoint id. Omit to take the latest published by `--session`
 * `--session <SID>` — The publishing session, when selecting by recency rather than by id
 * `--of-holder` — Select only the newest checkpoint matching the current verified lease holder and epoch. Requires `--json` so absence is a typed null
+
+
+
+## `cs sessions evidence`
+
+Admit a host file as evidence of a mission, or read admitted evidence back, by SHA-256 — what a checkpoint cites, and what a remote pilot can then read
+
+**Usage:** `cs sessions evidence <COMMAND>`
+
+###### **Subcommands:**
+
+* `put` — Admit a file of this host as evidence of a mission and print the reference `{"sha256", "size"}` a v2 checkpoint cites. The file is read here, on the host; at most 1048576 bytes and never empty. Repeating it is safe. A mission admits at most 1000 digests and 104857600 bytes, and nothing removes them
+* `get` — Write the bytes admitted for a mission under a SHA-256 to `--out`, or to stdout. Refuses a digest the mission never admitted, bytes that are gone and bytes that no longer match
+
+
+
+## `cs sessions evidence put`
+
+Admit a file of this host as evidence of a mission and print the reference `{"sha256", "size"}` a v2 checkpoint cites. The file is read here, on the host; at most 1048576 bytes and never empty. Repeating it is safe. A mission admits at most 1000 digests and 104857600 bytes, and nothing removes them
+
+**Usage:** `cs sessions evidence put --mission <MOLECULE_ID> <FILE>`
+
+###### **Arguments:**
+
+* `<FILE>` — The file to admit
+
+###### **Options:**
+
+* `--mission <MOLECULE_ID>` — The mission the evidence is admitted for
+
+
+
+## `cs sessions evidence get`
+
+Write the bytes admitted for a mission under a SHA-256 to `--out`, or to stdout. Refuses a digest the mission never admitted, bytes that are gone and bytes that no longer match
+
+**Usage:** `cs sessions evidence get [OPTIONS] --mission <MOLECULE_ID> <SHA256>`
+
+###### **Arguments:**
+
+* `<SHA256>` — 64 lowercase hexadecimal characters
+
+###### **Options:**
+
+* `--mission <MOLECULE_ID>` — The mission the evidence was admitted for
+* `--out <FILE>` — Write here instead of stdout; the file must not exist
 
 
 

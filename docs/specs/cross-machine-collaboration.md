@@ -16,11 +16,11 @@ The semantic contract remains frozen. W4 mounts the five work routes
 W-LIST through W-ACK together with their remote client, canon, OpenAPI and
 help changes. W7a mounts the four presence routes S-ATTACH, S-BEAT, S-DETACH
 and S-PEERS the same way, and W7b the three mailbox routes S-SEND, S-PULL and
-S-ACK. The checkpoint routes and the evidence routes S-EVPUT and S-EVGET in
-§4 remain **proposed** and absent from
-`crates/cosmon-rpp-adapter/data/surface_events.txt` until their own W7
-increment (W7c, whose contract the 2026-11-21 W7c amendment settles). The contract checker requires the shipped W4, W7a and W7b routes
-and continues to refuse other mounted collaboration routes.
+S-ACK, and W7c the three checkpoint routes S-CKPUT, S-CKGET and S-CKCMP with
+the two evidence routes S-EVPUT and S-EVGET (the 2026-11-21 W7c amendment
+settles their contract, the 2026-11-28 amendment records the implementation).
+The contract checker requires the shipped W4, W7a, W7b and W7c routes and
+continues to refuse other mounted collaboration routes.
 
 ## 1. Decisions
 
@@ -154,8 +154,8 @@ to detach", which is the safe-repeat behavior S-DETACH needs.
 `cs sessions ack <key> [--session <SID>] [--json]` now acknowledges one envelope
 separately from reading it. A duplicate succeeds without writing; an unknown
 key is refused. The local mailbox read still acknowledges as it reads, while
-`inbox --peek` reads without acknowledging. W7a mounts the presence routes
-and W7b the mailbox routes; the checkpoint and evidence routes remain W7 work.
+`inbox --peek` reads without acknowledging. W7a mounts the presence routes,
+W7b the mailbox routes and W7c the checkpoint and evidence routes.
 `cs sessions checkpoint publish` is now idempotent on its id and bounded.
 The same id with the same content, publication time aside, succeeds and writes
 nothing; the same id with other content is refused and the first record stays.
@@ -296,8 +296,8 @@ authority transfer (the host-local lease ledger, reached by no route here).
   admitted digests and 104857600 admitted bytes, refused with `evidence_limit`.
   The limit of 100 references per checkpoint is unchanged. How admissions and
   bytes are removed is not specified; the choice is that no route removes them
-  and they leave only with the mission's archive under §9 (pending operator
-  confirmation, see §11 2026-11-21 W7c).
+  and they leave only with the mission's archive under §9 (confirmed by the
+  operator on 2026-11-28, see §11 2026-11-21 W7c).
 
 ## 5. Operations that are refused
 
@@ -333,6 +333,7 @@ added by amendment, never reused for another meaning.
 | stale_scope_revision | 409 | The request names a scope revision other than the current one. |
 | key_collision | 409 | The key already names different request content. |
 | unknown_envelope | 404 | The key, reply or message names no envelope of this work. |
+| unknown_checkpoint | 404 | The revision, or the `against` revision, names no checkpoint of this mission (S-CKGET, S-CKCMP); new, see §11 2026-11-28. |
 | unknown_work | 404 | The owner names no declared work visible to the binding. |
 | payload_too_large | 413 | Payload or note exceeds its limit. |
 | budget_exhausted | 429 | The seat used its message or byte allowance. |
@@ -405,7 +406,7 @@ harvest grants remain mandatory.
 | 3 | W4 | Work routes W-LIST … W-ACK, remote client commands, canon, OpenAPI, help and parity updates | Session routes |
 | 4 | W5 | Portable presence, pilot mailbox acknowledgment and checkpoint custody on the local side: `cs presence detach`, `cs sessions ack`, `cs sessions checkpoint publish\|show\|list`, `cs sessions drift` (done 2026-11-17, see §11) | Lease fencing; evidence-reference resolution |
 | 5 | W6 | Nothing: not shipped, by decision of 2026-11-17 (see §8 and §11) | Fencing of every covered effect; control handover |
-| 6 | W7 | Session routes S-ATTACH … S-CKCMP, the evidence routes S-EVPUT and S-EVGET, and client commands, in four serialized increments. W7a, the presence routes S-ATTACH, S-BEAT, S-DETACH, S-PEERS and `cosmon-remote pilot`, is delivered (2026-11-20, see §11). W7b, the mailbox routes S-SEND, S-PULL, S-ACK and `cosmon-remote pilot send\|inbox\|ack`, is delivered (2026-11-21, see §11). W7c (checkpoint and evidence routes; contract settled by the 2026-11-21 W7c amendment) and W7d are not delivered | Remote signing; takeover routes |
+| 6 | W7 | Session routes S-ATTACH … S-CKCMP, the evidence routes S-EVPUT and S-EVGET, and client commands, in four serialized increments. W7a, the presence routes S-ATTACH, S-BEAT, S-DETACH, S-PEERS and `cosmon-remote pilot`, is delivered (2026-11-20, see §11). W7b, the mailbox routes S-SEND, S-PULL, S-ACK and `cosmon-remote pilot send\|inbox\|ack`, is delivered (2026-11-21, see §11). W7c, the checkpoint routes S-CKPUT, S-CKGET, S-CKCMP, the evidence routes S-EVPUT and S-EVGET and `cosmon-remote pilot checkpoint\|evidence`, with the host-local `cs sessions evidence put\|get`, is delivered (2026-11-28, see §11). W7d is not delivered | Remote signing; takeover routes |
 | 7 | W8 | Two-machine acceptance evidence and the off-host restore check, which resolves every evidence reference of every stored checkpoint on the restored host | New features |
 
 W4 is the work-only release boundary. Units that share exports, route
@@ -580,6 +581,53 @@ must not see change; and the CAS is host-wide, with no record of which mission
 a blob belongs to, which is why admission is per mission. The 1048576-byte blob
 bound equals the adapter's default request body limit.
 
+**2026-11-28 amendment (W7c implementation; the choices below are the implementation's and await the operator's confirmation).**
+W7c mounts S-CKPUT, S-CKGET, S-CKCMP, S-EVPUT and S-EVGET, `cosmon-remote
+pilot checkpoint publish|show|compare` and `pilot evidence put|get`, and the
+host-local `cs sessions evidence put|get`; W7d is not delivered. The routes
+call the typed operations of `cosmon-pilot-checkpoint` over the checkpoint
+store and the host CAS; no second store is added. Choices the contract left to
+the implementation: the S-CKPUT body is `schema` (required, the string
+`cosmon.checkpoint/v2`), `id`, `lease_epoch`, and the optional `scope`,
+`current_hypotheses`, `evidence_refs`, `completed_actions`,
+`intended_next_actions`, `open_risks` and `unresolved_questions`; mission,
+author and publication time are not fields, an unknown top-level field is
+`invalid_json_body`, the mission is the path's and the author is the caller's
+attachment mailbox id, as for S-SEND, and `created_at` is the server's time.
+A body over the 262144-byte record bound or citing more than 100 references is
+`payload_too_large`. A revision that does not exist, or that belongs to
+another mission, is `unknown_checkpoint` (404), a new code because no existing
+one has that meaning; a revision or an `against` that is not a valid
+identifier is `invalid_json_body`. S-CKPUT answers `duplicate: true` for an
+identical retry, which it detects by loading the stored record before
+resolving any evidence, and `key_collision` for the same id with other
+content. The refusal `evidence_unreadable` of S-CKPUT lists one entry per
+cited reference in record order (`sha256`, `size`, `status`), so it carries the
+digests the caller itself sent and nothing the host held. S-CKGET returns
+the stored record, `evidence` (the same entries), `completeness` and
+`resolved_at`; a v1 record reads with every citation `unresolvable`. S-CKCMP
+returns `drift`, the report of `compare` extended with the
+`unresolved_evidence` class, `revision` and `against` with their ids and
+completeness, and `resolved_at`. S-EVPUT takes the raw bytes as the body;
+an empty body or a malformed path digest is `invalid_json_body`, a body over
+1048576 bytes is `payload_too_large`, and its response is the admitted
+reference `{sha256, size}` whether or not the host already held the blob. S-EVGET answers `unknown` and `missing`
+alike with `evidence_unreadable` and the same body, so a digest admitted for no
+mission cannot be told from one admitted for another; a `mismatched` blob is
+`corrupt_evidence` and no bytes are sent. A failure of the store other than
+absence is `custody_unavailable`, except a record that fails validation, which
+is `corrupt_evidence`. The local verbs `cs sessions evidence put --mission
+<ID> <FILE>` and `get --mission <ID> <SHA256> [--out FILE]` apply the same
+bounds and the same store; `get` names the refusal (never admitted, bytes
+gone, corrupt) because it answers the host's own operator, not a remote
+caller. `cosmon-remote pilot evidence put` hashes the file it uploads and
+`get` re-hashes what it receives before writing it to a new file. One gap
+between the text above and the code stays open: §2 says an admission record
+holds the mission, the digest, the size, the admitting attachment or session and the
+server time, but the record holds only the digest and the size (the mission
+is its directory); recording the admitting attachment and the time is a
+change of the record that the operator has not decided.
+
 **Amendments**, recorded in the ADRs themselves:
 
 - ADR-080 §6.7 names this contract as the exposure list for collaboration
@@ -592,4 +640,5 @@ bound equals the adapter's default request body limit.
 
 **Parity.** Mounting a route (W4, W7, including S-EVPUT and S-EVGET) updates `cs help`, the man page source,
 `docs/guides/ux-cli-parity-audit.md` and the API/CLI coverage guide in the
-same change. This file changes none of them because it mounts nothing.
+same change. The 2026-11-21 W7c amendment changed none of them because it
+mounted nothing; the W7c implementation updates all of them.

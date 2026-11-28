@@ -445,6 +445,22 @@ pub fn router(state: AppState) -> Router {
             "/v1/pilot/{mission}/messages/{key}/ack",
             post(routes::pilot_mailbox::ack),
         )
+        .route(
+            "/v1/pilot/{mission}/checkpoints",
+            post(routes::pilot_checkpoint::publish),
+        )
+        .route(
+            "/v1/pilot/{mission}/checkpoints/{revision}",
+            get(routes::pilot_checkpoint::show),
+        )
+        .route(
+            "/v1/pilot/{mission}/checkpoints/{revision}/comparison",
+            get(routes::pilot_checkpoint::compare),
+        )
+        .route(
+            "/v1/pilot/{mission}/evidence/{sha256}",
+            put(routes::pilot_checkpoint::put_evidence).get(routes::pilot_checkpoint::get_evidence),
+        )
         .route("/v1/work/{owner}", get(routes::work::list))
         .route("/v1/work/{owner}/messages", post(routes::work::send))
         .route(

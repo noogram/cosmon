@@ -78,6 +78,36 @@ pub enum CheckpointError {
         locator: String,
     },
 
+    /// The schema is unsupported or a citation belongs to a different schema.
+    #[error("checkpoint schema and evidence reference formats must match v1 or v2")]
+    InvalidEvidenceSchema,
+
+    /// The evidence would exceed the per-blob size interval.
+    #[error(
+        "evidence size must be between 1 and {} bytes",
+        crate::MAX_EVIDENCE_BYTES
+    )]
+    InvalidEvidenceSize {
+        /// Declared or measured number of bytes.
+        size: u64,
+    },
+
+    /// The SHA-256 of an upload differs from its requested address.
+    #[error("uploaded evidence does not match the requested SHA-256")]
+    EvidenceDigestMismatch,
+
+    /// Adding a new digest would exceed the mission's count or byte allowance.
+    #[error("mission evidence allowance exhausted")]
+    EvidenceLimit,
+
+    /// An evidence byte operation failed and custody could not be established.
+    #[error("evidence custody I/O: {source}")]
+    EvidenceIo {
+        /// The underlying failure.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A file in the store could not be read or written.
     #[error("checkpoint store I/O at {path}: {source}")]
     Io {

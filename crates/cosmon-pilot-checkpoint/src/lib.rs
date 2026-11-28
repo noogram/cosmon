@@ -58,7 +58,7 @@
 //! ```
 //! use chrono::{DateTime, Utc};
 //! use cosmon_pilot_checkpoint::{
-//!     compare, Claim, CheckpointStore, DriftClass, EvidenceRef, MissionId, PilotCheckpoint,
+//!     compare, Claim, CheckpointStore, DriftClass, LegacyEvidenceRef, MissionId, PilotCheckpoint,
 //!     SessionId, Stance, Verdict,
 //! };
 //!
@@ -70,7 +70,7 @@
 //! let mut primary = PilotCheckpoint::new("cp-a", "task-20260731-67f2", "sess-claude", 1, now)?;
 //! primary.intended_next_actions.push(
 //!     Claim::new("i1", "merge-to-main", Stance::Affirm, "merge once gates are green")?
-//!         .with_evidence([EvidenceRef::new("docs/adr/168.md")]),
+//!         .with_evidence([LegacyEvidenceRef::new("docs/adr/168.md").into()]),
 //! );
 //! store.publish(&primary)?;
 //!
@@ -91,14 +91,23 @@
 pub mod checkpoint;
 pub mod drift;
 pub mod error;
+pub mod evidence;
 pub mod id;
 pub mod store;
 
 pub use checkpoint::{
-    checkpoint_schema_v1, Claim, EvidenceRef, PilotCheckpoint, Scope, Stance, CHECKPOINT_SCHEMA_V1,
-    MAX_CHECKPOINT_BYTES, MAX_EVIDENCE_REFS,
+    checkpoint_schema_v1, Claim, LegacyEvidenceRef, PilotCheckpoint, Scope, Stance,
+    CHECKPOINT_SCHEMA_V1, CHECKPOINT_SCHEMA_V2, MAX_CHECKPOINT_BYTES, MAX_EVIDENCE_REFS,
 };
-pub use drift::{compare, CitedClaim, DriftClass, DriftFinding, DriftReport, Side, Verdict};
+pub use drift::{
+    compare, compare_with_evidence, CitedClaim, DriftClass, DriftFinding, DriftReport, Side,
+    Verdict,
+};
 pub use error::CheckpointError;
+pub use evidence::{
+    completeness, EvidenceBytes, EvidenceCitation, EvidenceCompleteness, EvidenceRead, EvidenceRef,
+    EvidenceResolution, EvidenceStatus, MAX_EVIDENCE_BYTES, MAX_MISSION_EVIDENCE_BYTES,
+    MAX_MISSION_EVIDENCE_DIGESTS,
+};
 pub use id::{CheckpointId, ClaimId, FindingId, MissionId, SessionId};
 pub use store::{CheckpointStore, Publication};

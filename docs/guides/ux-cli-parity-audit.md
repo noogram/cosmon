@@ -86,8 +86,8 @@ a valid record leaves only by its own detach. A heartbeat is server-timed and ac
 seconds, detach is safe to repeat, and peers returns at most 100 attachments
 per page with a stable cursor and writes nothing. The client profile and proof
 setup are those of `work` (`config set attachment ID`, `work store-proof`).
-The mailbox routes (W7b) follow below; the checkpoint routes (W7c) are not
-mounted.
+The mailbox routes (W7b) and the checkpoint and evidence routes (W7c) follow
+below.
 
 ## Cross-machine pilot messages (issue #212 W7b)
 
@@ -270,14 +270,40 @@ so no help golden, man page or reference page lists it.
 
 | Capability | CLI | Native UI | Remote service |
 |---|---|---|---|
-| Publish a checkpoint under a retry-safe key | `cs sessions checkpoint publish --id <ID>` writes through the existing checkpoint store. The same id with the same content (publication time aside) exits 0 and writes nothing; other content under that id is refused. `--json` adds `duplicate` | No checkpoint publisher audited | S-CKPUT remains specified for W7; no route added |
-| Bound a checkpoint | Refuses more than 262144 serialised bytes, more than 100 evidence references (claims included), or evidence whose locator is a path or `file:` URL of the publisher's machine; nothing is written. `checkpoint show` and `list` refuse a stored record over 262144 bytes before reading it | None audited | S-CKGET and S-CKCMP remain specified for W7; no route added |
+| Publish a checkpoint under a retry-safe key | `cs sessions checkpoint publish --id <ID>` writes through the existing checkpoint store. The same id with the same content (publication time aside) exits 0 and writes nothing; other content under that id is refused. `--json` adds `duplicate` | No checkpoint publisher audited | `POST /v1/pilot/{mission}/checkpoints` and `cosmon-remote pilot checkpoint publish --file` (W7c, see below) |
+| Bound a checkpoint | Refuses more than 262144 serialised bytes, more than 100 evidence references (claims included), or evidence whose locator is a path or `file:` URL of the publisher's machine; nothing is written. `checkpoint show` and `list` refuse a stored record over 262144 bytes before reading it | None audited | The routes bound a checkpoint the same way; see below |
 
-Evidence-readability is not checked yet. The collaboration contract's
-2026-11-21 W7c amendment settles the rule (typed `{sha256, size}` references,
-upload before publication, per-mission admission); it mounts no route, so no
-capability row changes until W7c ships S-EVPUT and S-EVGET. Control handover (W6) is not
-shipped, so `takeover request|show` stay local advisory records.
+The local publication still accepts v1 locators and does not check that
+evidence is readable. Control handover (W6) is not shipped, so
+`takeover request|show` stay local advisory records.
+
+## Cross-machine checkpoints and evidence (issue #212 W7c)
+
+| Capability | Local CLI | Remote CLI / API |
+|---|---|---|
+| Admit evidence bytes for a mission | `cs sessions evidence put --mission ID FILE` reads a host file and prints `{sha256, size}` | `cosmon-remote pilot evidence put MISSION FILE`; `PUT /v1/pilot/{mission}/evidence/{sha256}` |
+| Read admitted evidence | `cs sessions evidence get --mission ID SHA256 [--out FILE]` | `cosmon-remote pilot evidence get MISSION SHA256 --out FILE`; `GET /v1/pilot/{mission}/evidence/{sha256}` |
+| Publish a checkpoint | `cs sessions checkpoint publish` (v1 locators, no readability check) | `cosmon-remote pilot checkpoint publish MISSION --file FILE`; `POST /v1/pilot/{mission}/checkpoints` (v2 only; every cited reference must be readable first) |
+| Read a checkpoint with the status of its evidence | `cs sessions checkpoint show` (record only) | `cosmon-remote pilot checkpoint show MISSION REVISION`; `GET /v1/pilot/{mission}/checkpoints/{revision}` |
+| Compare two checkpoints | `cs sessions drift` (unchanged output) | `cosmon-remote pilot checkpoint compare MISSION REVISION --against REVISION`; `GET /v1/pilot/{mission}/checkpoints/{revision}/comparison` |
+
+Both columns use the checkpoint store and the host content-addressed store.
+The differences are deliberate. A remote checkpoint declares
+`cosmon.checkpoint/v2` and cites evidence only as `{sha256, size}`; the local
+verb keeps accepting `cosmon.checkpoint/v1` and its free `locator`, which a
+remote reader reports `unresolvable`, so a host-local pilot that wants a
+remote reader to see its evidence admits the bytes with `cs sessions evidence
+put` and cites the printed reference in a v2 record. Evidence is admitted per
+mission: knowing a digest, or holding it as a mailbox body, grants nothing, and
+a digest admitted for no mission answers like one admitted for another. A blob
+is at most 1048576 bytes, a mission admits at most 1000 digests and 104857600
+bytes, and no verb removes evidence. Completeness is derived at each read,
+never stored, and certifies that the cited bytes exist and match, not that
+they support the claim. The remote comparison requires `--against` and adds an
+`unresolved_evidence` record for each reference that is not readable, so it
+never reports AGREE over an incomplete side; `cs sessions drift` supplies no
+statuses and its output is unchanged. The remote verbs read a local file or
+write a new one on the client machine; no path crosses the wire.
 
 ## Codex live lifecycle observations (issue #193)
 

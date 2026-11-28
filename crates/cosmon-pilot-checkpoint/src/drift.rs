@@ -42,7 +42,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::{Claim, EvidenceRef, PilotCheckpoint};
+use crate::checkpoint::{Claim, PilotCheckpoint};
+use crate::evidence::{EvidenceCitation, EvidenceResolution, EvidenceStatus};
 use crate::id::{CheckpointId, ClaimId, FindingId, MissionId};
 
 /// The three values a comparison can take.
@@ -118,6 +119,8 @@ pub enum DriftClass {
     ScopeAgreement,
     /// The same subject is held with the same stance on both sides.
     SubjectAgreement,
+    /// A cited reference was not readable at the time of resolution.
+    UnresolvedEvidence,
 }
 
 impl DriftClass {
@@ -133,9 +136,10 @@ impl DriftClass {
             | Self::ContradictoryIntent
             | Self::ContradictoryHypothesis
             | Self::MissingEvidence => Verdict::Finding,
-            Self::MissingCheckpoint | Self::MissionMismatch | Self::NoComparableClaim => {
-                Verdict::Inconclusive
-            }
+            Self::MissingCheckpoint
+            | Self::MissionMismatch
+            | Self::NoComparableClaim
+            | Self::UnresolvedEvidence => Verdict::Inconclusive,
             Self::ScopeAgreement | Self::SubjectAgreement => Verdict::Agree,
         }
     }
@@ -154,6 +158,7 @@ impl DriftClass {
             Self::NoComparableClaim => "no_comparable_claim",
             Self::ScopeAgreement => "scope_agreement",
             Self::SubjectAgreement => "subject_agreement",
+            Self::UnresolvedEvidence => "unresolved_evidence",
         }
     }
 }
@@ -161,8 +166,8 @@ impl DriftClass {
 /// One assertion, quoted from the checkpoint it came from.
 ///
 /// ADVISORY-DRIFT in a struct: a finding that could not fill two of these has
-/// nothing to advise about. `claim` is `None` only for scope items, which are
-/// declarations of the checkpoint rather than of a claim inside it.
+/// nothing to advise about. `claim` is `None` for checkpoint-wide declarations
+/// such as scope items and top-level evidence citations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitedClaim {
     /// Which checkpoint this came from.
@@ -179,7 +184,7 @@ pub struct CitedClaim {
     /// What this side cited for it. Empty is the point of
     /// [`DriftClass::MissingEvidence`].
     #[serde(default)]
-    pub evidence: Vec<EvidenceRef>,
+    pub evidence: Vec<EvidenceCitation>,
 }
 
 /// One comparison result: a class, its verdict, and the assertions that
@@ -199,7 +204,7 @@ pub struct DriftFinding {
     /// The assertions cited, in the order the finding reads.
     pub cited_claims: Vec<CitedClaim>,
     /// The union of the evidence cited by `cited_claims`, deduplicated.
-    pub evidence_refs: Vec<EvidenceRef>,
+    pub evidence_refs: Vec<EvidenceCitation>,
     /// Always `class.verdict()`.
     pub verdict: Verdict,
     /// One-line description of what fired, for a human reading the report.
@@ -296,6 +301,28 @@ pub fn compare(
     b: Option<&PilotCheckpoint>,
     now: DateTime<Utc>,
 ) -> DriftReport {
+    compare_inner(a, b, now, None)
+}
+
+/// Compare two checkpoints with their per-citation custody statuses.
+///
+/// An unreadable citation contributes its own inconclusive record. Existing
+/// findings still take precedence in the roll-up.
+#[must_use]
+pub fn compare_with_evidence(
+    a: &EvidenceResolution<'_>,
+    b: &EvidenceResolution<'_>,
+    now: DateTime<Utc>,
+) -> DriftReport {
+    compare_inner(Some(a.checkpoint), Some(b.checkpoint), now, Some((a, b)))
+}
+
+fn compare_inner(
+    a: Option<&PilotCheckpoint>,
+    b: Option<&PilotCheckpoint>,
+    now: DateTime<Utc>,
+    evidence: Option<(&EvidenceResolution<'_>, &EvidenceResolution<'_>)>,
+) -> DriftReport {
     let ids = (a.map(|c| c.id.clone()), b.map(|c| c.id.clone()));
 
     let (Some(a), Some(b)) = (a, b) else {
@@ -340,6 +367,10 @@ pub fn compare(
         now,
     ));
     findings.extend(missing_evidence(a, b, now));
+    if let Some((left, right)) = evidence {
+        findings.extend(unresolved_evidence(Side::A, left, &ids, now));
+        findings.extend(unresolved_evidence(Side::B, right, &ids, now));
+    }
 
     if findings.is_empty() {
         findings.push(finding(
@@ -544,6 +575,39 @@ fn missing_evidence(
     out
 }
 
+fn unresolved_evidence(
+    side: Side,
+    resolved: &EvidenceResolution<'_>,
+    ids: &CheckpointPairIds,
+    now: DateTime<Utc>,
+) -> Vec<DriftFinding> {
+    let checkpoint = resolved.checkpoint;
+    checkpoint
+        .evidence_locations()
+        .zip(resolved.statuses())
+        .enumerate()
+        .filter(|(_, (_, status))| **status != EvidenceStatus::Readable)
+        .map(|(index, ((claim, reference), status))| {
+            let mut cited = match claim {
+                Some(claim) => citation(side, &checkpoint.id, claim),
+                None => scope_citation(side, &checkpoint.id, "evidence_refs", reference.address()),
+            };
+            cited.evidence = vec![reference.clone()];
+            build_finding(
+                DriftClass::UnresolvedEvidence,
+                ids,
+                vec![cited],
+                format!(
+                    "side {side:?} evidence reference {} is {status:?}",
+                    index + 1
+                ),
+                now,
+                Some(index),
+            )
+        })
+        .collect()
+}
+
 fn citation(side: Side, checkpoint: &CheckpointId, claim: &Claim) -> CitedClaim {
     CitedClaim {
         side,
@@ -564,7 +628,18 @@ fn finding(
     detail: String,
     now: DateTime<Utc>,
 ) -> DriftFinding {
-    let mut evidence_refs: Vec<EvidenceRef> = cited_claims
+    build_finding(class, ids, cited_claims, detail, now, None)
+}
+
+fn build_finding(
+    class: DriftClass,
+    ids: &CheckpointPairIds,
+    cited_claims: Vec<CitedClaim>,
+    detail: String,
+    now: DateTime<Utc>,
+    evidence_index: Option<usize>,
+) -> DriftFinding {
+    let mut evidence_refs: Vec<EvidenceCitation> = cited_claims
         .iter()
         .flat_map(|c| c.evidence.iter().cloned())
         .collect();
@@ -572,7 +647,7 @@ fn finding(
     evidence_refs.dedup();
 
     DriftFinding {
-        id: derive_id(class, ids, &cited_claims),
+        id: derive_id(class, ids, &cited_claims, evidence_index),
         checkpoint_a: ids.0.clone(),
         checkpoint_b: ids.1.clone(),
         class,
@@ -589,19 +664,27 @@ fn finding(
 /// `created_at` is excluded on purpose: re-running the same comparison an hour
 /// later must yield the same id, or an operator cannot tell a repeat from a new
 /// finding.
-fn derive_id(class: DriftClass, ids: &CheckpointPairIds, cited: &[CitedClaim]) -> FindingId {
+fn derive_id(
+    class: DriftClass,
+    ids: &CheckpointPairIds,
+    cited: &[CitedClaim],
+    evidence_index: Option<usize>,
+) -> FindingId {
     #[derive(Serialize)]
     struct Seed<'a> {
         class: &'a str,
         a: Option<&'a str>,
         b: Option<&'a str>,
         cites: Vec<(u8, &'a str, Option<&'a str>)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        evidence_index: Option<usize>,
     }
 
     let seed = Seed {
         class: class.as_str(),
         a: ids.0.as_ref().map(CheckpointId::as_str),
         b: ids.1.as_ref().map(CheckpointId::as_str),
+        evidence_index,
         cites: cited
             .iter()
             .map(|c| {
@@ -678,6 +761,7 @@ mod tests {
             DriftClass::NoComparableClaim,
             DriftClass::ScopeAgreement,
             DriftClass::SubjectAgreement,
+            DriftClass::UnresolvedEvidence,
         ] {
             let f = finding(class, &(None, None), Vec::new(), String::new(), at(0));
             assert_eq!(f.verdict, class.verdict(), "{class:?}");
@@ -737,18 +821,18 @@ mod tests {
         a.current_hypotheses.push(
             Claim::new("h1", "s", Stance::Affirm, "first")
                 .unwrap()
-                .with_evidence([EvidenceRef::new("e")]),
+                .with_evidence([crate::LegacyEvidenceRef::new("e").into()]),
         );
         a.current_hypotheses.push(
             Claim::new("h2", "s", Stance::Deny, "second")
                 .unwrap()
-                .with_evidence([EvidenceRef::new("e")]),
+                .with_evidence([crate::LegacyEvidenceRef::new("e").into()]),
         );
         let mut b = cp("cp-b", "sess-b");
         b.current_hypotheses.push(
             Claim::new("h3", "s", Stance::Affirm, "theirs")
                 .unwrap()
-                .with_evidence([EvidenceRef::new("e")]),
+                .with_evidence([crate::LegacyEvidenceRef::new("e").into()]),
         );
 
         let r = compare(Some(&a), Some(&b), at(0));

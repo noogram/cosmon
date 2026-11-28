@@ -23,7 +23,8 @@
 //! method, so no request can edit its own grant. Work routes use this boundary
 //! in [`crate::routes::work`], the W7a presence routes in
 //! [`crate::routes::pilot`] and the W7b mailbox routes in
-//! [`crate::routes::pilot_mailbox`]; the checkpoint routes remain reserved.
+//! [`crate::routes::pilot_mailbox`] and the W7c checkpoint and evidence routes in
+//! [`crate::routes::pilot_checkpoint`].
 
 use cosmon_core::collaboration::{
     AdmissionRequest, AdmittedCollaborator, AdmittedIdentity, AttachmentId, AttachmentProof,

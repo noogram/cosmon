@@ -88,6 +88,9 @@ sessions checkpoint publish
 sessions checkpoint stage
 sessions checkpoint list
 sessions checkpoint show
+sessions evidence
+sessions evidence put
+sessions evidence get
 sessions drift
 sessions takeover
 sessions takeover show

@@ -170,3 +170,143 @@ fn send_dto_refuses_author_and_mission_fields() {
         assert!(serde_json::from_value::<SendRequest>(forged).is_err());
     }
 }
+
+fn pilot_client(server: &MockServer) -> Client {
+    let mut profile = Profile::from_host(server.uri());
+    profile.sub = "pilot".into();
+    profile.aud = "cosmon-rpp".into();
+    profile.oidc_url = "https://issuer.invalid".into();
+    profile.phone_home = false;
+    Client::new(&profile, Some("test-bearer".into())).unwrap()
+}
+
+/// W7c: the checkpoint and evidence verbs reach the five routes with
+/// attachment evidence; the evidence path carries the SHA-256 the client
+/// computed from the bytes it sends.
+#[tokio::test]
+async fn pilot_commands_reach_the_checkpoint_and_evidence_routes_with_attachment_evidence() {
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let client = pilot_client(&server);
+    let attachment = AttachmentId::from_random([1; 8]);
+    let proof = AttachmentProof::from_secret_bytes([2; 32]);
+    let base = || {
+        Mock::given(header("authorization", "Bearer test-bearer"))
+            .and(header("cosmon-attachment", attachment.as_str()))
+            .and(header("cosmon-attachment-proof", proof.expose_secret()))
+    };
+    let mission = "task-20261128-b000";
+    let evidence = b"cited bytes".to_vec();
+    let digest = format!("{:x}", Sha256::digest(&evidence));
+    let checkpoint = json!({"schema":"cosmon.checkpoint/v2","id":"cp-1","lease_epoch":1});
+    base()
+        .and(method("PUT"))
+        .and(path(format!("/v1/pilot/{mission}/evidence/{digest}")))
+        .and(header("content-type", "application/octet-stream"))
+        .and(wiremock::matchers::body_bytes(evidence.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"evidence":{}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    base()
+        .and(method("GET"))
+        .and(path(format!("/v1/pilot/{mission}/evidence/{digest}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(evidence.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    base()
+        .and(method("POST"))
+        .and(path(format!("/v1/pilot/{mission}/checkpoints")))
+        .and(body_json(checkpoint.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"duplicate":false})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    base()
+        .and(method("GET"))
+        .and(path(format!("/v1/pilot/{mission}/checkpoints/cp-1")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"completeness":"complete"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    base()
+        .and(method("GET"))
+        .and(path(format!(
+            "/v1/pilot/{mission}/checkpoints/cp-1/comparison"
+        )))
+        .and(query_param("against", "cp-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"drift":{}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client
+        .pilot_evidence_put(mission, evidence.clone(), &attachment, &proof)
+        .await
+        .unwrap();
+    let fetched = client
+        .pilot_evidence_get(mission, &digest, &attachment, &proof)
+        .await
+        .unwrap();
+    assert_eq!(fetched, evidence);
+    client
+        .pilot_checkpoint_publish(mission, &attachment, &proof, &checkpoint)
+        .await
+        .unwrap();
+    client
+        .pilot_checkpoint_show(mission, "cp-1", &attachment, &proof)
+        .await
+        .unwrap();
+    client
+        .pilot_checkpoint_compare(mission, "cp-1", "cp-2", &attachment, &proof)
+        .await
+        .unwrap();
+}
+
+/// A host that answers an evidence read with other bytes than the digest
+/// names does not get them accepted: the client re-hashes what it receives.
+#[tokio::test]
+async fn evidence_get_refuses_bytes_that_do_not_match_the_requested_digest() {
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let client = pilot_client(&server);
+    let attachment = AttachmentId::from_random([1; 8]);
+    let proof = AttachmentProof::from_secret_bytes([2; 32]);
+    let digest = format!("{:x}", Sha256::digest(b"what was asked for"));
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"something else".to_vec()))
+        .mount(&server)
+        .await;
+    let error = client
+        .pilot_evidence_get("task-20261128-b000", &digest, &attachment, &proof)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("do not match"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A refusal of an evidence read surfaces the host's code, not bytes.
+#[tokio::test]
+async fn evidence_get_surfaces_a_host_refusal() {
+    let server = MockServer::start().await;
+    let client = pilot_client(&server);
+    let attachment = AttachmentId::from_random([1; 8]);
+    let proof = AttachmentProof::from_secret_bytes([2; 32]);
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(422).set_body_json(json!({"error":"evidence_unreadable"})),
+        )
+        .mount(&server)
+        .await;
+    let error = client
+        .pilot_evidence_get("task-20261128-b000", &"0".repeat(64), &attachment, &proof)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, cosmon_remote::Error::Api { status: 422, body, .. } if body["error"] == "evidence_unreadable"),
+        "unexpected error: {error:?}"
+    );
+}
