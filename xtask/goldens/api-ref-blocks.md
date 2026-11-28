@@ -1,5 +1,5 @@
 ===== routes-v1 =====
-**69 routes `/v1/` gelées** — recomptées depuis le canon à chaque génération (`crates/cosmon-rpp-adapter/data/surface_events.txt`, cosmon). La colonne *Effet* est dérivée du scope requis (godel C5 : un scope distinct par effet coûteux ou irréversible, ADR-080 §6.5) — jamais éditée à la main.
+**74 routes `/v1/` gelées** — recomptées depuis le canon à chaque génération (`crates/cosmon-rpp-adapter/data/surface_events.txt`, cosmon). La colonne *Effet* est dérivée du scope requis (godel C5 : un scope distinct par effet coûteux ou irréversible, ADR-080 §6.5) — jamais éditée à la main.
 
 | # | Famille | Méthode | Path | Scope requis | §8p | Effet |
 |---|---|---|---|---|---|---|
@@ -72,8 +72,13 @@
 | 67 | pilot | POST | `/v1/pilot/{mission}/messages` | `cosmon:sessions:write` | adapter-only |  |
 | 68 | pilot | GET | `/v1/pilot/{mission}/messages` | `cosmon:sessions:read` | adapter-only |  |
 | 69 | pilot | POST | `/v1/pilot/{mission}/messages/{key}/ack` | `cosmon:sessions:write` | adapter-only |  |
+| 70 | pilot | POST | `/v1/pilot/{mission}/checkpoints` | `cosmon:sessions:write` | adapter-only |  |
+| 71 | pilot | GET | `/v1/pilot/{mission}/checkpoints/{revision}` | `cosmon:sessions:read` | adapter-only |  |
+| 72 | pilot | GET | `/v1/pilot/{mission}/checkpoints/{revision}/comparison` | `cosmon:sessions:read` | adapter-only |  |
+| 73 | pilot | PUT | `/v1/pilot/{mission}/evidence/{sha256}` | `cosmon:sessions:write` | adapter-only |  |
+| 74 | pilot | GET | `/v1/pilot/{mission}/evidence/{sha256}` | `cosmon:sessions:read` | adapter-only |  |
 
-Découpage : **22** molecule + **3** artifact + **3** harvest + **5** auth-claude + **8** observ. + **2** avatar-canal + **5** avatar-life + **9** admin + **5** work + **7** pilot = **69**.
+Découpage : **22** molecule + **3** artifact + **3** harvest + **5** auth-claude + **8** observ. + **2** avatar-canal + **5** avatar-life + **9** admin + **5** work + **12** pilot = **74**.
 
 ===== bijection-8p =====
 | Route | Statut bijection (§8p) |
@@ -147,6 +152,11 @@ Découpage : **22** molecule + **3** artifact + **3** harvest + **5** auth-claud
 | `POST /v1/pilot/{mission}/messages` | ⊘ exempte (adapter-only) |
 | `GET /v1/pilot/{mission}/messages` | ⊘ exempte (adapter-only) |
 | `POST /v1/pilot/{mission}/messages/{key}/ack` | ⊘ exempte (adapter-only) |
+| `POST /v1/pilot/{mission}/checkpoints` | ⊘ exempte (adapter-only) |
+| `GET /v1/pilot/{mission}/checkpoints/{revision}` | ⊘ exempte (adapter-only) |
+| `GET /v1/pilot/{mission}/checkpoints/{revision}/comparison` | ⊘ exempte (adapter-only) |
+| `PUT /v1/pilot/{mission}/evidence/{sha256}` | ⊘ exempte (adapter-only) |
+| `GET /v1/pilot/{mission}/evidence/{sha256}` | ⊘ exempte (adapter-only) |
 
-Bijection liée : **26** (20 molecule + 1 avatar-canal + 5 avatar-life). Exemptes : **43**. Total : **69** — recompté depuis le canon (colonne `exposure`) à chaque génération.
+Bijection liée : **26** (20 molecule + 1 avatar-canal + 5 avatar-life). Exemptes : **48**. Total : **74** — recompté depuis le canon (colonne `exposure`) à chaque génération.
 

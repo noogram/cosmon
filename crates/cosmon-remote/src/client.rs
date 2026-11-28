@@ -1301,6 +1301,117 @@ impl Client {
         decode_json(self.send(rb).await?).await
     }
 
+    /// Publish a v2 checkpoint of the bound attachment; idempotent by id.
+    /// The host refuses it unless every cited evidence reference is readable
+    /// for the mission, and takes mission and author from the binding.
+    pub async fn pilot_checkpoint_publish(
+        &self,
+        mission: &str,
+        attachment: &cosmon_core::collaboration::AttachmentId,
+        proof: &cosmon_core::collaboration::AttachmentProof,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let rb = self
+            .work_req(
+                canon::POST_V1_PILOT_MISSION_CHECKPOINTS,
+                &[mission],
+                attachment,
+                proof,
+            )?
+            .json(body);
+        decode_json(self.send(rb).await?).await
+    }
+
+    /// Read one checkpoint revision with the status of each cited reference.
+    pub async fn pilot_checkpoint_show(
+        &self,
+        mission: &str,
+        revision: &str,
+        attachment: &cosmon_core::collaboration::AttachmentId,
+        proof: &cosmon_core::collaboration::AttachmentProof,
+    ) -> Result<serde_json::Value> {
+        let rb = self.work_req(
+            canon::GET_V1_PILOT_MISSION_CHECKPOINTS_REVISION,
+            &[mission, revision],
+            attachment,
+            proof,
+        )?;
+        decode_json(self.send(rb).await?).await
+    }
+
+    /// Compare a revision against another revision of the same mission.
+    pub async fn pilot_checkpoint_compare(
+        &self,
+        mission: &str,
+        revision: &str,
+        against: &str,
+        attachment: &cosmon_core::collaboration::AttachmentId,
+        proof: &cosmon_core::collaboration::AttachmentProof,
+    ) -> Result<serde_json::Value> {
+        let rb = self
+            .work_req(
+                canon::GET_V1_PILOT_MISSION_CHECKPOINTS_REVISION_COMPARISON,
+                &[mission, revision],
+                attachment,
+                proof,
+            )?
+            .query(&[("against", against)]);
+        decode_json(self.send(rb).await?).await
+    }
+
+    /// Admit `bytes` as evidence of the mission under their SHA-256, computed
+    /// here; safe to repeat. The host re-hashes the body against the path.
+    pub async fn pilot_evidence_put(
+        &self,
+        mission: &str,
+        bytes: Vec<u8>,
+        attachment: &cosmon_core::collaboration::AttachmentId,
+        proof: &cosmon_core::collaboration::AttachmentProof,
+    ) -> Result<serde_json::Value> {
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let rb = self
+            .work_req(
+                canon::PUT_V1_PILOT_MISSION_EVIDENCE_SHA256,
+                &[mission, &digest],
+                attachment,
+                proof,
+            )?
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+        decode_json(self.send(rb).await?).await
+    }
+
+    /// Read the bytes of evidence admitted for the mission. The host
+    /// verified them against `sha256` at this read; they are re-checked here
+    /// before being returned.
+    pub async fn pilot_evidence_get(
+        &self,
+        mission: &str,
+        sha256: &str,
+        attachment: &cosmon_core::collaboration::AttachmentId,
+        proof: &cosmon_core::collaboration::AttachmentProof,
+    ) -> Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        let rb = self.work_req(
+            canon::GET_V1_PILOT_MISSION_EVIDENCE_SHA256,
+            &[mission, sha256],
+            attachment,
+            proof,
+        )?;
+        let resp = self.send(rb).await?;
+        if !resp.status().is_success() {
+            return Err(api_error_from(resp).await);
+        }
+        let bytes = resp.bytes().await?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(Error::Config(
+                "the host returned bytes that do not match the requested SHA-256".into(),
+            ));
+        }
+        Ok(bytes.to_vec())
+    }
+
     fn work_req(
         &self,
         route: &CanonRoute,

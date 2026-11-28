@@ -12,9 +12,13 @@ description = "PilotCheckpoint publication and tri-valued drift comparison (miss
 
 [dependencies]
 chrono = { workspace = true }
+cosmon-core = { workspace = true }
+cosmon-filestore = { workspace = true }
 cosmon-hash = { workspace = true }
+fs2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 

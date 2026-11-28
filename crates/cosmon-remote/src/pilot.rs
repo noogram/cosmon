@@ -34,3 +34,7 @@ pub struct SendRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_secs: Option<u64>,
 }
+
+/// The largest evidence blob the host admits (S-EVPUT); the client refuses a
+/// larger file before reading more of it.
+pub const MAX_EVIDENCE_BYTES: u64 = 1_048_576;

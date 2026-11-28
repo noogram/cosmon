@@ -19,6 +19,9 @@ this stage.
 
 ## [Unreleased]
 
+- `cosmon-remote pilot checkpoint publish|show|compare` and `pilot evidence put|get` reach five new RPP routes under `/v1/pilot/{mission}/checkpoints` and `/v1/pilot/{mission}/evidence/{sha256}` (#212 W7c). A remote checkpoint declares `cosmon.checkpoint/v2` and cites evidence only as `{sha256, size}` of bytes already uploaded for the mission; publication is refused, and writes nothing, unless every cited reference is readable. Reads resolve each reference at the time of the read (`readable`, `unknown`, `missing`, `mismatched`, `unresolvable`) and never store completeness; a store failure is `custody_unavailable`, never a status. Evidence is admitted per mission, up to 1000 digests and 104857600 bytes (`evidence_limit`), at most 1048576 bytes a blob, and no route removes it. The comparison requires `against` and never reports AGREE over an incomplete side. New code `unknown_checkpoint` (404).
+- `cs sessions evidence put --mission <ID> <FILE>` admits a host file as evidence of a mission and prints the `{sha256, size}` a v2 checkpoint cites; `evidence get` reads it back. `cs sessions checkpoint publish` and `drift` are unchanged.
+
 - `cs peek` and `cs pulse --json` show OpenCode 2 worker tokens, reported cost, provider/model, and terminal rate-limit or quota refusals (#243).
 - `cs peek` shows agy token usage and quota stops with the provider's reset delay. The existing usage event stream supplies agy totals to `cs pulse` (#241).
 - An agy worker's pane is readable and stays open after the brief: agy runs in its multi-turn print mode under a hidden `cs agy-pane` driver, a line typed into the pane or sent with `cs whisper` is the next turn, and the raw stream is still appended to `agy-stream.jsonl`, so `cs peek` keeps reading usage and quota stops. The pane ends when agy exits, with agy's exit status in the pane and in `agy-exit.code` (#240).
