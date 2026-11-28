@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! DeepSeek Harness (`dsh`) worker launch — sibling of [`crate::agy`]
+//! `DeepSeek` Harness (`dsh`) worker launch — sibling of [`crate::agy`]
 //! (issue #244).
 //!
 //! `dsh`'s `headless` profile answers one task and exits:

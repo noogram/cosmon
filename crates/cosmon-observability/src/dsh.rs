@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! DeepSeek Harness (`dsh`) run-event receipt: usage, final status and
+//! `DeepSeek` Harness (`dsh`) run-event receipt: usage, final status and
 //! provider refusals (issue #244).
 //!
 //! A `dsh` worker runs one `dsh --profile headless --json` process per turn.
@@ -33,6 +33,8 @@ use cosmon_core::usage::UsageRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::usage_projection::add_count;
+
 /// Cumulative token counts over every step recorded in the receipt.
 ///
 /// `None` is "not observed", never zero: one step without a sample makes the
@@ -50,10 +52,6 @@ pub struct DshTotals {
     pub output: Option<u64>,
     /// Reasoning subset of output, when the provider reports it.
     pub reasoning: Option<u64>,
-}
-
-fn add_count(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    a?.checked_add(b?)
 }
 
 impl DshTotals {

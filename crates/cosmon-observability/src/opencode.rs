@@ -6,6 +6,8 @@ use cosmon_core::usage::UsageRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::usage_projection::add_count;
+
 /// Provider and terminal refusal attributed to an `OpenCode` worker's session.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpencodeStatus {
@@ -82,10 +84,6 @@ pub struct OpencodeTotals {
     pub reasoning: Option<u64>,
     /// `OpenCode`'s USD estimate for the recorded steps.
     pub cost_usd: Option<f64>,
-}
-
-fn add_count(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    a?.checked_add(b?)
 }
 
 impl OpencodeTotals {

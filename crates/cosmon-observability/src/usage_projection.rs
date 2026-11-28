@@ -285,6 +285,12 @@ pub fn format_receipt_usage<'a>(
     parts.join(separator)
 }
 
+/// Sum two optional token counts: unknown when either is unknown or the sum
+/// overflows, so a partial total never reads as a complete one.
+pub(crate) fn add_count(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a?.checked_add(b?)
+}
+
 pub(crate) fn format_token_columns(
     counts: [Option<u64>; 4],
     format: impl Fn(u64) -> String,

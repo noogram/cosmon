@@ -8377,7 +8377,7 @@ fn aider_default_model() -> &'static str {
 ///    `gpt-4o-mini`.
 ///
 /// The structural reason the config tier is first: a free-rider build
-/// (`openai`-named Adapter routed to xAI/Moonshot/DeepSeek via `base_url`)
+/// (`openai`-named Adapter routed to xAI/Moonshot/`DeepSeek` via `base_url`)
 /// is otherwise vulnerable to the "first vendor key in the shell wins
 /// silently" trap — a request meant for `api.x.ai` could leak to
 /// `api.openai.com` with a Grok model identifier, producing a 404. The
