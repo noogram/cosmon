@@ -322,6 +322,16 @@ fn a_quota_refusal_ends_the_pane_and_reaches_peek() {
         row["usage"][0]["tokens"]["input_tokens"]["status"], "unavailable",
         "the refused step reported no usage: {row}"
     );
+    let snapshot = Command::new(env!("CARGO_BIN_EXE_cs"))
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args(["peek", "--snapshot"])
+        .output()
+        .unwrap();
+    let snapshot = String::from_utf8_lossy(&snapshot.stdout);
+    assert!(snapshot.contains("-/-/-/-"), "{snapshot}");
+    assert!(snapshot.contains("error QUOTA"), "{snapshot}");
+    assert!(snapshot.contains("quota-exhausted"), "{snapshot}");
 }
 
 /// The plain-text `cs peek --no-tui` stream shows the dsh line once.
