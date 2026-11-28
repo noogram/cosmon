@@ -608,7 +608,8 @@ fn tackle_whisper_and_peek_a_dsh_worker_in_tmux() {
 }
 
 /// A dsh of another version is refused by `cs tackle` itself, before any
-/// pane exists, with both versions in the message.
+/// pane or dsh run, with both versions in the message, and the molecule can
+/// be tackled again once the tested version is installed.
 #[test]
 fn tackle_refuses_an_untested_dsh_version() {
     let Some(rig) = TmuxRig::new() else { return };
@@ -629,6 +630,17 @@ fn tackle_refuses_an_untested_dsh_version() {
         .unwrap()
         .success();
     assert!(!pane_exists, "no pane was created");
+
+    // The refusal leaves the molecule re-tacklable: with the tested version
+    // installed, a plain `cs tackle` (no --force) dispatches it.
+    fs::remove_file(rig.bins.join("dsh.version")).unwrap();
+    let retry = rig.cs_output(&["tackle", &id, "--adapter", "dsh", "--name", "dsh-old"]);
+    assert!(
+        retry.status.success(),
+        "re-tackle after a version refusal: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert!(wait_for(Duration::from_secs(60), || runs(&record) == 1));
 }
 
 /// Launch-time refusals that name the adapter: a harness setting (dsh has no

@@ -222,9 +222,9 @@ Each choice has a reason:
 
 - **Version pin.** dsh is a developer preview whose README announces
   compatibility-breaking changes. The adapter was written against dsh
-  0.2.3-alpha.3, and `cs tackle` runs `dsh --version` before it creates
-  anything: any other version, or no readable version, is refused with both
-  versions named. A renamed usage field or failure code would otherwise show
+  0.2.3-alpha.3, and `cs tackle` runs `dsh --version` before it starts a
+  pane or a dsh run: any other version, or no readable version, is refused
+  with both versions named, and the molecule can be tackled again. A renamed usage field or failure code would otherwise show
   plausible counters or hide a quota refusal, and a warning printed by a
   detached `cs tackle` is read by nobody. Install the tested version, or
   update the adapter.

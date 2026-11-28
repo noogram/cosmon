@@ -8214,8 +8214,9 @@ fn spawn_agy_and_prompt(
 
 /// dsh branch of [`spawn_and_prompt`] (issue #244).
 ///
-/// Checks the installed dsh version before anything is created, so a refusal
-/// reaches the caller of `cs tackle` instead of dying in a pane. The pane runs
+/// Checks the installed dsh version before any pane or dsh run, so a refusal
+/// reaches the caller of `cs tackle` instead of dying in a pane, and the
+/// molecule can be tackled again. The pane runs
 /// this `cs` binary's hidden `dsh-pane` driver, which starts one headless dsh
 /// run per turn. A model pin must be `<provider>/<model>`, carried as a
 /// `--patch` overlay because headless dsh has no `--model` flag;
