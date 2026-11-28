@@ -70,8 +70,8 @@ use cosmon_core::presence::Presence;
 use cosmon_filestore::{FileStore, PresenceStore};
 use cosmon_filestore::{MinisignOperatorVerifier, TAKEOVER_PUBKEY_ENV, TAKEOVER_PUBKEY_REL};
 use cosmon_pilot_checkpoint::{
-    compare, CheckpointStore, Claim, EvidenceRef, MissionId, PilotCheckpoint, Scope,
-    SessionId as CheckpointSessionId, Stance,
+    compare, CheckpointStore, Claim, EvidenceCitation, LegacyEvidenceRef, MissionId,
+    PilotCheckpoint, Scope, SessionId as CheckpointSessionId, Stance,
 };
 use cosmon_session_probe::{
     ClaudeProbe, CodexProbe, Cursor, DiscoveryFilter, ProbeRegistry, ProviderSessionRef,
@@ -1731,12 +1731,12 @@ fn parse_claim(id: &str, raw: &str) -> anyhow::Result<Claim> {
 }
 
 /// Parse `LOCATOR[#DIGEST]` into an evidence reference.
-fn parse_evidence(raw: &str) -> EvidenceRef {
+fn parse_evidence(raw: &str) -> EvidenceCitation {
     match raw.rsplit_once('#') {
         Some((locator, digest)) if !locator.is_empty() && !digest.is_empty() => {
-            EvidenceRef::pinned(locator, digest)
+            LegacyEvidenceRef::pinned(locator, digest).into()
         }
-        _ => EvidenceRef::new(raw),
+        _ => LegacyEvidenceRef::new(raw).into(),
     }
 }
 
@@ -1796,12 +1796,13 @@ struct DraftEvidenceRef {
     digest: Option<String>,
 }
 
-impl From<DraftEvidenceRef> for EvidenceRef {
+impl From<DraftEvidenceRef> for EvidenceCitation {
     fn from(value: DraftEvidenceRef) -> Self {
-        Self {
+        LegacyEvidenceRef {
             locator: value.locator,
             digest: value.digest,
         }
+        .into()
     }
 }
 
@@ -2218,7 +2219,7 @@ fn run_checkpoint_show(ctx: &Context, args: &CheckpointShowArgs) -> anyhow::Resu
         println!("  question  {q}");
     }
     for e in &cp.evidence_refs {
-        println!("  evidence  {}", e.locator);
+        println!("  evidence  {}", e.address());
     }
     Ok(())
 }
@@ -2239,7 +2240,7 @@ fn render_claim(c: &Claim) -> String {
                 " ← {}",
                 c.evidence
                     .iter()
-                    .map(|e| e.locator.clone())
+                    .map(EvidenceCitation::address)
                     .collect::<Vec<_>>()
                     .join(", ")
             )

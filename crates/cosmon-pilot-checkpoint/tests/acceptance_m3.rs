@@ -101,7 +101,7 @@ fn a_contradictory_intent_is_detected_and_quotes_both_pilots() {
     let locators: Vec<&str> = finding
         .evidence_refs
         .iter()
-        .map(|e| e.locator.as_str())
+        .map(cosmon_pilot_checkpoint::EvidenceCitation::address)
         .collect();
     assert!(locators.contains(&"justfile"), "{locators:?}");
 }
@@ -141,7 +141,7 @@ fn a_claim_on_a_shared_subject_with_no_evidence_is_detected() {
     let counterpart = &finding.cited_claims[1];
     assert_eq!(counterpart.side, Side::A);
     assert_eq!(
-        counterpart.evidence[0].locator,
+        counterpart.evidence[0].address(),
         "crates/cosmon-session-probe/src/port.rs"
     );
 }
