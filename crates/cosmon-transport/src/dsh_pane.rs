@@ -632,4 +632,45 @@ mod tests {
         let err = run(&config, std::io::empty(), Shared::default(), None).unwrap_err();
         assert!(matches!(err, DshPaneError::MoleculeDir(_)), "{err}");
     }
+
+    #[test]
+    fn a_stale_exit_code_that_cannot_be_removed_stops_before_dsh_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the exit-code file goes cannot be removed as a file.
+        std::fs::create_dir(dir.path().join(EXIT_CODE_FILE)).unwrap();
+        let config = fake_dsh(dir.path());
+        let err = run(&config, std::io::empty(), Shared::default(), None).unwrap_err();
+        assert!(matches!(err, DshPaneError::MoleculeDir(_)), "{err}");
+        assert!(
+            tasks(dir.path()).is_empty(),
+            "dsh must not run when the previous exit code cannot be cleared"
+        );
+    }
+
+    #[test]
+    fn every_receipt_line_is_whole_including_an_unterminated_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fake_dsh(dir.path());
+        std::fs::write(
+            &config.program,
+            "#!/bin/sh\ncat >/dev/null\n\
+             printf '%s\\n' '{\"type\":\"session\",\"sessionId\":\"s\"}'\n\
+             printf 'dsh: no newline' >&2\n",
+        )
+        .unwrap();
+        config.prompt = "brief".into();
+        let code = run(&config, std::io::empty(), Shared::default(), None).unwrap();
+        assert_eq!(code, 0);
+        let receipt = std::fs::read_to_string(dir.path().join(RECEIPT_FILE)).unwrap();
+        let mut lines: Vec<&str> = receipt.split_inclusive('\n').collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                "dsh: no newline\n",
+                "{\"type\":\"session\",\"sessionId\":\"s\"}\n"
+            ],
+            "{receipt:?}"
+        );
+    }
 }

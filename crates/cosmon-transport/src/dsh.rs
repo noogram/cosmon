@@ -431,4 +431,42 @@ mod tests {
         assert!(matches!(err, DshError::VersionUnknown { .. }), "{err}");
         assert!(err.to_string().contains("refuses an unknown version"));
     }
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("dsh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn probe_version_reads_the_first_line_of_dsh_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = script(
+            dir.path(),
+            "[ \"$1\" = --version ] && printf '0.2.3-alpha.3\\nextra\\n'",
+        );
+        assert_eq!(probe_version(&ok).unwrap(), "0.2.3-alpha.3");
+        let other = script(dir.path(), "echo 0.3.0");
+        assert!(matches!(
+            probe_version(&other),
+            Err(DshError::UnsupportedVersion { found }) if found == "0.3.0"
+        ));
+    }
+
+    #[test]
+    fn a_failing_or_silent_version_probe_is_an_unknown_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = script(dir.path(), "echo 0.2.3-alpha.3; exit 2");
+        let err = probe_version(&failing).unwrap_err();
+        assert!(matches!(err, DshError::VersionUnknown { .. }), "{err}");
+        assert!(err.to_string().contains("exited with"), "{err}");
+        let silent = script(dir.path(), "exit 0");
+        let err = probe_version(&silent).unwrap_err();
+        assert!(err.to_string().contains("printed no version"), "{err}");
+    }
 }

@@ -265,15 +265,21 @@ mod tests {
     fn sums_steps_across_runs_and_keeps_the_latest_outcome() {
         let receipt = parse_dsh_receipt(lines(&[
             json!({"type":"session","sessionId":"session-a","cwd":"/w"}),
+            json!({"type":"status","phase":"turn_start","turn":1}),
             step(
                 json!({"inputTokens":10,"outputTokens":4,"cacheReadTokens":90,"cacheWriteTokens":0}),
             ),
+            json!({"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}),
             json!({"type":"final","sessionId":"session-a","reason":{"kind":"completed"},"text":"ok"}),
             json!({"type":"session","sessionId":"session-a","cwd":"/w"}),
             step(json!({"inputTokens":5,"outputTokens":2,"totalTokens":107,"cacheReadTokens":100})),
         ]));
         let totals = receipt.totals.expect("two steps ended");
-        assert_eq!(totals.input, Some(100 + 105));
+        assert_eq!(
+            totals.input,
+            Some(100 + 105),
+            "turn status events are not steps"
+        );
         assert_eq!(totals.cache_read, Some(190));
         assert_eq!(totals.cache_write, None, "the second step omitted it");
         assert_eq!(totals.output, Some(6));
@@ -344,6 +350,10 @@ mod tests {
     #[test]
     fn outcomes_follow_the_final_reason_and_the_error_event() {
         let outcome = |events: &[Value]| parse_dsh_receipt(lines(events)).status.outcome;
+        assert_eq!(
+            outcome(&[json!({"type":"final","reason":{"kind":"completed"},"text":"ok"})]),
+            Some(DshOutcome::Completed)
+        );
         assert_eq!(
             outcome(&[json!({"type":"final","reason":{"kind":"aborted"},"text":""})]),
             Some(DshOutcome::Aborted)

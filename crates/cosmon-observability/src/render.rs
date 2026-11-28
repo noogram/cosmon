@@ -1051,4 +1051,37 @@ mod tests {
         assert_ne!(baseline, perturbed);
         assert!(perturbed.contains("~ 07"));
     }
+
+    #[test]
+    fn a_dsh_worker_row_shows_unknown_counts_its_outcome_and_refusal() {
+        use crate::dsh::{DshOutcome, DshRefusal, DshStatus};
+        use crate::EnergyBudget;
+        let worker = Worker {
+            id: "w-dsh".into(),
+            molecule_id: Some("mol-dsh".into()),
+            session: "cosmon-dsh".into(),
+            energy: EnergyBudget {
+                dsh: Some(DshStatus {
+                    outcome: Some(DshOutcome::Error {
+                        code: Some("QUOTA".into()),
+                    }),
+                    refusal: Some(DshRefusal::QuotaExhausted),
+                }),
+                ..EnergyBudget::default()
+            },
+            live: "dead".into(),
+            role: crate::worker::WorkerRole::Cognition,
+        };
+        assert!(
+            worker_row(&worker).contains("-/-/-/-"),
+            "unobserved counts are dashes, not zeros: {}",
+            worker_row(&worker)
+        );
+        let lines = worker_usage_lines(&worker);
+        assert!(lines.contains(&"    error QUOTA".to_owned()), "{lines:?}");
+        assert!(
+            lines.contains(&"    quota-exhausted".to_owned()),
+            "{lines:?}"
+        );
+    }
 }
