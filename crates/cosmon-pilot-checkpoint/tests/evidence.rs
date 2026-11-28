@@ -586,3 +586,26 @@ fn an_inconsistent_admission_fails_closed_without_rewriting_it() {
     ));
     assert_eq!(std::fs::read(path).unwrap(), wrong_size);
 }
+
+#[test]
+fn missions_that_differ_only_in_case_have_independent_admissions() {
+    use cosmon_pilot_checkpoint::MissionId;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path());
+    let cas = FileCas::new(temp.path().join("cas"));
+    let lower = MissionId::new("task-20261128-abcd").unwrap();
+    let upper = MissionId::new("Task-20261128-abcd").unwrap();
+    store.admit_evidence(&lower, &hash(), b"abc", &cas).unwrap();
+    assert_eq!(
+        store.read_evidence(&upper, &hash(), &NoBytes).unwrap(),
+        EvidenceRead::Unknown
+    );
+    store.admit_evidence(&upper, &hash(), b"abc", &cas).unwrap();
+    for mission in [lower, upper] {
+        assert_eq!(
+            store.read_evidence(&mission, &hash(), &cas).unwrap(),
+            EvidenceRead::Readable(b"abc".to_vec())
+        );
+    }
+}

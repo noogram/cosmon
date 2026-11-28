@@ -269,7 +269,20 @@ impl CheckpointStore {
     }
 
     fn evidence_dir(&self, mission: &MissionId) -> PathBuf {
-        self.mission_dir(mission).join("evidence")
+        let dir = self.mission_dir(mission).join("evidence");
+        // Mission IDs are case-sensitive even when their filesystem paths
+        // alias. Keep the common lowercase layout and scope case variants by
+        // the exact ID under the same checkpoint tree.
+        if mission
+            .as_str()
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+        {
+            let case_key = cosmon_hash::Hash::of_bytes(mission.as_str().as_bytes());
+            dir.join(format!("case-{case_key}"))
+        } else {
+            dir
+        }
     }
 
     /// Load one checkpoint by id.
