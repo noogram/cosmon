@@ -15,7 +15,7 @@ quota, timeout or heuristic moves them.
 
 The verbs come in the order you meet them: find a session (discover, show),
 take a seat (attach, list, peers), talk (send, inbox), hand over (checkpoint,
-drift, takeover). `hook` wires the routine ones into the agent itself.
+evidence, drift, takeover). `hook` wires the routine ones into the agent itself.
 `lifecycle` accepts content-free observations from a client that already owns
 a Codex app-server connection; cosmon does not open that connection. It
 requires a presence row previously established by attach or a provider hook.
@@ -30,6 +30,13 @@ pilot mailbox: the attachment's mailbox is named by its attachment id, and
 `cs sessions send --to <attachment>` reaches it from the host. A remote send
 is at most 65536 bytes, the remote inbox reads without acknowledging, and
 the remote ack is explicit.
+`cosmon-remote pilot checkpoint publish/show/compare` and
+`pilot evidence put/get` hand over through the same host: a remote checkpoint
+declares `cosmon.checkpoint/v2` and cites evidence only as a SHA-256 and a size
+of bytes already admitted for the mission, so a reader can fetch every one of
+them. `cs sessions evidence put --mission <ID> <FILE>` admits a host file the
+same way and prints that reference; `evidence get` reads it back. Admission is
+per mission, a blob is at most 1048576 bytes, and no verb removes evidence.
 
 Both seats are live sessions of the SAME mission, and only a human signature
 moves the controls between them. For separate molecules — each with its own
@@ -51,6 +58,7 @@ Commands:
   inbox       Read the messages addressed to this session (`--peek` to look without consuming them)
   ack         Acknowledge one mailbox envelope without reading it. Grants no lifecycle authority; duplicate acknowledgments write nothing
   checkpoint  Leave — or read — the note that lets someone else resume this mission
+  evidence    Admit a host file as evidence of a mission, or read admitted evidence back, by SHA-256 — what a checkpoint cites, and what a remote pilot can then read
   drift       Compare what two sessions concluded — `AGREE`, `FINDING` or `INCONCLUSIVE`, never a score
   takeover    The controls: who may change the mission, who asked for them, and the signature that hands them over
   hook        Wire the routine gestures — take a seat, read the mailbox, leave a note — into the agent itself, so they happen without being typed
