@@ -592,6 +592,11 @@ fn tackle_whisper_and_peek_a_dsh_worker_in_tmux() {
         "{row}"
     );
     assert_eq!(row["dsh"]["outcome"]["kind"], "completed", "{row}");
+    assert_eq!(
+        row["usage"].as_array().map(Vec::len),
+        Some(1),
+        "the live row and the receipt are one usage history, listed once: {row}"
+    );
 
     rig.tmux(&["send-keys", "-t", "dsh-worker", "C-d"]);
     assert!(

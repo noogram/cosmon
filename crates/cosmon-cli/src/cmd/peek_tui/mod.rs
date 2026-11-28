@@ -6326,6 +6326,22 @@ mod tests {
     }
 
     #[test]
+    fn an_agy_energy_cell_prints_a_measured_zero_and_humanizes_counts() {
+        let mut r = row_with("running", HeartbeatTier::Active);
+        r.agy_receipt = Some(cosmon_observability::agy::AgyReceipt {
+            usage: Some(cosmon_observability::agy::AgyTokenCounts {
+                input: Some(4_200),
+                cache_read: Some(0),
+                output: None,
+                thinking: None,
+            }),
+            ..Default::default()
+        });
+        let cell = energy_cell(&r);
+        assert!(cell.starts_with("     · 4.2K/0/-/-\n"), "{cell}");
+    }
+
+    #[test]
     fn merge_row_keeps_a_dsh_status_from_either_side() {
         use cosmon_observability::dsh::{DshOutcome, DshStatus};
         let completed = DshStatus {
