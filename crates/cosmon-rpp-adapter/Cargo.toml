@@ -45,6 +45,7 @@ cosmon-core = { path = "../cosmon-core" }
 cosmon-harvest = { path = "../cosmon-harvest" }
 cosmon-filestore = { path = "../cosmon-filestore" }
 cosmon-hash = { path = "../cosmon-hash" }
+cosmon-pilot-checkpoint = { workspace = true }
 # MCP surface as a third projection of the same core the REST routes
 # project — nested at `/mcp` via Streamable HTTP (delib-20260709-943e).
 cosmon-mcp = { workspace = true }

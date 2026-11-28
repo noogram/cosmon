@@ -1491,6 +1491,7 @@ dependencies = [
  "cosmon-minisign-testkit",
  "cosmon-notary",
  "cosmon-oidc-testkit",
+ "cosmon-pilot-checkpoint",
  "cosmon-process-witness",
  "cosmon-remote",
  "cosmon-runtime",
