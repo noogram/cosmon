@@ -62,6 +62,24 @@ impl FileCas {
         self.root.join(hash.prefix()).join(hash.as_str())
     }
 
+    /// Store `data` at its address and always write it, even when a blob with
+    /// that digest is already present.
+    ///
+    /// [`CasStore::put`] returns early when a verified blob exists, which makes
+    /// a write that finds the bytes already held faster than one that does not.
+    /// A caller that must not reveal whether the host held the bytes (the first
+    /// admission of evidence by a mission) uses this instead: it does the same
+    /// atomic write and fsync in both cases and replaces any existing blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error if the blob cannot be written.
+    pub fn put_replacing(&self, data: &[u8]) -> Result<ContentHash, CosmonError> {
+        let hash = ContentHash::new(format!("{:x}", Sha256::digest(data)))?;
+        atomic_write_with_fsync(&self.blob_path(&hash), data)?;
+        Ok(hash)
+    }
+
     /// Read a complete blob within the caller's byte limit.
     ///
     /// Reads at most one byte past the limit to distinguish EOF from an
@@ -160,6 +178,40 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = FileCas::new(tmp.path().join("cas"));
         (tmp, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_replacing_rewrites_a_held_blob_where_put_returns_early() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (_tmp, store) = make_store();
+        let hash = store.put(b"held bytes").unwrap();
+        let path = store.blob_path(&hash);
+        let inode = std::fs::metadata(&path).unwrap().ino();
+
+        store.put(b"held bytes").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode,
+            "put keeps the held blob"
+        );
+
+        assert_eq!(store.put_replacing(b"held bytes").unwrap(), hash);
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode,
+            "put_replacing writes again"
+        );
+        assert_eq!(store.get(&hash).unwrap(), b"held bytes");
+    }
+
+    #[test]
+    fn put_replacing_repairs_a_corrupt_blob() {
+        let (_tmp, store) = make_store();
+        let hash = store.put(b"original").unwrap();
+        std::fs::write(store.blob_path(&hash), b"swapped").unwrap();
+        store.put_replacing(b"original").unwrap();
+        assert_eq!(store.get(&hash).unwrap(), b"original");
     }
 
     #[test]

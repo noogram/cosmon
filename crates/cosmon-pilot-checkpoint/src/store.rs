@@ -225,9 +225,15 @@ impl CheckpointStore {
 
         // A failed put must leave no admission. If creation of the admission
         // fails after put, a retry can reuse the verified host blob.
-        bytes
-            .put(body)
-            .map_err(|source| CheckpointError::EvidenceIo { source })?;
+        // The first admission of a digest by this mission does the full write
+        // whether or not the host already holds the bytes; only a repeat by the
+        // same mission may take the verified shortcut.
+        let stored = if existing.is_none() {
+            bytes.put_first(body)
+        } else {
+            bytes.put(body)
+        };
+        stored.map_err(|source| CheckpointError::EvidenceIo { source })?;
         if existing.is_none() {
             write_admission(&dir, &path, &reference).map_err(|source| custody_io(&path, source))?;
         }
