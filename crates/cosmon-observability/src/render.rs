@@ -475,7 +475,7 @@ fn worker_row(w: &Worker) -> String {
     let mol = w.molecule_id.as_deref().unwrap_or("-");
     let tokens = if let Some(receipt) = &w.energy.agy_receipt {
         receipt.usage.unwrap_or_default().columns(humanize_tokens)
-    } else if w.energy.opencode.is_some() {
+    } else if w.energy.opencode.is_some() || w.energy.dsh.is_some() {
         crate::usage_projection::format_usage_token_columns(w.energy.usage.as_ref(), |n| {
             if n == 0 {
                 "0".to_owned()
@@ -545,6 +545,14 @@ fn worker_usage_lines(w: &Worker) -> Vec<String> {
     if let Some(status) = &w.energy.opencode {
         if let Some(model) = &status.model {
             lines.push(format!("    {model}"));
+        }
+        if let Some(refusal) = status.refusal {
+            lines.push(format!("    {refusal}"));
+        }
+    }
+    if let Some(status) = &w.energy.dsh {
+        if let Some(outcome) = &status.outcome {
+            lines.push(format!("    {outcome}"));
         }
         if let Some(refusal) = status.refusal {
             lines.push(format!("    {refusal}"));
@@ -1042,5 +1050,38 @@ mod tests {
         let perturbed = render_canonical(&canonical_snapshot(), &perturbed_cfg);
         assert_ne!(baseline, perturbed);
         assert!(perturbed.contains("~ 07"));
+    }
+
+    #[test]
+    fn a_dsh_worker_row_shows_unknown_counts_its_outcome_and_refusal() {
+        use crate::dsh::{DshOutcome, DshRefusal, DshStatus};
+        use crate::EnergyBudget;
+        let worker = Worker {
+            id: "w-dsh".into(),
+            molecule_id: Some("mol-dsh".into()),
+            session: "cosmon-dsh".into(),
+            energy: EnergyBudget {
+                dsh: Some(DshStatus {
+                    outcome: Some(DshOutcome::Error {
+                        code: Some("QUOTA".into()),
+                    }),
+                    refusal: Some(DshRefusal::QuotaExhausted),
+                }),
+                ..EnergyBudget::default()
+            },
+            live: "dead".into(),
+            role: crate::worker::WorkerRole::Cognition,
+        };
+        assert!(
+            worker_row(&worker).contains("-/-/-/-"),
+            "unobserved counts are dashes, not zeros: {}",
+            worker_row(&worker)
+        );
+        let lines = worker_usage_lines(&worker);
+        assert!(lines.contains(&"    error QUOTA".to_owned()), "{lines:?}");
+        assert!(
+            lines.contains(&"    quota-exhausted".to_owned()),
+            "{lines:?}"
+        );
     }
 }

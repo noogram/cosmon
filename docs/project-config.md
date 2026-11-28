@@ -27,6 +27,7 @@ configuration surface without reading cosmon source code.
 | `[[worktree_reclaim.external]]` | External bases for reclaimable build output | no |
 | `[archive]` | Durable proof-of-work archive: on/off and retention | no |
 | `[adapters.codex]` / `[adapters.opencode]` | External CLI launch policy and optional gateway binding | no |
+| `[adapters.dsh]` | dsh worker model default and permission arguments | no |
 | `[harvest]` | What the `pane-died` hook does after recording a worker's exit | no |
 
 All sections except `[project]` are optional and default to sensible
@@ -167,6 +168,23 @@ an environment variable; its value is injected into the worker's tmux session
 and is not persisted. See the
 [external CLI gateway guide](guides/external-cli-gateway-workers.md) for the
 native provider mapping, protocol limits, and usage-accounting differences.
+
+## `[adapters.dsh]` — DeepSeek Harness workers
+
+```toml
+[adapters.dsh]
+default_model = "deepseek-official/deepseek-v4-flash" # <provider>/<model>
+extra_args = ["--permission-mode", "workspace-write", "--add-dir", "/repo/.git"]
+```
+
+`default_model` is the model a dsh worker uses when no `--model` is passed; it
+has dsh's `<provider>/<model>` form and becomes a `--patch` overlay on the
+profile's `agent-default-model` row. A non-empty `extra_args` replaces the
+default `--permission-mode danger-full-access` on every run. `base_url` is
+refused: dsh selects its provider route in its own profile, and reads its keys
+from its own launch environment and `.env` files. `pane_signatures` and
+`strong` work as for every adapter. See the
+[adapter guide](book/src/explanation/adapter.md#dsh).
 
 ## `[harvest].on_pane_died` — what happens when a worker's pane ends
 

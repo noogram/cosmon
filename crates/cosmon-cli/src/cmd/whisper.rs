@@ -29,6 +29,7 @@ use cosmon_state::StateStore;
 use cosmon_transport::agy::ADAPTER_NAME as AGY_ADAPTER;
 use cosmon_transport::claude::ADAPTER_NAME as CLAUDE_ADAPTER;
 use cosmon_transport::codex::ADAPTER_NAME as CODEX_ADAPTER;
+use cosmon_transport::dsh::ADAPTER_NAME as DSH_ADAPTER;
 use cosmon_transport::registry::{default_registry, effective_pane_command, pane_current_command};
 use sha2::{Digest, Sha256};
 
@@ -38,10 +39,11 @@ use super::Context;
 /// `cs whisper` can steer them. `claude` has always been whisperable; `codex`
 /// joins it once its interactive mode is the default (task-20260711-246d);
 /// `agy` since its pane driver keeps the session open and forwards each
-/// submitted line as the next turn (#240). The pane-signature gate accepts the
-/// union of these adapters' registered signatures. `aider` / `opencode` are
-/// batch (fire-and-forget) and deliberately absent.
-const WHISPERABLE_ADAPTERS: &[&str] = &[CLAUDE_ADAPTER, CODEX_ADAPTER, AGY_ADAPTER];
+/// submitted line as the next turn (#240); `dsh` since its pane driver resumes
+/// the worker's dsh Session for each submitted line (#244). The pane-signature
+/// gate accepts the union of these adapters' registered signatures. `aider` /
+/// `opencode` are batch (fire-and-forget) and deliberately absent.
+const WHISPERABLE_ADAPTERS: &[&str] = &[CLAUDE_ADAPTER, CODEX_ADAPTER, AGY_ADAPTER, DSH_ADAPTER];
 
 /// Maximum payload size in bytes (8 KiB). A whisper is a nudge, not a
 /// document — larger payloads almost certainly indicate misuse.

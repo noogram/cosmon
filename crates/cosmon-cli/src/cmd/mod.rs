@@ -36,6 +36,7 @@ pub mod done;
 pub use cosmon_harvest::done_authority;
 pub mod drop;
 pub(crate) use cosmon_harvest::egress_delegate;
+pub mod dsh_pane;
 pub mod ensemble;
 pub mod errors;
 pub mod events;

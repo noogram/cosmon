@@ -1530,11 +1530,45 @@ impl LiveProbe for CodexProbe {
 /// session, so neither the pane's existence nor the driver alone reads as live.
 #[must_use]
 pub fn agy_output_is_live(output: &str) -> bool {
+    has_ready_line(output, crate::agy_pane::READY_PREFIX)
+}
+
+/// `true` when raw terminal `output` carries positive evidence that a live
+/// `dsh` session started: the line the dsh pane driver prints when a run's
+/// `session` event arrives ([`crate::dsh_pane::READY_PREFIX`] followed by the
+/// Session id, issue #244).
+#[must_use]
+pub fn dsh_output_is_live(output: &str) -> bool {
+    has_ready_line(output, crate::dsh_pane::READY_PREFIX)
+}
+
+/// A pane driver's readiness line: `prefix` at the start of a line, followed
+/// by a non-blank session identity.
+fn has_ready_line(output: &str, prefix: &str) -> bool {
     output.lines().any(|line| {
         line.trim_start()
-            .strip_prefix(crate::agy_pane::READY_PREFIX)
+            .strip_prefix(prefix)
             .is_some_and(|rest| !rest.trim().is_empty())
     })
+}
+
+/// Observe a pane-driver worker: live on its readiness line, otherwise
+/// indeterminate while the pane is alive and dead once it is gone.
+fn observe_driver_pane(
+    backend: &dyn TransportBackend,
+    worker_id: &WorkerId,
+    is_live: fn(&str) -> bool,
+) -> Result<Liveness, TransportError> {
+    if let Ok(output) = backend.capture_output(worker_id, 40) {
+        if is_live(&output) {
+            return Ok(Liveness::Live);
+        }
+    }
+    if backend.is_alive(worker_id)? {
+        Ok(Liveness::Indeterminate)
+    } else {
+        Ok(Liveness::Dead)
+    }
 }
 
 /// The `agy` [`LiveProbe`] — agy's implementation of the
@@ -1551,18 +1585,22 @@ impl LiveProbe for AgyProbe {
         backend: &dyn TransportBackend,
         worker_id: &WorkerId,
     ) -> Result<Liveness, TransportError> {
-        if let Ok(output) = backend.capture_output(worker_id, 40) {
-            if agy_output_is_live(&output) {
-                return Ok(Liveness::Live);
-            }
-        }
+        observe_driver_pane(backend, worker_id, agy_output_is_live)
+    }
+}
 
-        let alive = backend.is_alive(worker_id)?;
-        if alive {
-            Ok(Liveness::Indeterminate)
-        } else {
-            Ok(Liveness::Dead)
-        }
+/// The `dsh` [`LiveProbe`]: captures the pane scrollback and asks
+/// [`dsh_output_is_live`] (issue #244).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DshProbe;
+
+impl LiveProbe for DshProbe {
+    fn observe(
+        &self,
+        backend: &dyn TransportBackend,
+        worker_id: &WorkerId,
+    ) -> Result<Liveness, TransportError> {
+        observe_driver_pane(backend, worker_id, dsh_output_is_live)
     }
 }
 
@@ -3317,6 +3355,17 @@ mod tests {
     fn agy_output_is_live_on_the_drivers_session_line() {
         let output = "some unrelated text\n  agy session 123 · model gemini\n";
         assert!(agy_output_is_live(output));
+    }
+
+    #[test]
+    fn dsh_output_is_live_only_on_the_drivers_session_line() {
+        assert!(dsh_output_is_live("x\n  dsh session session-1\n"));
+        assert!(!dsh_output_is_live("dsh session \n"));
+        assert!(!dsh_output_is_live("agy session 1\n"));
+        assert!(!dsh_output_is_live(
+            "{\"type\":\"session\",\"sessionId\":\"s\"}"
+        ));
+        assert!(!dsh_output_is_live(""));
     }
 
     #[test]

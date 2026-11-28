@@ -286,7 +286,9 @@ pub fn consume_briefing(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn shell_escape(s: &str) -> String {
+/// Quote one word for a POSIX shell when it needs it. Shared with the dsh
+/// launch command, which has the same shape.
+pub(crate) fn shell_escape(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='))

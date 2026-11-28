@@ -202,6 +202,12 @@ adr_ref = "ADR-080 §4"
 reason = "hidden pane driver of an agy worker, run inside its tmux pane by cs tackle --adapter agy (#240): forwards terminal lines to agy, appends the receipt, renders the pane. No RPP route or tenant invocation; remote callers dispatch through tackle and steer through whisper."
 
 [[verb_absent_from_thin]]
+verb = "dsh-pane"
+class = "out_of_scope"
+adr_ref = "ADR-080 §4"
+reason = "hidden pane driver of a dsh worker, run inside its tmux pane by cs tackle --adapter dsh (#244): runs one headless dsh run per turn, resumes the dsh Session for each terminal line, appends the receipt, renders the pane. No RPP route or tenant invocation; remote callers dispatch through tackle and steer through whisper."
+
+[[verb_absent_from_thin]]
 verb = "worker-supervise"
 class = "out_of_scope"
 adr_ref = "ADR-080 §4"

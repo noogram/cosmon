@@ -271,6 +271,7 @@ pub(crate) struct RowView {
     pub(crate) usage: Vec<cosmon_core::usage::UsageRecord>,
     pub(crate) agy_receipt: Option<cosmon_observability::agy::AgyReceipt>,
     pub(crate) opencode: Option<cosmon_observability::opencode::OpencodeStatus>,
+    pub(crate) dsh: Option<cosmon_observability::dsh::DshStatus>,
     pub(crate) context_window: Option<u64>,
     pub(crate) latest_turn_input_tokens: Option<u64>,
     pub(crate) session: Option<String>,
@@ -3450,52 +3451,7 @@ impl App {
                 let health_style = molecule_health_style(health);
                 let (temp_glyph_s, temp_style) = temp_token(&r.tags);
                 let (whisper_glyph_s, whisper_style) = whisper_token(r.whisper_fresh);
-                let energy = r.agy_receipt.as_ref().map_or_else(
-                    || {
-                        if let Some(status) = &r.opencode {
-                            return format!(
-                                "     · {}",
-                                status.format_usage(
-                                    r.usage.first(),
-                                    |n| {
-                                        if n == 0 {
-                                            "0".to_owned()
-                                        } else {
-                                            humanize_tokens(n)
-                                        }
-                                    },
-                                    "\n",
-                                )
-                            );
-                        }
-                        format_energy(
-                            r.energy_in,
-                            r.energy_cached,
-                            r.energy_out,
-                            r.energy_reasoning,
-                            (r.context_window, r.latest_turn_input_tokens),
-                            &r.energy_cost,
-                            &r.usage,
-                        )
-                    },
-                    |receipt| {
-                        let counters = receipt.usage.unwrap_or_default().columns(|n| {
-                            if n == 0 {
-                                "0".to_owned()
-                            } else {
-                                humanize_tokens(n)
-                            }
-                        });
-                        let api =
-                            cosmon_observability::usage_projection::format_api_equivalent(&r.usage);
-                        let mut text = format!("     · {counters}\n{api}");
-                        if let Some(stop) = &receipt.quota_stop {
-                            use std::fmt::Write as _;
-                            let _ = write!(text, "\n{stop}");
-                        }
-                        text
-                    },
-                );
+                let energy = energy_cell(r);
                 let is_expanded = self.expanded.contains(&r.mol_id);
                 // Tree-view indicator: ▾ when expanded, ▸ when collapsed.
                 // Matches htop / lazygit affordance so the arrow actually
@@ -4510,6 +4466,61 @@ fn age_since(ts: DateTime<Utc>) -> String {
     }
 }
 
+/// The energy cell of a peek row: counters, API valuation and, for a worker
+/// whose usage comes from its own receipt (agy, `OpenCode`, dsh), the adapter's
+/// status words, one per line. A measured zero prints `0`; an unknown count
+/// prints `-`.
+fn energy_cell(r: &RowView) -> String {
+    r.agy_receipt.as_ref().map_or_else(
+        || {
+            let humanize = |n| {
+                if n == 0 {
+                    "0".to_owned()
+                } else {
+                    humanize_tokens(n)
+                }
+            };
+            if let Some(status) = &r.opencode {
+                return format!(
+                    "     · {}",
+                    status.format_usage(r.usage.first(), humanize, "\n")
+                );
+            }
+            if let Some(status) = &r.dsh {
+                return format!(
+                    "     · {}",
+                    status.format_usage(r.usage.first(), humanize, "\n")
+                );
+            }
+            format_energy(
+                r.energy_in,
+                r.energy_cached,
+                r.energy_out,
+                r.energy_reasoning,
+                (r.context_window, r.latest_turn_input_tokens),
+                &r.energy_cost,
+                &r.usage,
+            )
+        },
+        |receipt| {
+            let counters = receipt.usage.unwrap_or_default().columns(|n| {
+                if n == 0 {
+                    "0".to_owned()
+                } else {
+                    humanize_tokens(n)
+                }
+            });
+            let api = cosmon_observability::usage_projection::format_api_equivalent(&r.usage);
+            let mut text = format!("     · {counters}\n{api}");
+            if let Some(stop) = &receipt.quota_stop {
+                use std::fmt::Write as _;
+                let _ = write!(text, "\n{stop}");
+            }
+            text
+        },
+    )
+}
+
 /// Fold every session + molecule in `snap` into at most one row per
 /// molecule id.
 ///
@@ -4560,17 +4571,20 @@ pub(crate) fn snapshot_to_rows(snap: &FleetSnapshot) -> Vec<RowView> {
 
     let receipt_workers: HashMap<_, _> = snap
         .workers()
-        .filter(|w| w.energy.agy_receipt.is_some() || w.energy.opencode.is_some())
+        .filter(|w| {
+            w.energy.agy_receipt.is_some() || w.energy.opencode.is_some() || w.energy.dsh.is_some()
+        })
         .filter_map(|w| w.molecule_id.as_deref().map(|id| (id, &w.energy)))
         .collect();
     for m in snap.molecules() {
         let id = m.id.to_string();
         let receipt_energy = receipt_workers.get(id.as_str());
         if let Some(row) = by_mol.get_mut(&id) {
-            if row.agy_receipt.is_none() && row.opencode.is_none() {
+            if row.agy_receipt.is_none() && row.opencode.is_none() && row.dsh.is_none() {
                 if let Some(energy) = receipt_energy {
                     row.agy_receipt.clone_from(&energy.agy_receipt);
                     row.opencode.clone_from(&energy.opencode);
+                    row.dsh.clone_from(&energy.dsh);
                     row.usage.extend(energy.usage.clone());
                 }
             }
@@ -4606,6 +4620,7 @@ pub(crate) fn snapshot_to_rows(snap: &FleetSnapshot) -> Vec<RowView> {
                     .collect(),
                 agy_receipt: receipt_energy.and_then(|energy| energy.agy_receipt.clone()),
                 opencode: receipt_energy.and_then(|energy| energy.opencode.clone()),
+                dsh: receipt_energy.and_then(|energy| energy.dsh.clone()),
                 context_window: None,
                 latest_turn_input_tokens: None,
                 session: None,
@@ -4668,6 +4683,9 @@ fn merge_row(
     existing.usage.extend(fresh.usage);
     if existing.opencode.is_none() {
         existing.opencode = fresh.opencode;
+    }
+    if existing.dsh.is_none() {
+        existing.dsh = fresh.dsh;
     }
     if existing.agy_receipt.is_none() {
         existing.agy_receipt = fresh.agy_receipt;
@@ -4819,6 +4837,7 @@ fn row_view_from(
         usage: energy.usage.into_iter().collect(),
         agy_receipt: energy.agy_receipt,
         opencode: energy.opencode,
+        dsh: energy.dsh,
         context_window: energy.context_window,
         latest_turn_input_tokens: energy.latest_turn_input_tokens,
         session: Some(s.name.clone()),
@@ -5303,6 +5322,7 @@ fn populate_snapshot(
                     usage: e.usage.clone(),
                     agy_receipt: e.agy_receipt.clone(),
                     opencode: e.opencode.clone(),
+                    dsh: e.dsh.clone(),
                     context_window: e.context_window,
                     latest_turn_input_tokens: e.latest_turn_input_tokens,
                 }
@@ -6247,6 +6267,7 @@ mod tests {
             usage: Vec::new(),
             agy_receipt: None,
             opencode: None,
+            dsh: None,
             context_window: None,
             latest_turn_input_tokens: None,
             session: None,
@@ -6269,6 +6290,74 @@ mod tests {
             energy_budget: None,
             adapter: cosmon_core::adapter_attribution::AdapterAttribution::default(),
         }
+    }
+
+    #[test]
+    fn a_dsh_row_shows_unknown_counts_outcome_and_refusal_in_its_energy_cell() {
+        use cosmon_observability::dsh::{DshOutcome, DshRefusal, DshStatus};
+        let mut r = row_with("running", HeartbeatTier::Active);
+        r.dsh = Some(DshStatus {
+            outcome: Some(DshOutcome::Error {
+                code: Some("QUOTA".into()),
+            }),
+            refusal: Some(DshRefusal::QuotaExhausted),
+        });
+        assert_eq!(
+            energy_cell(&r),
+            "     · -/-/-/-\nAPI equiv. unavailable\nerror QUOTA\nquota-exhausted"
+        );
+    }
+
+    #[test]
+    fn a_dsh_energy_cell_prints_a_measured_zero_and_humanizes_counts() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cosmon-core/tests/fixtures/usage/usage_observed_v1.json"
+        ))
+        .unwrap();
+        let mut usage: cosmon_core::usage::UsageRecord =
+            serde_json::from_value(fixture["usage"].clone()).unwrap();
+        usage.tokens.input_tokens = cosmon_core::usage::TokenCount::Measured { tokens: 4_200 };
+        usage.tokens.cached_input_tokens = cosmon_core::usage::TokenCount::Measured { tokens: 0 };
+        let mut r = row_with("running", HeartbeatTier::Active);
+        r.dsh = Some(cosmon_observability::dsh::DshStatus::default());
+        r.usage.push(usage);
+        let cell = energy_cell(&r);
+        assert!(cell.starts_with("     · 4.2K/0/"), "{cell}");
+    }
+
+    #[test]
+    fn an_agy_energy_cell_prints_a_measured_zero_and_humanizes_counts() {
+        let mut r = row_with("running", HeartbeatTier::Active);
+        r.agy_receipt = Some(cosmon_observability::agy::AgyReceipt {
+            usage: Some(cosmon_observability::agy::AgyTokenCounts {
+                input: Some(4_200),
+                cache_read: Some(0),
+                output: None,
+                thinking: None,
+            }),
+            ..Default::default()
+        });
+        let cell = energy_cell(&r);
+        assert!(cell.starts_with("     · 4.2K/0/-/-\n"), "{cell}");
+    }
+
+    #[test]
+    fn merge_row_keeps_a_dsh_status_from_either_side() {
+        use cosmon_observability::dsh::{DshOutcome, DshStatus};
+        let completed = DshStatus {
+            outcome: Some(DshOutcome::Completed),
+            refusal: None,
+        };
+        let mut existing = row_with("running", HeartbeatTier::Active);
+        let mut fresh = row_with("running", HeartbeatTier::Active);
+        fresh.dsh = Some(completed.clone());
+        merge_row(&mut existing, fresh, None);
+        assert_eq!(existing.dsh.as_ref(), Some(&completed));
+
+        let mut later = row_with("running", HeartbeatTier::Active);
+        later.dsh = Some(DshStatus::default());
+        merge_row(&mut existing, later, None);
+        assert_eq!(existing.dsh, Some(completed), "the first status is kept");
     }
 
     #[test]
@@ -6855,6 +6944,7 @@ mod tests {
                 usage: None,
                 agy_receipt: None,
                 opencode: None,
+                dsh: None,
                 context_window: None,
                 latest_turn_input_tokens: None,
             },
@@ -6996,6 +7086,7 @@ mod tests {
                     usage: None,
                     agy_receipt: None,
                     opencode: None,
+                    dsh: None,
                     context_window: Some(1_000_000),
                     latest_turn_input_tokens: None,
                 },
@@ -7017,6 +7108,7 @@ mod tests {
                     usage: None,
                     agy_receipt: None,
                     opencode: None,
+                    dsh: None,
                     context_window: Some(1_000_000),
                     latest_turn_input_tokens: None,
                 },
