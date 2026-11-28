@@ -5232,6 +5232,18 @@ pub(super) fn spawn_and_prompt(
             &mut terminal,
         )
         .map(|()| SpawnOutcome::default()),
+        "dsh" => spawn_dsh_and_prompt(
+            backend,
+            wid,
+            session_name,
+            worktree_path,
+            mol_state_dir,
+            prompt,
+            adapter_entry,
+            preferred_model,
+            &mut terminal,
+        )
+        .map(|()| SpawnOutcome::default()),
         "openai" => spawn_openai_session(
             wid,
             session_name,
@@ -5361,10 +5373,11 @@ pub(super) fn adapter_uses_tmux(adapter: &ValidatedAdapterName) -> bool {
     // variant — so the answer here is also `true`. `opencode` is the
     // fourth, on the same footing (delib-20260615-73f9 / ADR-125,
     // task-20260615-556a) — an external CLI in a pane, supervised through
-    // `pane-died`, not a Direct-API in-process loop. agy is the fifth.
+    // `pane-died`, not a Direct-API in-process loop. agy is the fifth, dsh
+    // the sixth (#244).
     matches!(
         adapter.as_str(),
-        "claude" | "aider" | "codex" | "opencode" | "agy"
+        "claude" | "aider" | "codex" | "opencode" | "agy" | "dsh"
     )
 }
 
@@ -8199,6 +8212,104 @@ fn spawn_agy_and_prompt(
     }
 }
 
+/// dsh branch of [`spawn_and_prompt`] (issue #244).
+///
+/// Checks the installed dsh version before any pane or dsh run, so a refusal
+/// reaches the caller of `cs tackle` instead of dying in a pane, and the
+/// molecule can be tackled again. The pane runs
+/// this `cs` binary's hidden `dsh-pane` driver, which starts one headless dsh
+/// run per turn. A model pin must be `<provider>/<model>`, carried as a
+/// `--patch` overlay because headless dsh has no `--model` flag;
+/// `[adapters.dsh].extra_args`, when set, replaces the default permission
+/// arguments. dsh reads its provider credentials from its own launch
+/// environment and `.env` files; cosmon passes none, so none reaches the
+/// molecule state, the event log or the pane command.
+#[allow(clippy::too_many_arguments)]
+fn spawn_dsh_and_prompt(
+    backend: &TmuxBackend,
+    wid: &cosmon_core::id::WorkerId,
+    session_name: &str,
+    worktree_path: &std::path::Path,
+    mol_dir: &std::path::Path,
+    prompt: &str,
+    adapter_entry: Option<&AdapterEntry>,
+    preferred_model: Option<&str>,
+    terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+) -> anyhow::Result<()> {
+    use cosmon_transport::dsh;
+    use cosmon_transport::readiness::LiveProbe as _;
+
+    if adapter_entry
+        .and_then(|entry| entry.base_url.as_deref())
+        .is_some_and(|url| !url.is_empty())
+    {
+        return Err(anyhow::anyhow!(
+            "cs tackle: [adapters.dsh].base_url is not supported: dsh selects its \
+             provider route in its own profile, so cosmon has no gateway to translate"
+        ));
+    }
+    let binary = std::path::PathBuf::from("dsh");
+    dsh::probe_version(&binary).map_err(|e| anyhow::anyhow!("cs tackle: {e}"))?;
+    let model = preferred_model
+        .map(dsh::DshModel::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("cs tackle: {e}"))?;
+    let permission_args = adapter_entry
+        .map(|entry| entry.extra_args.clone())
+        .filter(|args| !args.is_empty())
+        .unwrap_or_else(|| dsh::DEFAULT_PERMISSION_ARGS.map(str::to_owned).to_vec());
+    let driver = std::env::current_exe().map_err(|e| {
+        anyhow::anyhow!("cs tackle: cannot locate the cs binary for the dsh pane driver: {e}")
+    })?;
+    let config = dsh::DshSessionConfig {
+        socket: backend.socket().to_owned(),
+        session_name: session_name.to_owned(),
+        work_dir: worktree_path.to_string_lossy().into_owned(),
+        binary,
+        driver,
+        prompt: Some(prompt.to_owned()),
+        model,
+        permission_args,
+        telemetry: None,
+        pre_existing_worker: None,
+        environment: Vec::new(),
+    };
+
+    *terminal = dsh::spawn_dsh_session_witnessed(&config, mol_dir)
+        .map_err(|e| anyhow::anyhow!("cs tackle: dsh spawn failed: {e}"))?;
+
+    match cosmon_transport::readiness::DshProbe.await_live(
+        backend,
+        wid,
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(200),
+    ) {
+        Ok(cosmon_transport::readiness::Liveness::Live) => Ok(()),
+        Ok(other) => {
+            let _ = backend.terminate(wid);
+            Err(anyhow::anyhow!(
+                "cs tackle: dsh session {session_name} never opened a dsh Session \
+                 within 30s (last verdict={other}). Treating as a failed spawn; \
+                 tearing down. Inspect with \
+                 `tmux -L {} capture-pane -pS - -t {session_name}` and the receipt \
+                 {}",
+                backend.socket(),
+                mol_dir
+                    .join(cosmon_transport::dsh_pane::RECEIPT_FILE)
+                    .display()
+            ))
+        }
+        Err(e) => {
+            let _ = backend.terminate(wid);
+            Err(anyhow::anyhow!(
+                "cs tackle: dsh readiness wait failed for {session_name}: {e}. \
+                 Inspect with `tmux -L {} capture-pane -pS - -t {session_name}`",
+                backend.socket()
+            ))
+        }
+    }
+}
+
 /// Map a molecule's posture to an Aider [`Clearance`].
 ///
 /// The Adapter dispatch path defaults to `Write` (matching the
@@ -8267,7 +8378,7 @@ fn aider_default_model() -> &'static str {
 ///    `gpt-4o-mini`.
 ///
 /// The structural reason the config tier is first: a free-rider build
-/// (`openai`-named Adapter routed to xAI/Moonshot/DeepSeek via `base_url`)
+/// (`openai`-named Adapter routed to xAI/Moonshot/`DeepSeek` via `base_url`)
 /// is otherwise vulnerable to the "first vendor key in the shell wins
 /// silently" trap — a request meant for `api.x.ai` could leak to
 /// `api.openai.com` with a Grok model identifier, producing a 404. The
@@ -16169,6 +16280,7 @@ needs = ["answer"]
             "claude".into(),
             "aider".into(),
             "codex".into(),
+            "dsh".into(),
             "openai".into(),
             "anthropic".into(),
         ];
@@ -16183,6 +16295,10 @@ needs = ["answer"]
         assert!(
             adapter_uses_tmux(&v("codex")),
             "codex is tmux-backed per delib-20260518-5178 §D4"
+        );
+        assert!(
+            adapter_uses_tmux(&v("dsh")),
+            "dsh runs in a pane under cs dsh-pane (#244)"
         );
         assert!(
             !adapter_uses_tmux(&v("openai")),

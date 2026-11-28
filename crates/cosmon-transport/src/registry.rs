@@ -400,6 +400,10 @@ pub fn default_registry() -> PaneSignatureRegistry {
         crate::agy::ADAPTER_NAME,
         vec![crate::agy::ADAPTER_NAME.to_owned(), "cs".to_owned()],
     );
+    // `dsh` (DeepSeek Harness, #244): the pane always runs cosmon's dsh pane
+    // driver (`exec … cs dsh-pane -- dsh …`, see `crate::dsh_pane`), which
+    // starts one dsh process per turn; the pane's foreground program is `cs`.
+    r.register(crate::dsh::ADAPTER_NAME, vec!["cs".to_owned()]);
     // In-process Direct-API adapters (ADR-100). Single sentinel each;
     // dispatch site reads the sentinel to skip tmux readiness.
     r.register("openai", vec!["openai".to_owned()]);
@@ -703,6 +707,14 @@ mod tests {
         // Codex must not silently collide with claude or aider.
         assert!(!r.matches(crate::codex::ADAPTER_NAME, "claude"));
         assert!(!r.matches(crate::codex::ADAPTER_NAME, "aider"));
+    }
+
+    #[test]
+    fn default_registry_knows_the_dsh_pane_driver() {
+        let r = default_registry();
+        assert!(r.matches(crate::dsh::ADAPTER_NAME, "cs"));
+        assert!(!r.matches(crate::dsh::ADAPTER_NAME, "dsh"));
+        assert!(!r.matches(crate::dsh::ADAPTER_NAME, "zsh"));
     }
 
     #[test]

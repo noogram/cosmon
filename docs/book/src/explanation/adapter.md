@@ -2,7 +2,8 @@
 
 Cosmon does not replace the agentic systems you already use. It sits *above* them.
 An **adapter** is the plug that names which system actually does the work: Claude
-Code, aider, codex, opencode, agy (Google Antigravity CLI), an OpenAI or
+Code, aider, codex, opencode, agy (Google Antigravity CLI), dsh (DeepSeek
+Harness), an OpenAI or
 Anthropic endpoint, `llama-cpp`, a local model.
 Cosmon is a **harness over harnesses**: it gives a piece of work an identity, a
 lifecycle, and crash-recovery, then hands the actual agent loop to whichever
@@ -13,7 +14,7 @@ harness you picked.
 When you `cs tackle` a molecule, cosmon creates the worktree, the tmux pane, and
 the fleet bookkeeping, and then it has to launch *something* inside that pane to
 be the agent. The adapter is that named choice: `claude`, `codex`, `aider`,
-`opencode`, `agy`, `openai`, `anthropic`, `llama-cpp`, `ollama`, `local`. `cs config
+`opencode`, `agy`, `dsh`, `openai`, `anthropic`, `llama-cpp`, `ollama`, `local`. `cs config
 adapters` lists the ones your build registers. The kernel stays agnostic about which one runs;
 the adapter is the seam where a concrete system attaches.
 
@@ -46,10 +47,11 @@ other harness. The exact chain, the `--model` sibling that pins a model within a
 adapter, and the events each dispatch emits are documented in the
 [Execution commands reference](../reference/execution.md).
 
-## The `opencode` and `agy` workers
+## The `opencode`, `agy` and `dsh` workers
 
-Both run in a tmux pane under `cs tackle`. opencode runs a one-shot command;
-agy keeps an interactive session open (see [agy](#agy)). When the process
+All three run in a tmux pane under `cs tackle`. opencode runs a one-shot command;
+agy keeps an interactive session open (see [agy](#agy)), and dsh resumes one
+Session across one-shot runs (see [dsh](#dsh)). When the process
 exits, the pane ends, tmux fires the `pane-died` hook, and the hook records
 the worker's exit. What happens next is set by `[harvest] on_pane_died` (see
 [Harvest after the pane ends](#harvest-after-the-pane-ends)).
@@ -181,10 +183,88 @@ Further points:
   Several concurrent agy workers, or workers running while you use agy
   yourself, can hit rate limits. Keep agy fan-out small.
 
+### dsh
+
+```sh
+cs tackle <molecule-id> --adapter dsh [--model <provider>/<model>]
+```
+
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`)
+must be on `PATH`. Its `headless` profile answers one task per process, so the
+pane runs cosmon's hidden `cs dsh-pane` driver, which starts one dsh run per
+turn:
+
+```sh
+exec cs dsh-pane --molecule-dir '<mol dir>' --prompt '<prompt>' -- \
+  dsh --profile headless [--patch '<mol dir>/dsh-model.patch.yml'] --json \
+  --permission-mode danger-full-access
+```
+
+For each run the driver appends `-` to these words, so dsh reads the task on
+its stdin, and from the second run on it also passes `--session-id <id>` with
+the id from the first run's `session` event:
+
+- The brief is the first run's task. A line typed into the pane, or sent with
+  `cs whisper <id> --message …`, is the next run's task and resumes the same
+  dsh Session. A line sent during a run waits for that run to exit: dsh refuses
+  to adopt a Session another process still drives.
+- Every line dsh writes, stdout and stderr, is appended to
+  `<mol dir>/dsh-stream.jsonl`, the receipt `cs peek` and `cs pulse` read. The
+  pane shows it readably: the Session line, assistant text, one line per tool
+  call and result, and a status line per turn and per run. Reasoning is not
+  shown.
+- A run that exits non-zero (an error or aborted turn, a quota refusal, a
+  Session dsh refuses to resume) ends the pane with dsh's status, written to
+  `<mol dir>/dsh-exit.code`, as a failed agy turn does. Ctrl-D ends the pane
+  with the last run's status.
+
+Each choice has a reason:
+
+- **Version pin.** dsh is a developer preview whose README announces
+  compatibility-breaking changes. The adapter was written against dsh
+  0.2.3-alpha.3, and `cs tackle` runs `dsh --version` before it starts a
+  pane or a dsh run: any other version, or no readable version, is refused
+  with both versions named, and the molecule can be tackled again. A renamed usage field or failure code would otherwise show
+  plausible counters or hide a quota refusal, and a warning printed by a
+  detached `cs tackle` is read by nobody. Install the tested version, or
+  update the adapter.
+- **Model.** Headless dsh has no `--model` flag. A pin must name dsh's
+  provider route and the provider's model id, `--model
+  deepseek-official/deepseek-v4-flash`; cosmon writes it as a `--patch`
+  overlay on the profile's `agent-default-model` row, both fields set, and
+  repeats it on every run. A pin without a `/` is refused at launch.
+- **Permissions.** `danger-full-access` is dsh's shipped preset that never
+  asks for approval. A worker commits through git metadata that lives outside
+  its worktree and runs `cs evolve`, which writes molecule state outside it,
+  and headless dsh has no channel to ask for approval. A non-empty
+  `[adapters.dsh] extra_args` replaces these two words, e.g.
+  `extra_args = ["--permission-mode", "workspace-write", "--add-dir",
+  "/path/to/repo/.git"]`. The words are repeated on every run, as dsh
+  requires.
+- **Harness settings.** dsh has no per-session settings flag, so `--harness`
+  and `[steps.harness]` are refused at launch, naming the adapter.
+- **Credentials.** dsh reads provider keys from its launch environment, then
+  `.env` files. Cosmon passes none, so none reaches the molecule state, the
+  event log or the pane command. `[adapters.dsh] base_url` is refused: dsh
+  selects its provider route in its own profile.
+- **Usage and status.** The receipt is one cumulative history: usage is the
+  sum of every step's usage over all runs. A step dsh reported without a
+  usage sample makes the totals unknown, never zero. Input includes cache
+  reads and writes (dsh's own `totalTokens` minus output, or the sum of its
+  buckets when both cache buckets are reported). The latest run's `final`
+  event gives its outcome (`completed`, `aborted`, `error <code>`, `no turn`,
+  or `failed` when dsh failed outside a turn). `QUOTA` and `ACCOUNT_QUOTA`
+  show as `quota-exhausted` and set the quota ghost in `cs peek --json`;
+  `RATE_LIMIT` shows as `rate-limited`.
+- **Readiness.** `cs tackle` waits up to 30 seconds for the driver's
+  `dsh session <id>` line, printed when the first run's `session` event
+  arrives.
+
 ### Harvest after the pane ends
 
 The `opencode` pane ends when the run ends; the `agy` pane ends when agy
-exits (its input closed, or a failed turn such as a quota stop). With the
+exits (its input closed, or a failed turn such as a quota stop); the `dsh`
+pane ends when a run fails or its input closes. With the
 default `on_pane_died = "merge"`, the
 `pane-died` hook records the exit and then runs `cs done`: the molecule is
 merged with no pilot review. With `"mark"` the hook records the exit and

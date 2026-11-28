@@ -45,13 +45,30 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
         program: program.clone(),
         arguments: arguments.to_vec(),
     };
+    let outcome = drive_terminal(|stdin, stdout, echo| {
+        cosmon_transport::agy_pane::run(&config, stdin, stdout, echo)
+    });
+    let code = outcome.map_err(|e| anyhow::anyhow!("agy-pane: {e}"))?;
+    std::process::exit(code)
+}
+
+/// Run a pane driver on this process's terminal: bracketed paste on, the
+/// terminal out of canonical mode (the driver echoes and edits lines itself,
+/// with no line-length cap, since a long whisper was otherwise dropped by the
+/// terminal), and the terminal restored afterwards. Shared by the agy and dsh
+/// pane drivers.
+pub(crate) fn drive_terminal<E>(
+    run: impl FnOnce(
+        std::io::Stdin,
+        std::io::Stdout,
+        Option<Box<dyn std::io::Write + Send>>,
+    ) -> Result<i32, E>,
+) -> Result<i32, E> {
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     if terminal {
         print!("{BRACKETED_PASTE_ON}");
     }
-    // Out of canonical mode the driver echoes and edits lines itself, with no
-    // line-length cap (a long whisper was otherwise dropped by the terminal).
     let saved = if terminal {
         cosmon_transport::agy_pane::take_terminal(std::io::stdin())
     } else {
@@ -60,10 +77,9 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     let echo: Option<Box<dyn std::io::Write + Send>> = saved
         .as_ref()
         .map(|_| Box::new(std::io::stdout()) as Box<dyn std::io::Write + Send>);
-    let outcome = cosmon_transport::agy_pane::run(&config, stdin, std::io::stdout(), echo);
+    let outcome = run(stdin, std::io::stdout(), echo);
     if let Some(saved) = &saved {
         cosmon_transport::agy_pane::restore_terminal(std::io::stdin(), saved);
     }
-    let code = outcome.map_err(|e| anyhow::anyhow!("agy-pane: {e}"))?;
-    std::process::exit(code)
+    outcome
 }

@@ -1,0 +1,5 @@
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"step_start","turn":1,"step":1}
+{"type":"status","phase":"step_end","turn":1,"step":1}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"message":"fixture: HTTP 402 balance exhausted","code":"QUOTA"}}}
+{"type":"final","sessionId":"SID","reason":{"kind":"error","error":{"message":"fixture: HTTP 402 balance exhausted","code":"QUOTA"}},"text":""}
