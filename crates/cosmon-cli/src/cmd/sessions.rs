@@ -3036,8 +3036,13 @@ mod tests {
 
     #[test]
     fn evidence_pins_a_digest_when_one_is_given() {
-        assert_eq!(parse_evidence("docs/x.md").digest, None);
-        let pinned = parse_evidence("docs/x.md#deadbeef");
+        let EvidenceCitation::Legacy(unpinned) = parse_evidence("docs/x.md") else {
+            panic!("a local locator must stay a v1 citation");
+        };
+        assert_eq!(unpinned.digest, None);
+        let EvidenceCitation::Legacy(pinned) = parse_evidence("docs/x.md#deadbeef") else {
+            panic!("a pinned local locator must stay a v1 citation");
+        };
         assert_eq!(pinned.locator, "docs/x.md");
         assert_eq!(pinned.digest.as_deref(), Some("deadbeef"));
     }
