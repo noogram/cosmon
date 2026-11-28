@@ -1361,9 +1361,13 @@ name = "cosmon-pilot-checkpoint"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "cosmon-core",
+ "cosmon-filestore",
  "cosmon-hash",
+ "fs2",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
 ]

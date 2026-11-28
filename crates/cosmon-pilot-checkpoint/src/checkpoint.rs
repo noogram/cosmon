@@ -13,7 +13,7 @@
 //!   difference;
 //! - a [`Claim`] carries a `subject` both pilots address and a [`Stance`] on
 //!   it, so a contradiction is `subject_a == subject_b && stance_a != stance_b`;
-//! - evidence is a list of [`EvidenceRef`], so "asserted without evidence" is
+//! - evidence is a list of [`EvidenceCitation`], so "asserted without evidence" is
 //!   `evidence.is_empty()`.
 //!
 //! The pilot writing the checkpoint is the one who names the subjects. That is
@@ -26,13 +26,17 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::evidence::EvidenceCitation;
 use crate::id::{CheckpointId, ClaimId, MissionId, SessionId};
 
-/// Schema written on every checkpoint record produced by this version.
+/// Schema used by local checkpoints citing legacy locators.
 ///
 /// Older checkpoint files predate an explicit schema field and deserialize as
 /// this version through [`checkpoint_schema_v1`].
 pub const CHECKPOINT_SCHEMA_V1: &str = "cosmon.checkpoint/v1";
+
+/// Schema used by checkpoints citing SHA-256 evidence references.
+pub const CHECKPOINT_SCHEMA_V2: &str = "cosmon.checkpoint/v2";
 
 /// The schema assumed for a legacy checkpoint record that omitted it.
 #[must_use]
@@ -48,7 +52,7 @@ pub fn checkpoint_schema_v1() -> String {
 /// evidence ref *exists* for a claim and whether the two sides cite the same
 /// one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct EvidenceRef {
+pub struct LegacyEvidenceRef {
     /// Where the evidence lives — a path, a molecule id, a commit sha, a URL.
     pub locator: String,
     /// Optional content digest, so a citation can be checked to still point at
@@ -68,7 +72,7 @@ pub const MAX_CHECKPOINT_BYTES: u64 = 262_144;
 /// The limit of route S-CKPUT in the collaboration contract.
 pub const MAX_EVIDENCE_REFS: usize = 100;
 
-impl EvidenceRef {
+impl LegacyEvidenceRef {
     /// A reference to `locator`, with no digest pinned.
     #[must_use]
     pub fn new(locator: impl Into<String>) -> Self {
@@ -88,7 +92,7 @@ impl EvidenceRef {
     }
 }
 
-impl EvidenceRef {
+impl LegacyEvidenceRef {
     /// Whether the locator names a filesystem path or URL of the publisher's
     /// machine: absolute, home-relative, parent-traversing, a `file:` URL or a
     /// Windows drive path.
@@ -153,7 +157,7 @@ pub struct Claim {
     /// What the pilot read to hold it. Empty is legal to write and is exactly
     /// what [`crate::DriftClass::MissingEvidence`] reports.
     #[serde(default)]
-    pub evidence: Vec<EvidenceRef>,
+    pub evidence: Vec<EvidenceCitation>,
 }
 
 impl Claim {
@@ -180,7 +184,7 @@ impl Claim {
 
     /// The same claim, citing `evidence`.
     #[must_use]
-    pub fn with_evidence(mut self, evidence: impl IntoIterator<Item = EvidenceRef>) -> Self {
+    pub fn with_evidence(mut self, evidence: impl IntoIterator<Item = EvidenceCitation>) -> Self {
         self.evidence.extend(evidence);
         self
     }
@@ -233,6 +237,7 @@ impl Scope {
 /// stays with the provider (ADR-168 D3.3).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PilotCheckpoint {
     /// Versioned record schema. Missing only on legacy v1 files, where it
     /// defaults to [`CHECKPOINT_SCHEMA_V1`] without rewriting the file.
@@ -256,7 +261,7 @@ pub struct PilotCheckpoint {
     pub current_hypotheses: Vec<Claim>,
     /// Evidence cited by the checkpoint as a whole, beyond per-claim citations.
     #[serde(default)]
-    pub evidence_refs: Vec<EvidenceRef>,
+    pub evidence_refs: Vec<EvidenceCitation>,
     /// What has already been done, in the pilot's words. Narrative, not
     /// compared.
     #[serde(default)]
@@ -275,6 +280,24 @@ pub struct PilotCheckpoint {
     pub unresolved_questions: Vec<String>,
     /// When it was published.
     pub created_at: DateTime<Utc>,
+}
+
+// Derive the wire fields once, then enforce that the schema and every citation
+// agree. In particular, the permissive v1 locator cannot be used in a v2 record.
+impl<'de> Deserialize<'de> for PilotCheckpoint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let checkpoint = Self::deserialize(deserializer)?;
+        checkpoint
+            .validate_evidence_schema()
+            .map_err(serde::de::Error::custom)?;
+        Ok(checkpoint)
+    }
+}
+
+impl Serialize for PilotCheckpoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 
 impl PilotCheckpoint {
@@ -316,13 +339,42 @@ impl PilotCheckpoint {
     ///
     /// Exists so the publication bound counts what a reader would have to
     /// resolve, not only the top-level list.
-    pub fn all_evidence(&self) -> impl Iterator<Item = &EvidenceRef> {
-        self.evidence_refs.iter().chain(
-            self.current_hypotheses
-                .iter()
-                .chain(&self.intended_next_actions)
-                .flat_map(|c| c.evidence.iter()),
-        )
+    pub fn all_evidence(&self) -> impl Iterator<Item = &EvidenceCitation> {
+        self.evidence_locations().map(|(_, reference)| reference)
+    }
+
+    pub(crate) fn evidence_locations(
+        &self,
+    ) -> impl Iterator<Item = (Option<&Claim>, &EvidenceCitation)> {
+        self.evidence_refs
+            .iter()
+            .map(|reference| (None, reference))
+            .chain(
+                self.current_hypotheses
+                    .iter()
+                    .chain(&self.intended_next_actions)
+                    .flat_map(|claim| {
+                        claim
+                            .evidence
+                            .iter()
+                            .map(move |reference| (Some(claim), reference))
+                    }),
+            )
+    }
+
+    pub(crate) fn validate_evidence_schema(&self) -> Result<(), crate::CheckpointError> {
+        let v2 = match self.schema.as_str() {
+            CHECKPOINT_SCHEMA_V1 => false,
+            CHECKPOINT_SCHEMA_V2 => true,
+            _ => return Err(crate::CheckpointError::InvalidEvidenceSchema),
+        };
+        if self
+            .all_evidence()
+            .any(|reference| matches!(reference, EvidenceCitation::V2(_)) != v2)
+        {
+            return Err(crate::CheckpointError::InvalidEvidenceSchema);
+        }
+        Ok(())
     }
 
     /// Whether `other` records the same content, ignoring only when it was
@@ -368,7 +420,10 @@ mod tests {
             "a/../notes.md",
             r"a\..\notes.md",
         ] {
-            assert!(EvidenceRef::new(locator).is_client_path(), "{locator:?}");
+            assert!(
+                LegacyEvidenceRef::new(locator).is_client_path(),
+                "{locator:?}"
+            );
         }
         for locator in [
             "artifact",
@@ -379,7 +434,10 @@ mod tests {
             "a",
             "",
         ] {
-            assert!(!EvidenceRef::new(locator).is_client_path(), "{locator:?}");
+            assert!(
+                !LegacyEvidenceRef::new(locator).is_client_path(),
+                "{locator:?}"
+            );
         }
     }
 
@@ -395,7 +453,7 @@ mod tests {
                 "byte offsets",
             )
             .unwrap()
-            .with_evidence([EvidenceRef::new("docs/adr/168.md")]),
+            .with_evidence([LegacyEvidenceRef::new("docs/adr/168.md").into()]),
         );
 
         let json = serde_json::to_string(&cp).unwrap();
