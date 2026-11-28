@@ -131,6 +131,75 @@ fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The checkpoint verbs: publish reads a bounded local JSON file, the other
+/// two read from the host.
+async fn run_checkpoint(
+    client: &cosmon_remote::Client,
+    cmd: CheckpointCmd,
+    attachment: &cosmon_core::collaboration::AttachmentId,
+    proof: &cosmon_core::collaboration::AttachmentProof,
+) -> Result<serde_json::Value> {
+    match cmd {
+        CheckpointCmd::Publish { mission, file } => {
+            let bytes = read_bounded(&file, 262_144)?;
+            let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(Error::Json)?;
+            client
+                .pilot_checkpoint_publish(&mission, attachment, proof, &body)
+                .await
+        }
+        CheckpointCmd::Show { mission, revision } => {
+            client
+                .pilot_checkpoint_show(&mission, &revision, attachment, proof)
+                .await
+        }
+        CheckpointCmd::Compare {
+            mission,
+            revision,
+            against,
+        } => {
+            client
+                .pilot_checkpoint_compare(&mission, &revision, &against, attachment, proof)
+                .await
+        }
+    }
+}
+
+/// The evidence verbs: put uploads a bounded local file, get writes a new one.
+async fn run_evidence(
+    client: &cosmon_remote::Client,
+    cmd: EvidenceCmd,
+    attachment: &cosmon_core::collaboration::AttachmentId,
+    proof: &cosmon_core::collaboration::AttachmentProof,
+) -> Result<serde_json::Value> {
+    use std::io::Write as _;
+    match cmd {
+        EvidenceCmd::Put { mission, file } => {
+            let bytes = read_bounded(&file, cosmon_remote::pilot::MAX_EVIDENCE_BYTES)?;
+            client
+                .pilot_evidence_put(&mission, bytes, attachment, proof)
+                .await
+        }
+        EvidenceCmd::Get {
+            mission,
+            sha256,
+            out,
+        } => {
+            let bytes = client
+                .pilot_evidence_get(&mission, &sha256, attachment, proof)
+                .await?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|error| {
+                    Error::Config(format!("cannot write {}: {error}", out.display()))
+                })?;
+            Ok(serde_json::json!({"sha256": sha256, "size": bytes.len(), "written_to": out}))
+        }
+    }
+}
+
 pub(crate) async fn run(
     profile: &Profile,
     cmd: PilotCmd,
@@ -212,57 +281,8 @@ pub(crate) async fn run(
         PilotCmd::Ack { mission, key } => {
             client.pilot_ack(&mission, &key, attachment, &proof).await?
         }
-        PilotCmd::Checkpoint { sub } => match sub {
-            CheckpointCmd::Publish { mission, file } => {
-                let bytes = read_bounded(&file, 262_144)?;
-                let body: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(Error::Json)?;
-                client
-                    .pilot_checkpoint_publish(&mission, attachment, &proof, &body)
-                    .await?
-            }
-            CheckpointCmd::Show { mission, revision } => {
-                client
-                    .pilot_checkpoint_show(&mission, &revision, attachment, &proof)
-                    .await?
-            }
-            CheckpointCmd::Compare {
-                mission,
-                revision,
-                against,
-            } => {
-                client
-                    .pilot_checkpoint_compare(&mission, &revision, &against, attachment, &proof)
-                    .await?
-            }
-        },
-        PilotCmd::Evidence { sub } => match sub {
-            EvidenceCmd::Put { mission, file } => {
-                let bytes = read_bounded(&file, cosmon_remote::pilot::MAX_EVIDENCE_BYTES)?;
-                client
-                    .pilot_evidence_put(&mission, bytes, attachment, &proof)
-                    .await?
-            }
-            EvidenceCmd::Get {
-                mission,
-                sha256,
-                out,
-            } => {
-                use std::io::Write as _;
-                let bytes = client
-                    .pilot_evidence_get(&mission, &sha256, attachment, &proof)
-                    .await?;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&out)
-                    .and_then(|mut file| file.write_all(&bytes))
-                    .map_err(|error| {
-                        Error::Config(format!("cannot write {}: {error}", out.display()))
-                    })?;
-                serde_json::json!({"sha256": sha256, "size": bytes.len(), "written_to": out})
-            }
-        },
+        PilotCmd::Checkpoint { sub } => run_checkpoint(&client, sub, attachment, &proof).await?,
+        PilotCmd::Evidence { sub } => run_evidence(&client, sub, attachment, &proof).await?,
     };
     crate::print_json(json, &response);
     Ok(())
