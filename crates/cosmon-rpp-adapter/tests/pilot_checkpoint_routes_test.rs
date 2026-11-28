@@ -32,6 +32,9 @@ use tower::ServiceExt;
 
 const MISSION: &str = "task-20261120-b000";
 const OTHER_MISSION: &str = "task-20261120-b999";
+/// Differs from [`MISSION`] only by the case of one character. On a
+/// case-insensitive filesystem the two ids name the same path.
+const CASE_MISSION: &str = "task-20261120-B000";
 const SESSIONS_WRITE: &str = "cosmon:sessions:write";
 const SESSIONS_READ: &str = "cosmon:sessions:read";
 type Binding<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a [&'a str]>);
@@ -142,7 +145,7 @@ async fn fixture(
     };
     let mut tenants = TenantWorkspaces::new();
     let tenant = tenants.add("a");
-    for mission in [MISSION, OTHER_MISSION] {
+    for mission in [MISSION, OTHER_MISSION, CASE_MISSION] {
         tenant
             .insert_molecule(mission, &json!({"status":"running"}))
             .unwrap();
@@ -163,7 +166,9 @@ async fn fixture(
     let clients = names
         .iter()
         .map(|name| {
-            let mission = if elsewhere.contains(name) {
+            let mission = if name.starts_with("case-") {
+                CASE_MISSION
+            } else if elsewhere.contains(name) {
                 OTHER_MISSION
             } else {
                 MISSION
@@ -1022,4 +1027,41 @@ async fn concurrent_publications_of_one_id_with_different_content_leave_one_winn
         assert_eq!(*status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"], "key_collision");
     }
+}
+
+/// F1 of the adversarial review: two missions whose ids differ only by case
+/// must not read, compare or collide with each other's checkpoints, whatever
+/// the filesystem does with the two spellings.
+#[tokio::test]
+async fn missions_differing_only_by_case_do_not_see_each_others_checkpoints() {
+    let fx = fixture(&["laptop", "case-pilot"], &[], &[]).await;
+    complete_checkpoint(&fx, "laptop", "cp-1", b"lowercase mission evidence").await;
+    let upper = |tail: &str| format!("/v1/pilot/{CASE_MISSION}/checkpoints{tail}");
+    let lower_before = fx.show("laptop", "cp-1").await;
+
+    let (status, shown) = fx.request("case-pilot", "GET", &upper("/cp-1"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{shown}");
+    assert_eq!(shown["error"], "unknown_checkpoint");
+    let (status, compared) = fx
+        .request(
+            "case-pilot",
+            "GET",
+            &upper("/cp-1/comparison?against=cp-1"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{compared}");
+
+    // The same id with other content is a first publication here, not a
+    // key_collision that would reveal the other mission's record.
+    let (status, published) = fx
+        .request("case-pilot", "POST", &upper(""), Some(body("cp-1", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    assert_eq!(published["duplicate"], false);
+    let (_, lower_after) = fx.show("laptop", "cp-1").await;
+    assert_eq!(lower_after["checkpoint"], lower_before.1["checkpoint"]);
+    assert_eq!(lower_after["evidence"], lower_before.1["evidence"]);
+    let (_, own) = fx.request("case-pilot", "GET", &upper("/cp-1"), None).await;
+    assert_eq!(own["completeness"], "none_cited");
 }
