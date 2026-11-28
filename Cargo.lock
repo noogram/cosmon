@@ -1412,6 +1412,7 @@ dependencies = [
  "cosmon-observability",
  "cosmon-state",
  "cosmon-transport",
+ "rusqlite",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
