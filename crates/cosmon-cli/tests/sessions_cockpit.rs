@@ -257,7 +257,16 @@ fn checkpoint_count(w: &World) -> usize {
 fn checkpoint_draft_admission_is_real_cli_boundary_and_never_writes_on_refusal() {
     let w = world();
     grant_holder(&w, "sess-codex");
-    let valid = r#"{"schema":"cosmon.checkpoint-draft/v1","scope":{"includes":["contract"]},"hypotheses":[],"evidence":[],"completed_actions":[],"intended_next_actions":[],"risks":[],"unresolved_questions":[]}"#;
+    let valid = r#"{
+        "schema":"cosmon.checkpoint-draft/v1",
+        "scope":{"includes":["contract"]},
+        "hypotheses":[{
+            "id":"h1","subject":"build","stance":"affirm","statement":"build is reproducible",
+            "evidence":[{"locator":"artifact/build-log","digest":"pinned-build-log"}]
+        }],
+        "evidence":[{"locator":"artifact/contract","digest":"pinned-contract"}],
+        "completed_actions":[],"intended_next_actions":[],"risks":[],"unresolved_questions":[]
+    }"#;
     let file = w.repo.join("draft.json");
     std::fs::write(&file, valid).expect("write draft file");
     let file_path = file.display().to_string();
@@ -293,6 +302,28 @@ fn checkpoint_draft_admission_is_real_cli_boundary_and_never_writes_on_refusal()
     );
     let admitted = checkpoint_count(&w);
     assert_eq!(admitted, 2, "file and stdin each publish one record");
+
+    let args = [
+        "checkpoint",
+        "show",
+        "--mission",
+        MISSION,
+        "--session",
+        "sess-codex",
+    ];
+    let shown = ok(&w.cs(&args), "render legacy draft citations");
+    assert!(shown.contains("  evidence  artifact/contract\n"), "{shown}");
+    assert!(
+        shown.contains("  holds     [build] affirm build is reproducible ← artifact/build-log\n"),
+        "{shown}"
+    );
+    let shown = ok(&w.cs_json(&args), "read stored draft citations");
+    let record: serde_json::Value = serde_json::from_str(&shown).expect("checkpoint JSON");
+    assert_eq!(record["evidence_refs"][0]["digest"], "pinned-contract");
+    assert_eq!(
+        record["current_hypotheses"][0]["evidence"][0]["digest"],
+        "pinned-build-log"
+    );
 
     for (name, draft) in [
         ("schema", r#"{"schema":"cosmon.checkpoint-draft/v2"}"#),
@@ -391,6 +422,42 @@ fn checkpoint_draft_admission_is_real_cli_boundary_and_never_writes_on_refusal()
 /// Discovery keys on the provider's own id, and the selector it prints is the
 /// one `show` accepts back — the round trip an operator actually performs by
 /// copy-paste.
+#[test]
+fn a_stored_v2_checkpoint_displays_sha256_in_local_show() {
+    let w = world();
+    let dir = w.state.join("pilot/checkpoints").join(MISSION);
+    std::fs::create_dir_all(&dir).expect("create checkpoint directory");
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let reference = serde_json::json!({"sha256": hash, "size": 3});
+    let checkpoint = serde_json::json!({
+        "schema": "cosmon.checkpoint/v2", "id": "cp-content", "mission_id": MISSION,
+        "session_id": "sess-codex", "lease_epoch": 1, "created_at": "2026-11-28T12:00:00Z",
+        "evidence_refs": [reference],
+        "current_hypotheses": [{
+            "id": "h1", "subject": "build", "stance": "affirm", "statement": "built",
+            "evidence": [reference]
+        }]
+    });
+    std::fs::write(dir.join("cp-content.json"), checkpoint.to_string()).expect("store v2 record");
+
+    let shown = ok(
+        &w.cs(&[
+            "checkpoint",
+            "show",
+            "--mission",
+            MISSION,
+            "--id",
+            "cp-content",
+        ]),
+        "show v2 checkpoint",
+    );
+    assert!(shown.contains(&format!("  evidence  {hash}\n")), "{shown}");
+    assert!(
+        shown.contains(&format!("  holds     [build] affirm built ← {hash}\n")),
+        "{shown}"
+    );
+}
+
 #[test]
 fn discover_then_show_round_trips_through_the_canonical_selector() {
     let w = world();
@@ -564,6 +631,8 @@ fn the_operator_walk_runs_end_to_end() {
             "merge-strategy:affirm=merge once the gates are green",
             "--evidence",
             "merge-strategy=docs/adr/168.md",
+            "--checkpoint-evidence",
+            "artifact/gate-receipt#pinned-gates",
         ]),
         "checkpoint publish (claude)",
     );
@@ -591,6 +660,14 @@ fn the_operator_walk_runs_end_to_end() {
         "checkpoint list",
     ));
     assert_eq!(published.len(), 2, "{published:?}");
+    let primary = published
+        .iter()
+        .find(|record| record["id"] == "cp-claude-1")
+        .expect("primary checkpoint");
+    assert_eq!(
+        primary["evidence_refs"],
+        serde_json::json!([{"locator":"artifact/gate-receipt","digest":"pinned-gates"}])
+    );
 
     // ── drift: a decidable contradiction is exit 1, with both sides cited
     let drift = w.cs(&["drift", "sess-claude", "sess-codex", "--mission", MISSION]);
