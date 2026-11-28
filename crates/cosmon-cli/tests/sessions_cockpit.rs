@@ -604,6 +604,17 @@ fn the_operator_walk_runs_end_to_end() {
     assert!(text.contains("Finding"), "{text}");
     assert!(text.contains("merge once the gates are green"), "{text}");
 
+    assert_eq!(
+        text,
+        concat!(
+            "Finding — 2 record(s) comparing sess-claude and sess-codex on task-20260731-e4d0\n",
+            "  [scope_agreement] both checkpoints declare the same perimeter (1 included, 0 excluded)\n",
+            "  [contradictory_intent] intent claims on \"merge-strategy\" hold opposite stances (Affirm vs Deny)\n",
+            "      A: merge once the gates are green\n",
+            "      B: merge once the gates are green\n",
+        )
+    );
+
     // A pilot that never published is INCONCLUSIVE — never agreement.
     let unknown = w.cs(&["drift", "sess-claude", "sess-nobody", "--mission", MISSION]);
     assert_eq!(
