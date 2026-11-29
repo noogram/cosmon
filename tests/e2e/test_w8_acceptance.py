@@ -169,7 +169,7 @@ def test_scan_catches_each_kind_of_leak(tmp_path, leak):
     planted = {
         "secret": secret,
         # Shapes with no secret file naming them.
-        "jwt": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3OCJ9.c2lnbmF0dXJl",
+        "jwt": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3OCJ9.c2lnbmF0dXJl",  # publish: allow — synthetic unsigned JWT shape, planted to prove the W8 evidence scan refuses it
         "proof": "cap1-" + "0123456789abcdef" * 4,
         "home": home + "/client",
         "hostname": socket.gethostname().split(".")[0],
