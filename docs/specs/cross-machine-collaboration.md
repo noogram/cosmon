@@ -38,7 +38,7 @@ implementation choice.
 | O4 | Lease signing and grant application stay on the authoritative host through the existing local command. No remote signing, grant or grant-import route. | adopted-default |
 | O5 | Only declared work limits and confidentiality classes apply; only explicit artifact references and digest-bound bytes cross machines; accepted evidence is kept for the owner's archive and recovery lifetime. | adopted-default |
 | O6 | Explicit, bounded pull at a safe point; delivery status is reported as unknown when unobservable. No offline writes, no automatic wake-up. | adopted-default |
-| O7 | The two operator machines are the supported client runtimes; compatibility is claimed only after W8 runs on them. | adopted-default |
+| O7 | The two operator machines are the supported client runtimes; compatibility is claimed only after W8 runs on them. W8 ran on 2026-11-29 (§11): compatibility is claimed within the two limits written there. | adopted-default |
 | O8 | A remote primary is not enabled until every admitted mutation path is fenced or refused (W6). Until then no route in §4 can confer or exercise lifecycle authority. | adopted-default |
 
 ## 2. Identity and custody
@@ -410,7 +410,7 @@ harvest grants remain mandatory.
 | 4 | W5 | Portable presence, pilot mailbox acknowledgment and checkpoint custody on the local side: `cs presence detach`, `cs sessions ack`, `cs sessions checkpoint publish\|show\|list`, `cs sessions drift` (done 2026-11-17, see §11) | Lease fencing; evidence-reference resolution |
 | 5 | W6 | Nothing: not shipped, by decision of 2026-11-17 (see §8 and §11) | Fencing of every covered effect; control handover |
 | 6 | W7 | Delivered in four serialized increments (see §11). W7a delivers the presence routes S-ATTACH, S-BEAT, S-DETACH and S-PEERS with `cosmon-remote pilot`. W7b delivers the mailbox routes S-SEND, S-PULL and S-ACK with `cosmon-remote pilot send\|inbox\|ack`. W7c delivers the checkpoint routes S-CKPUT, S-CKGET and S-CKCMP and the evidence routes S-EVPUT and S-EVGET with `cosmon-remote pilot checkpoint\|evidence` and host-local `cs sessions evidence put\|get`. W7d verifies X-TAKEOVER and the lifecycle authority boundary through the built server and reconciles the surface canon, OpenAPI, parity documentation, contract checker and client help with the twelve routes above | Remote signing; takeover routes |
-| 7 | W8 (remaining) | Two-machine acceptance evidence and the off-host restore check, which resolves every evidence reference of every stored checkpoint on the restored host | New features |
+| 7 | W8 | Delivered 2026-11-29 (see §11): `cs sessions checkpoint verify` (W8a), `scripts/w8-acceptance.sh` (W8b), and one two-machine run of that script with an off-host restore check, which resolves every evidence reference of every stored checkpoint on the restored host | New features |
 
 W4 is the work-only release boundary. Units that share exports, route
 registration, the surface canon, specs or parity documents are serialized in
@@ -642,6 +642,20 @@ stay host-local (O4), and collaboration scopes confer no lifecycle authority
 (O8). Compatibility between machines is unclaimed until W8 runs on both
 supported machines (O7). W8 also checks off-host restore and evidence
 resolution on the restored host (§9–10).
+
+**2026-11-29 amendment (W8 delivered).** W8 ran `scripts/w8-acceptance.sh` on
+two machines: a macOS host running the adapter and a Linux client reaching it
+through a forwarded port. The run had 19 steps and 97 checks, and all passed.
+It exercised presence, pilot messages, checkpoints and evidence between two
+clients, the third attachment, takeover and post-revocation refusals. The
+off-host restore was checked by running `cs sessions checkpoint verify` on a
+restored copy of the host state, which resolved every evidence reference of
+every stored checkpoint. O7 is resolved by this run: compatibility between
+the two supported machines is claimed, within two limits. First, the run used
+the demo identity provider, not a production one. Second, the restore was a
+copy of the host state, not a restore from a configured ADR-095 RR-4b
+off-host backup path; §9 still requires that path to be configured before a
+deployment is called active. Neither limit is closed by this amendment.
 
 **Amendments**, recorded in the ADRs themselves:
 
