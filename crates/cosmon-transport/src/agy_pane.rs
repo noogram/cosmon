@@ -815,11 +815,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Run the fake through `/bin/sh` rather than exec-ing it: a sibling
+        // test's fork can still hold this freshly written file open for
+        // writing, and exec-ing it then fails with ETXTBSY on Linux.
         AgyPaneConfig {
             molecule_dir: dir.to_path_buf(),
             prompt: "the brief".into(),
-            program: script.to_string_lossy().into_owned(),
-            arguments: vec![],
+            program: "/bin/sh".into(),
+            arguments: vec![script.to_string_lossy().into_owned()],
         }
     }
 
@@ -872,7 +875,7 @@ mod tests {
         // agy reads one message and fails, as on a quota refusal.
         let mut config = fake_agy(dir.path(), "exit 0");
         std::fs::write(
-            &config.program,
+            &config.arguments[0],
             "#!/bin/sh\nread -r line\nprintf 'error: quota' >&2\nexit 3\n",
         )
         .unwrap();

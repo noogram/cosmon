@@ -504,8 +504,15 @@ mod tests {
         DshPaneConfig {
             molecule_dir: dir.to_path_buf(),
             prompt: "- the brief".into(),
-            program: script.to_string_lossy().into_owned(),
-            arguments: vec!["--profile".into(), "headless".into(), "--json".into()],
+            // Through `/bin/sh`, not exec: see agy_pane's fake (ETXTBSY when a
+            // sibling test's fork still holds the new file open for writing).
+            program: "/bin/sh".into(),
+            arguments: vec![
+                script.to_string_lossy().into_owned(),
+                "--profile".into(),
+                "headless".into(),
+                "--json".into(),
+            ],
         }
     }
 
@@ -652,7 +659,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = fake_dsh(dir.path());
         std::fs::write(
-            &config.program,
+            &config.arguments[0],
             "#!/bin/sh\ncat >/dev/null\n\
              printf '%s\\n' '{\"type\":\"session\",\"sessionId\":\"s\"}'\n\
              printf 'dsh: no newline' >&2\n",
