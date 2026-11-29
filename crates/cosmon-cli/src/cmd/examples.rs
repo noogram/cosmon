@@ -329,7 +329,8 @@ shares). Not on the --swiftbar face.
 
 JSON worker_usage[] contains live canonical usage records with unknown counters
 marked unavailable. For OpenCode 2 workers it also includes the observed
-provider/model and any terminal rate-limit or quota refusal. The fuel
+provider/model and any terminal rate-limit or quota refusal; for dsh workers,
+the latest run's outcome and any refusal. The fuel
 percentage still comes from usage events in the journal.
 
 Exit code: always 0 (read-only, non-blocking — callers use --json state).";
@@ -884,7 +885,8 @@ Experimental v0. Perturbation port, not a control-plane event.
 Refuses unless the target pane's foreground command has an allowed pane
 signature. Built-in signatures: claude, claude*, node, <version>, codex,
 codex*, agy, and cs (an agy worker's pane runs the `cs agy-pane` driver, which
-sends each submitted line to agy as the next turn). A money-stake marker or a
+sends each submitted line to agy as the next turn; a dsh worker's pane runs
+`cs dsh-pane`, which resumes the dsh Session for it). A money-stake marker or a
 recognised unknown confirmation/menu widget refuses with exit 5; unknown means
 the widget is real but its choice is not safe to infer. Ordinary output without those signals is delivered. Routine
 permission prompts remain deliverable. A refusal prints the matching rule and
@@ -1096,6 +1098,13 @@ provider/model, and any terminal rate-limit or quota refusal. Input includes
 cache reads and writes, and output includes reasoning. A dash marks missing
 counts. JSON carries the canonical usage plus opencode model and refusal
 metadata. This requires a session started by cs tackle with a usage binding.
+
+DeepSeek Harness (dsh) workers show cumulative IN/CACHED/OUT/RSN summed from
+the step usage in the molecule receipt, then the latest run's outcome
+(completed, aborted, error <code>, no turn, failed) and any quota-exhausted
+or rate-limited refusal. Input includes cache reads and writes. A step that
+reported no usage makes the totals unknown, never zero. JSON carries the
+canonical usage plus a dsh object with the outcome and refusal.
 
 Provider accounts (codex, claude) appear as account lines under the worker
 strip, in --no-tui output and as accounts[] in --json: allowance left per

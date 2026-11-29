@@ -44,6 +44,7 @@ use cosmon_core::usage::{
     UsageRecord, UsageSubject, CURRENT_USAGE_SCHEMA_VERSION,
 };
 use cosmon_observability::agy::{parse_agy_receipt, AgyReceipt, AgyTokenCounts};
+use cosmon_observability::dsh::{parse_dsh_receipt, DshReceipt, DshStatus};
 use cosmon_observability::opencode::{OpencodeReading, OpencodeStatus};
 use cosmon_state::events::worker_spawn::ModelAssessmentSnapshot;
 use cosmon_state::plan_observation::FilePlanObservationStore;
@@ -77,6 +78,8 @@ pub struct WorkerEnergy {
     pub agy_receipt: Option<AgyReceipt>,
     /// Native `OpenCode` model and terminal refusal, when this is an `OpenCode` worker.
     pub opencode: Option<OpencodeStatus>,
+    /// Final status and provider refusal of a `dsh` worker, read from its receipt.
+    pub dsh: Option<DshStatus>,
     /// Model context-window capacity, when the adapter reports it.
     pub context_window: Option<u64>,
     /// Input tokens in the last reported turn, including cached input.
@@ -443,6 +446,11 @@ pub fn load_worker_energy_with_adapters<S: std::hash::BuildHasher>(
                 .as_ref()
                 .filter(|_| data.worker_role == cosmon_core::worker::WorkerRole::Cognition)
                 .map(|molecule| read_agy_worker_energy(state_dir, molecule, worker_id))
+        } else if adapter == Some("dsh") {
+            data.current_molecule
+                .as_ref()
+                .filter(|_| data.worker_role == cosmon_core::worker::WorkerRole::Cognition)
+                .map(|molecule| read_dsh_worker_energy(state_dir, molecule, worker_id))
         } else {
             let plan_root = data
                 .current_molecule
@@ -689,6 +697,7 @@ fn read_claude_worker_energy(
         usage: canonical_usage,
         agy_receipt: None,
         opencode: None,
+        dsh: None,
         context_window: None,
         latest_turn_input_tokens: session_log.turns.last().and_then(|turn| {
             turn.input_tokens
@@ -780,6 +789,7 @@ fn read_codex_worker_energy(session_path: &Path, worker_id: &WorkerId) -> Option
         usage: canonical_usage,
         agy_receipt: None,
         opencode: None,
+        dsh: None,
         context_window: snapshot.model_context_window,
         latest_turn_input_tokens: snapshot.latest_turn_input_tokens,
     })
@@ -894,6 +904,100 @@ fn agy_usage_record(
         unavailable_plan(),
         |history_id, api, plan| serde_json::to_vec(&(history_id, counts, api, plan)),
     )
+}
+
+fn dsh_receipt_path(state_dir: &Path, molecule: &MoleculeId) -> Option<PathBuf> {
+    cosmon_state::archive::resolve_molecule_dir(state_dir, molecule)
+        .map(|dir| dir.join(cosmon_transport::dsh_pane::RECEIPT_FILE))
+}
+
+fn read_dsh_file(path: &Path) -> Option<DshReceipt> {
+    let file = std::fs::File::open(path).ok()?;
+    Some(parse_dsh_receipt(
+        BufReader::new(file).split(b'\n').map_while(Result::ok),
+    ))
+}
+
+/// Read a `dsh` worker's usage, final status and refusal from the molecule's
+/// receipt, independently of its tmux pane (issue #244). A missing or
+/// unreadable receipt leaves every counter unknown and the status empty.
+#[must_use]
+pub fn read_dsh_worker_energy(
+    state_dir: &Path,
+    molecule: &MoleculeId,
+    worker_id: &WorkerId,
+) -> WorkerEnergy {
+    let path = dsh_receipt_path(state_dir, molecule);
+    let receipt = path.as_deref().and_then(read_dsh_file).unwrap_or_default();
+    let mut energy = WorkerEnergy {
+        dsh: Some(receipt.status),
+        ..WorkerEnergy::default()
+    };
+    let Some((path, totals)) = path.as_deref().zip(receipt.totals) else {
+        return energy;
+    };
+    let unavailable = UsageTokenCount::Unavailable {
+        reason: UnavailableReason::NotObserved,
+    };
+    let observed = |count: Option<u64>| {
+        count.map_or(unavailable, |tokens| UsageTokenCount::Measured { tokens })
+    };
+    let reasoning = match (totals.reasoning, totals.output) {
+        (Some(reasoning), Some(output)) if reasoning > output => UsageTokenCount::Unavailable {
+            reason: UnavailableReason::MalformedSource,
+        },
+        _ => observed(totals.reasoning),
+    };
+    let tokens = TokenUsage {
+        input_tokens: observed(totals.input),
+        cached_input_tokens: observed(totals.cache_read),
+        cache_write_tokens: observed(totals.cache_write),
+        output_tokens: observed(totals.output),
+        reasoning_output_tokens: reasoning,
+        model_segments: Availability::Unavailable {
+            reason: UnavailableReason::NotObserved,
+        },
+        provenance: ObservationProvenance {
+            source: "dsh_stream_jsonl".to_owned(),
+            // dsh routes to several providers and its run events do not
+            // name the one that answered.
+            provider: None,
+            observed_at: None,
+            captured_at: file_capture_time(path),
+            scope: ObservationScope::UsageHistory,
+        },
+    };
+    let api_equivalent = ApiEquivalent::Unavailable {
+        reason: UnavailableReason::NotObserved,
+    };
+    // The receipt is one cumulative history across every run it holds: a
+    // resume appends to the totals rather than starting new ones.
+    let mut history_digest = Sha256::new();
+    history_digest.update(path.as_os_str().as_encoded_bytes());
+    energy.usage = finalize_usage_record(
+        worker_id,
+        "dsh",
+        history_digest.finalize(),
+        tokens,
+        api_equivalent.clone(),
+        unavailable_plan(),
+        |history_id, api, plan| serde_json::to_vec(&(history_id, totals, api, plan)),
+    );
+    if let Some(record) = &energy.usage {
+        let tokens = &record.tokens;
+        energy.input = TokenCount::new(tokens.input_tokens.measured().unwrap_or_default());
+        energy.cached_input =
+            TokenCount::new(tokens.cached_input_tokens.measured().unwrap_or_default());
+        energy.output = TokenCount::new(tokens.output_tokens.measured().unwrap_or_default());
+        energy.reasoning_output = TokenCount::new(
+            tokens
+                .reasoning_output_tokens
+                .measured()
+                .unwrap_or_default(),
+        );
+        energy.api_equivalent = Some(api_equivalent);
+    }
+    energy
 }
 
 /// Read the `OpenCode` worker's exact session binding without a tmux pane.
@@ -2889,6 +2993,7 @@ mod tests {
             usage: None,
             agy_receipt: None,
             opencode: None,
+            dsh: None,
             context_window: Some(1_000),
             latest_turn_input_tokens: Some(80),
         };

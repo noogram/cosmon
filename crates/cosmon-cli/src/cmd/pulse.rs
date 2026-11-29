@@ -75,6 +75,7 @@ use cosmon_core::molecule::MoleculeStatus;
 use cosmon_core::usage::UsageRecord;
 use cosmon_core::vitality::{vitality, Pulse, PulseState, VitalityInputs, VoyantState};
 use cosmon_filestore::gate_slots::{observe_gate_pools, GateRunRecord};
+use cosmon_observability::dsh::DshStatus;
 use cosmon_observability::opencode::OpencodeStatus;
 use cosmon_state::MoleculeFilter;
 use serde::Serialize;
@@ -832,6 +833,8 @@ struct WorkerUsage<'a> {
     usage: Option<&'a UsageRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     opencode: Option<&'a OpencodeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsh: Option<&'a DshStatus>,
 }
 
 fn print_json(
@@ -852,11 +855,14 @@ fn print_json(
     }
     let mut worker_usage: Vec<_> = energy
         .iter()
-        .filter(|(_, reading)| reading.usage.is_some() || reading.opencode.is_some())
+        .filter(|(_, reading)| {
+            reading.usage.is_some() || reading.opencode.is_some() || reading.dsh.is_some()
+        })
         .map(|(worker_id, reading)| WorkerUsage {
             worker_id,
             usage: reading.usage.as_ref(),
             opencode: reading.opencode.as_ref(),
+            dsh: reading.dsh.as_ref(),
         })
         .collect();
     worker_usage.sort_unstable_by_key(|worker| worker.worker_id.as_str());

@@ -507,6 +507,13 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
              brief, a typed line or 'cs whisper' is the next turn, and the \
              raw stream is appended to <mol>/agy-stream.jsonl, where 'cs \
              peek' reads usage and a quota stop.\n  \
+             dsh           (TmuxPane,  External, Vendor)    DeepSeek Harness \
+             headless profile under cosmon's pane driver: one dsh run per \
+             turn, a typed line or 'cs whisper' resumes the dsh Session, \
+             '--model <provider>/<model>' becomes a profile patch, and the \
+             run events are appended to <mol>/dsh-stream.jsonl, where 'cs \
+             peek' reads usage, the outcome and a quota refusal. Refuses any \
+             dsh but the tested 0.2.3-alpha.3 (a developer preview).\n  \
              openai        (InProcess, Cosmon,   Vendor)    OpenAI chat-\
              completions HTTP, in-process loop (cosmon-agent-harness).\n  \
              anthropic     (InProcess, Cosmon,   Vendor)    Anthropic messages \
@@ -609,7 +616,8 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
              availability depends on the selected model and account); claude \
              and agy take '--<key> <value>' (agy refuses at launch an \
              'effort' that contradicts its model id's effort suffix); any \
-             other adapter REFUSES a non-empty \
+             other adapter (dsh included: it has no per-session settings \
+             flag) REFUSES a non-empty \
              map at launch, \
              naming itself — a setting is never silently dropped. The \
              '[adapters.<name>.harness]' config level is deferred (it would \

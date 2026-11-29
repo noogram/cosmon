@@ -40,6 +40,8 @@ pub mod codex;
 pub mod command_runner;
 pub mod demote_provisioning;
 pub mod dispatch;
+pub mod dsh;
+pub mod dsh_pane;
 #[cfg(unix)]
 pub mod herdr;
 pub mod locale;

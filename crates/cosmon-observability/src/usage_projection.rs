@@ -266,6 +266,31 @@ pub fn format_usage_token_columns(
     )
 }
 
+/// Format a receipt-backed worker's canonical counters and API valuation,
+/// followed by the adapter's own status words (model, outcome, refusal), all
+/// joined by `separator`. One layout for every adapter whose usage comes from
+/// its own session record rather than a cumulative probe.
+#[must_use]
+pub fn format_receipt_usage<'a>(
+    usage: Option<&UsageRecord>,
+    format: impl Fn(u64) -> String,
+    separator: &str,
+    words: impl IntoIterator<Item = &'a Option<String>>,
+) -> String {
+    let mut parts = vec![
+        format_usage_token_columns(usage, format),
+        format_api_equivalent(usage.map_or(&[], std::slice::from_ref)),
+    ];
+    parts.extend(words.into_iter().flatten().cloned());
+    parts.join(separator)
+}
+
+/// Sum two optional token counts: unknown when either is unknown or the sum
+/// overflows, so a partial total never reads as a complete one.
+pub(crate) fn add_count(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a?.checked_add(b?)
+}
+
 pub(crate) fn format_token_columns(
     counts: [Option<u64>; 4],
     format: impl Fn(u64) -> String,

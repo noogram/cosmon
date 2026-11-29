@@ -132,6 +132,7 @@ mod tests {
             usage: Vec::new(),
             agy_receipt: None,
             opencode: None,
+            dsh: None,
             context_window: None,
             latest_turn_input_tokens: None,
             session: None,
