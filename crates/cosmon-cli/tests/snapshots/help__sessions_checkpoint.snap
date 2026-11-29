@@ -11,6 +11,7 @@ Commands:
   stage    Write the same record as a draft, for the hook to publish at the next natural transition. Takes exactly the flags `publish` takes
   list     List the checkpoints published for a mission
   show     Show one checkpoint in full
+  verify   Resolve every evidence reference of every stored checkpoint on this host, or of one mission, and print each checkpoint's completeness and reference statuses. Read-only. Exit 0 only when every checkpoint is `complete` or `none_cited`; 1 when one is `incomplete`; 2 when there is no checkpoint; 3 when the store cannot be read (`custody_unavailable`). Run it on a host restored from backup to prove the evidence survived
 
 Options:
       --config <PATH>  Path to the state directory (default: the galaxy's .cosmon/state/)

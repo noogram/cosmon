@@ -88,6 +88,7 @@ sessions checkpoint publish
 sessions checkpoint stage
 sessions checkpoint list
 sessions checkpoint show
+sessions checkpoint verify
 sessions evidence
 sessions evidence put
 sessions evidence get

@@ -698,6 +698,7 @@ Leave — or read — the note that lets someone else resume this mission
 * `stage` — Write the same record as a draft, for the hook to publish at the next natural transition. Takes exactly the flags `publish` takes
 * `list` — List the checkpoints published for a mission
 * `show` — Show one checkpoint in full
+* `verify` — Resolve every evidence reference of every stored checkpoint on this host, or of one mission, and print each checkpoint's completeness and reference statuses. Read-only. Exit 0 only when every checkpoint is `complete` or `none_cited`; 1 when one is `incomplete`; 2 when there is no checkpoint; 3 when the store cannot be read (`custody_unavailable`). Run it on a host restored from backup to prove the evidence survived
 
 
 
@@ -776,6 +777,18 @@ Show one checkpoint in full
 * `--id <ID>` — The checkpoint id. Omit to take the latest published by `--session`
 * `--session <SID>` — The publishing session, when selecting by recency rather than by id
 * `--of-holder` — Select only the newest checkpoint matching the current verified lease holder and epoch. Requires `--json` so absence is a typed null
+
+
+
+## `cs sessions checkpoint verify`
+
+Resolve every evidence reference of every stored checkpoint on this host, or of one mission, and print each checkpoint's completeness and reference statuses. Read-only. Exit 0 only when every checkpoint is `complete` or `none_cited`; 1 when one is `incomplete`; 2 when there is no checkpoint; 3 when the store cannot be read (`custody_unavailable`). Run it on a host restored from backup to prove the evidence survived
+
+**Usage:** `cs sessions checkpoint verify [OPTIONS]`
+
+###### **Options:**
+
+* `--mission <MOLECULE_ID>` — Verify only this mission's checkpoints. Default: every mission
 
 
 
