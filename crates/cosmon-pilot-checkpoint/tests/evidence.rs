@@ -677,3 +677,77 @@ fn the_first_admission_in_a_mission_never_takes_the_already_held_shortcut() {
 
     assert_eq!(*recording.calls.borrow(), ["put_first", "put_first", "put"]);
 }
+
+#[test]
+fn every_status_and_completeness_has_its_wire_name() {
+    // The names are the ones S-CKGET and `cs sessions checkpoint verify` print.
+    for (status, name) in [
+        (EvidenceStatus::Readable, "readable"),
+        (EvidenceStatus::Unknown, "unknown"),
+        (EvidenceStatus::Missing, "missing"),
+        (EvidenceStatus::Mismatched, "mismatched"),
+        (EvidenceStatus::Unresolvable, "unresolvable"),
+    ] {
+        assert_eq!(status.as_str(), name);
+        assert_eq!(serde_json::to_value(status).unwrap(), json!(name));
+    }
+    for (value, name) in [
+        (EvidenceCompleteness::Complete, "complete"),
+        (EvidenceCompleteness::NoneCited, "none_cited"),
+        (EvidenceCompleteness::Incomplete, "incomplete"),
+    ] {
+        assert_eq!(value.as_str(), name);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(name));
+    }
+}
+
+#[test]
+fn list_all_returns_every_mission_by_the_record_not_the_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(tmp.path());
+    assert!(
+        store.list_all().unwrap().is_empty(),
+        "an absent store is empty"
+    );
+    assert!(
+        !tmp.path().join("pilot").exists(),
+        "listing creates nothing"
+    );
+
+    let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+    for (id, mission, secs) in [
+        ("cp-2", "task-1", 20),
+        ("cp-1", "task-1", 10),
+        ("cp-u", "task-A", 5),
+        ("cp-l", "task-a", 5),
+    ] {
+        let record = PilotCheckpoint::new(id, mission, "sess-a", 1, at(secs)).unwrap();
+        store.publish(&record).unwrap();
+    }
+
+    let listed: Vec<(String, String)> = store
+        .list_all()
+        .unwrap()
+        .iter()
+        .map(|c| (c.mission_id.to_string(), c.id.to_string()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("task-1", "cp-1"),
+            ("task-1", "cp-2"),
+            ("task-A", "cp-u"),
+            ("task-a", "cp-l"),
+        ]
+        .map(|(m, i)| (m.to_owned(), i.to_owned())),
+        "ordered by mission, then oldest first; case-variant missions stay apart"
+    );
+
+    let only: Vec<String> = store
+        .list(&MissionId::new("task-a").unwrap())
+        .unwrap()
+        .iter()
+        .map(|c| c.id.to_string())
+        .collect();
+    assert_eq!(only, ["cp-l"], "list(mission) still isolates by case");
+}
