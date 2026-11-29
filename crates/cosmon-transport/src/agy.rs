@@ -144,6 +144,18 @@ pub fn spawn_agy_session_witnessed(
         .map_err(|e| AgyError::SpawnFailed(e.to_string()))
 }
 
+/// The permission flag every agy worker is launched with: agy's own approval
+/// layer is off, and the worktree-and-pane boundary contains the worker.
+pub const PERMISSION_FLAG: &str = "--dangerously-skip-permissions";
+
+/// The permission-carrying words of an agy launch, as [`build_agy_command`]
+/// puts them on the command line. The single source for both the command and
+/// the sandbox-posture receipt (issue #256).
+#[must_use]
+pub fn posture_words() -> Vec<String> {
+    vec![PERMISSION_FLAG.to_owned()]
+}
+
 /// Build the shell command line for tmux.
 ///
 /// Shape: `exec env -u ANTIGRAVITY_CONVERSATION_ID <driver> agy-pane
@@ -201,7 +213,7 @@ pub fn build_agy_command(config: &AgySessionConfig, mol_dir: &Path) -> String {
         words.push(model.clone());
     }
     words.extend(config.harness_args.iter().cloned());
-    words.push("--dangerously-skip-permissions".into());
+    words.extend(posture_words());
     words.push("-p".into());
     words.push(String::new());
     words
@@ -316,6 +328,20 @@ mod tests {
             pre_existing_worker: None,
             environment: vec![],
         }
+    }
+
+    /// The posture words are exactly what the command carries, and realize
+    /// the posture agy requests (issue #256).
+    #[test]
+    fn posture_words_are_in_the_command_and_realize_the_requested_posture() {
+        use cosmon_core::sandbox_posture::SandboxPosture;
+        let cmd = build_agy_command(&cfg("agy"), Path::new("/m"));
+        let words = posture_words();
+        assert!(cmd.contains(&words.join(" ")), "{cmd}");
+        assert_eq!(
+            Some(SandboxPosture::realize("agy", &words)),
+            SandboxPosture::requested("agy")
+        );
     }
 
     #[test]

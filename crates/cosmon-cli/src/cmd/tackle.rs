@@ -47,7 +47,7 @@ use cosmon_filestore::FileStore;
 use cosmon_process_witness::process_start_time;
 use cosmon_state::events::worker_spawn::{
     emit_adapter_selected, emit_harness_settings_selected, emit_model_ceiling_hit,
-    emit_model_selected, emit_worker_spawn_rolled_back,
+    emit_model_selected, emit_sandbox_posture_selected, emit_worker_spawn_rolled_back,
 };
 use cosmon_state::{MoleculeData, MoleculeFilter, StateStore};
 use cosmon_transport::TmuxBackend;
@@ -2228,6 +2228,22 @@ fn run_with_transport(
         harness_version(adapter.as_str()).as_deref(),
         cosmon_core::event_v2::HarnessLaunchStatus::Launched,
     );
+
+    // The sandbox-posture receipt (issue #256): which approval and sandbox
+    // layer the adapter launched its harness under, requested and realized,
+    // read from the argv words the adapter actually carried. Only adapters
+    // that declare a posture produce one.
+    if let Some(words) = &spawn_outcome.posture_words {
+        emit_sandbox_posture_selected(
+            &state_dir,
+            &mol_id,
+            &wid,
+            adapter.as_str(),
+            words,
+            harness_version(adapter.as_str()).as_deref(),
+            cosmon_core::event_v2::HarnessLaunchStatus::Launched,
+        );
+    }
 
     let identity_recorded = spawn_outcome.terminal.as_ref().is_some_and(|identity| {
         let expected = spawn_outcome
@@ -4865,6 +4881,11 @@ pub(super) struct SpawnOutcome {
     /// pane-backed and detached arm. Formula-bound acceptance consumes this
     /// evidence; tool counts are deliberately not lifecycle authority.
     pub inprocess_work: Option<InprocessWork>,
+    /// The permission-carrying argv words the adapter launched its harness
+    /// with, for the sandbox-posture receipt (issue #256). `Some` for the
+    /// adapters that declare a posture (claude, codex, agy, dsh), `None` for
+    /// every other arm.
+    pub posture_words: Option<Vec<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -5123,6 +5144,7 @@ pub(super) fn spawn_and_prompt(
     let mut terminal = None;
     let mut terminal_expected_process = None;
     let mut codex_attempted = false;
+    let mut posture_words: Option<Vec<String>> = None;
     if adapter.as_str() == "claude" {
         let claude_config_dir = spawn_claude_and_prompt(
             backend,
@@ -5138,6 +5160,7 @@ pub(super) fn spawn_and_prompt(
             &harness_argv(harness_args),
             dispatch_t0,
             &mut terminal,
+            &mut posture_words,
         )?;
         return Ok(SpawnOutcome {
             terminal,
@@ -5146,6 +5169,7 @@ pub(super) fn spawn_and_prompt(
             detached_local: None,
             claude_config_dir,
             inprocess_work: None,
+            posture_words,
         });
     }
     let mut outcome = match adapter.as_str() {
@@ -5181,6 +5205,7 @@ pub(super) fn spawn_and_prompt(
             &mut terminal,
             &mut terminal_expected_process,
             &mut codex_attempted,
+            &mut posture_words,
         )
         .map_err(|error| {
             if codex_attempted
@@ -5230,6 +5255,7 @@ pub(super) fn spawn_and_prompt(
             preferred_model,
             &harness_argv(harness_args),
             &mut terminal,
+            &mut posture_words,
         )
         .map(|()| SpawnOutcome::default()),
         "dsh" => spawn_dsh_and_prompt(
@@ -5242,6 +5268,7 @@ pub(super) fn spawn_and_prompt(
             adapter_entry,
             preferred_model,
             &mut terminal,
+            &mut posture_words,
         )
         .map(|()| SpawnOutcome::default()),
         "openai" => spawn_openai_session(
@@ -5309,6 +5336,7 @@ pub(super) fn spawn_and_prompt(
     }?;
     outcome.terminal = terminal;
     outcome.terminal_expected_process = terminal_expected_process;
+    outcome.posture_words = posture_words;
     Ok(outcome)
 }
 
@@ -5893,6 +5921,8 @@ fn spawn_claude_and_prompt(
     // resolving it a second time is not an option, since `cb next` advances a
     // round-robin balancer and would hand the watcher a *different* account.
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    // The permission-carrying argv words, for the sandbox-posture receipt.
+    posture_words: &mut Option<Vec<String>>,
 ) -> anyhow::Result<Option<String>> {
     // `LiveProbe` is not imported here: this path calls the Claude probe's
     // inherent `await_live_with_status`, which keeps the pane verdict the
@@ -6252,6 +6282,7 @@ fn spawn_claude_and_prompt(
         }
     }
 
+    *posture_words = Some(vec!["--permission-mode".to_owned(), perm_mode.to_owned()]);
     let claude_cmd = cosmon_cli::tackle_env::build_claude_command(
         &mol_dir_str,
         parent_id_str,
@@ -7489,6 +7520,7 @@ fn spawn_codex_and_prompt(
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
     terminal_expected_process: &mut Option<cosmon_core::process::MoleculeProcess>,
     attempted: &mut bool,
+    posture_words: &mut Option<Vec<String>>,
 ) -> anyhow::Result<Option<cosmon_core::dialogue::DialogueScan>> {
     use cosmon_transport::codex;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -7595,6 +7627,8 @@ fn spawn_codex_and_prompt(
         mol_dir: Some(mol_state_dir.to_path_buf()),
         parent_mol_id: Some(mol.id.as_str().to_owned()),
     };
+
+    *posture_words = Some(codex::posture_words(&config));
 
     // Once the transport effect is attempted, a lost response cannot establish
     // that creation did not happen. Preserve the ex-ante binding on any error.
@@ -8153,6 +8187,7 @@ fn spawn_agy_and_prompt(
     preferred_model: Option<&str>,
     harness_args: &[String],
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    posture_words: &mut Option<Vec<String>>,
 ) -> anyhow::Result<()> {
     use cosmon_transport::agy;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8180,6 +8215,7 @@ fn spawn_agy_and_prompt(
         driver,
     );
 
+    *posture_words = Some(agy::posture_words());
     *terminal = agy::spawn_agy_session_witnessed(&config, mol_dir)
         .map_err(|e| anyhow::anyhow!("cs tackle: agy spawn failed: {e}"))?;
 
@@ -8235,6 +8271,7 @@ fn spawn_dsh_and_prompt(
     adapter_entry: Option<&AdapterEntry>,
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    posture_words: &mut Option<Vec<String>>,
 ) -> anyhow::Result<()> {
     use cosmon_transport::dsh;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8275,6 +8312,7 @@ fn spawn_dsh_and_prompt(
         environment: Vec::new(),
     };
 
+    *posture_words = Some(config.permission_args.clone());
     *terminal = dsh::spawn_dsh_session_witnessed(&config, mol_dir)
         .map_err(|e| anyhow::anyhow!("cs tackle: dsh spawn failed: {e}"))?;
 
@@ -9379,6 +9417,8 @@ fn spawn_detached_local_worker(
         // Detached arm: its work is witnessed by the child process, not by an
         // in-process tool-dispatch count.
         inprocess_work: None,
+        // The local floor declares no sandbox posture.
+        posture_words: None,
     })
 }
 

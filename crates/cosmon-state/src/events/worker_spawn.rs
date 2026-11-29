@@ -405,6 +405,47 @@ pub fn emit_harness_settings_selected(
     }
 }
 
+/// Emit one [`EventV2::SandboxPostureSelected`] (issue #256) for a dispatch of
+/// an adapter that declares a sandbox posture.
+///
+/// `posture_words` are the permission-carrying argv words the adapter put on
+/// the command line; `realized` is read back from them, `requested` is the
+/// adapter's default. Adapters that declare no posture (`local`, `openai`,
+/// `aider`, ...) emit nothing.
+///
+/// Called after the spawn returns, like [`emit_harness_settings_selected`], so
+/// `launch_status` is a fact. Write errors are swallowed (trace-not-lock).
+pub fn emit_sandbox_posture_selected(
+    state_dir: &Path,
+    mol_id: &MoleculeId,
+    worker_id: &WorkerId,
+    adapter_name: &str,
+    posture_words: &[String],
+    harness_version: Option<&str>,
+    launch_status: HarnessLaunchStatus,
+) {
+    use cosmon_core::sandbox_posture::SandboxPosture;
+    let (Some(requested), Some(channel)) = (
+        SandboxPosture::requested(adapter_name),
+        SandboxPosture::channel(adapter_name),
+    ) else {
+        return;
+    };
+    let event = EventV2::SandboxPostureSelected {
+        mol_id: mol_id.clone(),
+        worker_id: Some(worker_id.clone()),
+        adapter_name: adapter_name.to_owned(),
+        requested,
+        realized: SandboxPosture::realize(adapter_name, posture_words),
+        argv_fragment: posture_words.join(" "),
+        channel: channel.to_owned(),
+        harness_version: harness_version.map(ToOwned::to_owned),
+        launch_status,
+        selected_at: Utc::now(),
+    };
+    write_event(state_dir, event);
+}
+
 /// Emit an [`EventV2::EffortObserved`] (ADR-177 / issue #65) — the ex-post
 /// sibling of [`emit_harness_settings_selected`].
 ///

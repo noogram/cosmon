@@ -371,6 +371,18 @@ mod tests {
         );
     }
 
+    /// The default permission arguments realize the posture dsh requests
+    /// (issue #256).
+    #[test]
+    fn default_permission_args_realize_the_requested_posture() {
+        use cosmon_core::sandbox_posture::SandboxPosture;
+        let words = DEFAULT_PERMISSION_ARGS.map(str::to_owned).to_vec();
+        assert_eq!(
+            Some(SandboxPosture::realize("dsh", &words)),
+            SandboxPosture::requested("dsh")
+        );
+    }
+
     #[test]
     fn operator_permission_args_replace_the_default() {
         let mut c = cfg();

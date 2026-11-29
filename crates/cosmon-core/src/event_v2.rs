@@ -1972,6 +1972,48 @@ pub enum EventV2 {
         selected_at: DateTime<Utc>,
     },
 
+    /// **issue #256** — the sandbox posture an adapter launched its harness
+    /// under, requested and realized.
+    ///
+    /// The receipt for a choice that used to live only in four adapters' argv:
+    /// claude, codex, agy and dsh each turn off their harness's own approval
+    /// and sandbox layer and rely on the worktree-and-pane boundary. One event
+    /// per dispatch of those adapters, same schema family as
+    /// [`Self::HarnessSettingSelected`]: `requested` is what cosmon's adapter
+    /// asks for by default, `realized` is read back from the argv words
+    /// actually launched ([`crate::sandbox_posture::SandboxPosture::realize`]),
+    /// and `argv_fragment` is those words as sent. They differ when an
+    /// operator replaced the adapter's flags.
+    ///
+    /// Read it as **dispatched**, never "ran": it records the argv cosmon sent,
+    /// not the harness's behaviour. Emitted after the spawn returns, so
+    /// `launch_status` is a fact. Write errors are swallowed (trace-not-lock).
+    SandboxPostureSelected {
+        /// The molecule the worker was dispatched for.
+        mol_id: MoleculeId,
+        /// The worker/dispatch, the per-attempt scoping key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<WorkerId>,
+        /// Adapter the posture belongs to.
+        adapter_name: String,
+        /// The posture cosmon's adapter asks for by default.
+        requested: crate::sandbox_posture::SandboxPosture,
+        /// The posture the launched argv realizes.
+        realized: crate::sandbox_posture::SandboxPosture,
+        /// The permission-carrying argv words, as sent.
+        argv_fragment: String,
+        /// Which override surface carries the posture (`codex:flag`).
+        channel: String,
+        /// The harness's self-reported version at spawn, or `None` when the
+        /// probe could not run. An absence, not a claim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_version: Option<String>,
+        /// Whether the process came up at all.
+        launch_status: HarnessLaunchStatus,
+        /// Wall-clock time the dispatch was recorded.
+        selected_at: DateTime<Utc>,
+    },
+
     /// **ADR-177 / issue #65** — an adapter reported the *concrete* reasoning
     /// effort it actually ran at, read from the harness's own log.
     ///
@@ -2991,6 +3033,7 @@ impl EventV2 {
             | Self::ModelObserved { mol_id, .. }
             | Self::ModelEvidenceAssessed { mol_id, .. }
             | Self::HarnessSettingSelected { mol_id, .. }
+            | Self::SandboxPostureSelected { mol_id, .. }
             | Self::EffortObserved { mol_id, .. }
             | Self::ModelObservationUnavailable { mol_id, .. }
             | Self::ModelCeilingHit { mol_id, .. }
@@ -4733,6 +4776,21 @@ mod tests {
                     .unwrap()
                     .with_timezone(&Utc),
             },
+            EventV2::SandboxPostureSelected {
+                mol_id: mid("cs-20260411-aaaa"),
+                worker_id: Some(WorkerId::new("worker-aaaa").unwrap()),
+                adapter_name: "codex".to_owned(),
+                requested:
+                    crate::sandbox_posture::SandboxPosture::HarnessSandboxOffWorktreeBoundary,
+                realized: crate::sandbox_posture::SandboxPosture::HarnessSandboxOffWorktreeBoundary,
+                argv_fragment: "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+                channel: "codex:flag".to_owned(),
+                harness_version: Some("codex-cli 0.153.0".to_owned()),
+                launch_status: HarnessLaunchStatus::Launched,
+                selected_at: DateTime::parse_from_rfc3339("2026-04-11T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            },
             EventV2::EffortObserved {
                 mol_id: mid("cs-20260411-aaaa"),
                 worker_id: Some(WorkerId::new("worker-aaaa").unwrap()),
@@ -5057,6 +5115,7 @@ mod tests {
             | EventV2::ModelObserved { .. }
             | EventV2::ModelEvidenceAssessed { .. }
             | EventV2::HarnessSettingSelected { .. }
+            | EventV2::SandboxPostureSelected { .. }
             | EventV2::EffortObserved { .. }
             | EventV2::ModelObservationUnavailable { .. }
             | EventV2::ModelCeilingHit { .. }

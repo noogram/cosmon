@@ -280,6 +280,49 @@ on_pane_died = "mark"   # "merge" (default) | "mark"
 Use `mark` in a galaxy where a pilot reviews workers before they merge. An
 unknown value is refused when the config loads, never treated as `merge`.
 
+## Sandbox posture
+
+Four adapters launch their harness with the harness's own approval and sandbox
+layer turned off: `claude`, `codex`, `agy` and `dsh`. A cosmon worker runs in a
+supervised git worktree and a tmux pane, and a sandboxed worker could not commit
+(codex's `workspace-write` mode keeps `.git` read-only) or write the galaxy
+state store that lives outside its worktree. The containment is therefore the
+worktree and the pane, not the harness. cosmon names that posture
+`harness-sandbox-off/worktree-boundary`.
+
+Each dispatch of one of these adapters writes one `sandbox_posture_selected`
+line on `events.jsonl`, after the spawn returns. It carries `requested` (the
+posture cosmon's adapter asks for by default), `realized` (read back from the
+argv words actually launched), `argv_fragment` (those words as sent), `channel`,
+the harness version and the launch status, the same shape as
+`harness_setting_selected`. The two postures differ when an operator replaces an
+adapter's flags through `[adapters.<name>].extra_args`: `realized` is then
+`harness-own`, the harness's own behaviour, about which cosmon says nothing. The
+line records what cosmon dispatched, not what the harness did. Adapters that run
+in-process (`local`, `openai`, `anthropic`) or pass no such flag (`aider`,
+`opencode`) write no line. A spawn that fails writes none either.
+
+| Adapter | Flag that turns the harness layer off | Replaceable by |
+| --- | --- | --- |
+| `claude` | `--permission-mode bypassPermissions` | `cs tackle --permission-mode` |
+| `codex` | `--dangerously-bypass-approvals-and-sandbox` | `[adapters.codex].extra_args`, or a sandbox setting in `--harness` |
+| `agy` | `--dangerously-skip-permissions` | nothing |
+| `dsh` | `--permission-mode danger-full-access` | `[adapters.dsh].extra_args` |
+
+What the worktree-and-pane boundary contains and does not contain is the same
+for the four, because it is a property of the boundary, not of the harness:
+
+| | Contained by the boundary | Not contained |
+| --- | --- | --- |
+| Writes | The worktree's files and its branch. | Any path the worker's user can write: the main checkout, the galaxy state store (a worker must write it), `$HOME`, other worktrees. |
+| Network | Nothing: the pane has the host's network. | Any outbound connection the harness or a tool opens, unless a separate egress policy applies. |
+| Credentials | Nothing beyond what the pane's environment holds. | The worker's user environment: provider keys, git identity, SSH agent, cloud credentials. |
+| Processes | The pane's process tree dies with the pane. | A process the worker detaches. |
+| Review | `cs done` merges only the branch. | Anything the worker did outside the branch. |
+
+Changing a default is a separate decision; this section and the receipt only
+make the current choice readable.
+
 ## The seam is typed
 
 The choice of adapter and the harness that actually launches are guaranteed to be
