@@ -19,6 +19,7 @@ this stage.
 
 ## [Unreleased]
 
+- `scripts/w8-acceptance.sh` runs the two-machine acceptance of the collaboration contract: a host with the adapter and the demo IdP, two clients (the second through a forwarded port) exchanging presence, pilot messages, checkpoints and evidence, the third attachment, takeover and post-revocation refusals, and a restore check of a copy of the host state. Every step writes JSON evidence without bearer, proof, host name or path; `local` runs it all on one machine (#212 W8b; see `docs/guides/w8-acceptance.md`).
 - `cs sessions checkpoint verify [--mission <ID>] [--json]` resolves every evidence reference of every stored checkpoint on the host and prints each checkpoint's completeness and reference statuses, with the names `GET /v1/pilot/{mission}/checkpoints/{revision}` uses. It writes nothing and exits 0 only when every checkpoint is `complete` or `none_cited`; 1 when one is `incomplete`, 2 when there is no checkpoint, 3 when the store cannot be read (`custody_unavailable`). Run it on a host restored from backup (#212 W8a).
 - W7d closes the pilot collaboration surface audit (#212). The server refuses remote takeover requests and reads without writing state, and two-machine acceptance and off-host restore verification remain in W8.
 
