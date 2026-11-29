@@ -152,37 +152,39 @@ impl Report {
 
     /// The report for a person: one block per checkpoint, then a verdict line.
     pub(crate) fn to_text(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
+        // Writing to a String cannot fail.
         for row in self.checkpoints() {
-            out.push_str(&format!(
-                "{}  {}  {}\n",
+            let _ = writeln!(
+                out,
+                "{}  {}  {}",
                 row.mission,
                 row.id,
                 row.completeness.as_str()
-            ));
+            );
             for reference in &row.references {
-                match &reference.cited {
-                    Some((sha256, size)) => out.push_str(&format!(
-                        "  {:<12}  {sha256} ({size} bytes)\n",
+                let _ = match &reference.cited {
+                    Some((sha256, size)) => writeln!(
+                        out,
+                        "  {:<12}  {sha256} ({size} bytes)",
                         reference.status.as_str()
-                    )),
-                    None => out.push_str(&format!(
-                        "  {:<12}  (v1 locator)\n",
-                        reference.status.as_str()
-                    )),
-                }
+                    ),
+                    None => writeln!(out, "  {:<12}  (v1 locator)", reference.status.as_str()),
+                };
             }
         }
-        out.push_str(&match self {
-            Self::Verified(rows) => format!("verified: {} checkpoint(s)\n", rows.len()),
+        let verdict = match self {
+            Self::Verified(rows) => format!("verified: {} checkpoint(s)", rows.len()),
             Self::Incomplete(rows) => format!(
-                "incomplete: {} of {} checkpoint(s)\n",
+                "incomplete: {} of {} checkpoint(s)",
                 self.failing().len(),
                 rows.len()
             ),
-            Self::Empty => "empty: no checkpoint to verify\n".to_owned(),
-            Self::CustodyUnavailable(reason) => format!("custody_unavailable: {reason}\n"),
-        });
+            Self::Empty => "empty: no checkpoint to verify".to_owned(),
+            Self::CustodyUnavailable(reason) => format!("custody_unavailable: {reason}"),
+        };
+        let _ = writeln!(out, "{verdict}");
         out
     }
 }
