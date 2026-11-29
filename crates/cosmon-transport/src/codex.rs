@@ -457,6 +457,33 @@ fn exec_posture_args(config: &CodexSessionConfig) -> Vec<String> {
     }
 }
 
+/// The interactive launch flags: `extra_args` when set, else
+/// [`DEFAULT_INTERACTIVE_ARGS`].
+fn interactive_flags(config: &CodexSessionConfig) -> Vec<String> {
+    if config.extra_args.is_empty() {
+        DEFAULT_INTERACTIVE_ARGS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        config.extra_args.clone()
+    }
+}
+
+/// The permission-carrying words of a codex launch: the mode's posture flags
+/// plus the harness settings, which may carry a `sandbox_mode` of their own.
+/// The single source for both [`build_codex_command`] and the sandbox-posture
+/// receipt (issue #256).
+#[must_use]
+pub fn posture_words(config: &CodexSessionConfig) -> Vec<String> {
+    let mut words = match config.mode {
+        CodexMode::Exec => exec_posture_args(config),
+        CodexMode::Interactive => interactive_flags(config),
+    };
+    words.extend(config.harness_args.iter().cloned());
+    words
+}
+
 /// Configuration for spawning a codex session.
 #[derive(Debug, Clone)]
 pub struct CodexSessionConfig {
@@ -681,15 +708,7 @@ pub fn build_codex_command(config: &CodexSessionConfig) -> String {
                 cmd.push_str(" --model ");
                 cmd.push_str(&shell_escape(model));
             }
-            let flags: Vec<String> = if config.extra_args.is_empty() {
-                DEFAULT_INTERACTIVE_ARGS
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect()
-            } else {
-                config.extra_args.clone()
-            };
-            for flag in &flags {
+            for flag in &interactive_flags(config) {
                 cmd.push(' ');
                 cmd.push_str(&shell_escape(flag));
             }
@@ -1970,6 +1989,45 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
             assert_eq!(direct.stdout, legacy.stdout, "{:?}", c.extra_args);
         }
         Ok(())
+    }
+
+    /// The posture words are the words the command carries, and each mode's
+    /// default realizes the off posture the adapter requests (issue #256).
+    #[test]
+    fn posture_words_are_in_the_command_and_realize_the_requested_posture() {
+        use cosmon_core::sandbox_posture::SandboxPosture;
+        for mode in [CodexMode::Interactive, CodexMode::Exec] {
+            let c = cfg(mode, None, vec![]);
+            let cmd = build_codex_command(&c);
+            let words = posture_words(&c);
+            assert!(
+                cmd.contains(BYPASS_SANDBOX_FLAG) && words.iter().any(|w| w == BYPASS_SANDBOX_FLAG),
+                "{mode:?}: {cmd}"
+            );
+            assert_eq!(
+                Some(SandboxPosture::realize("codex", &words)),
+                SandboxPosture::requested("codex"),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// An operator-replaced flag set realizes the harness's own posture.
+    #[test]
+    fn operator_flags_without_the_bypass_realize_the_harness_own_posture() {
+        use cosmon_core::sandbox_posture::SandboxPosture;
+        for mode in [CodexMode::Interactive, CodexMode::Exec] {
+            let c = cfg(
+                mode,
+                None,
+                vec!["--sandbox".to_owned(), "workspace-write".to_owned()],
+            );
+            assert_eq!(
+                SandboxPosture::realize("codex", &posture_words(&c)),
+                SandboxPosture::HarnessOwn,
+                "{mode:?}"
+            );
+        }
     }
 
     /// Interactive argv is unchanged by the exec posture.
