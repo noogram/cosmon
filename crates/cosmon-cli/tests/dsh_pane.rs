@@ -16,9 +16,10 @@
 
 #![cfg(unix)]
 
+mod adapter_fakes;
+
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -30,40 +31,9 @@ use cosmon_filestore::FileStore;
 use cosmon_state::{Fleet, MoleculeData, StateStore, WorkerData};
 use serde_json::{json, Value};
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dsh");
-const SESSION: &str = "session-fixture-1";
-/// A task containing this word makes the fake answer with the quota fixture.
-const QUOTA_MARKER: &str = "force-quota-refusal";
-
-/// Write a fake `dsh` into `bin`, recording runs under `record`. Its version
-/// is the content of `bin/dsh.version`, or the tested version when absent.
-fn fake_dsh(bin: &Path, record: &Path) -> PathBuf {
-    fs::create_dir_all(bin).expect("bin dir");
-    fs::create_dir_all(record).expect("record dir");
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = --version ]; then cat '{bin}/dsh.version' 2>/dev/null || echo 0.2.3-alpha.3; exit 0; fi
-n=$(( $(cat '{rec}/runs' 2>/dev/null || echo 0) + 1 )); echo $n > '{rec}/runs'
-printf '%s\0' "$@" > '{rec}/argv.'$n
-sid={SESSION}
-prev=; for a in "$@"; do [ "$prev" = --session-id ] && sid=$a; prev=$a; done
-cat > '{rec}/task.'$n
-printf '{{"type":"session","sessionId":"%s","cwd":"%s"}}\n' "$sid" "$PWD"
-fixture='{fx}/turn.jsonl'; code=0
-if grep -q {QUOTA_MARKER} '{rec}/task.'$n; then fixture='{fx}/quota.jsonl'; code=1; fi
-sed "s/SID/$sid/" "$fixture"
-[ $code = 0 ] || echo 'dsh: QUOTA: fixture: HTTP 402 balance exhausted' >&2
-exit $code
-"#,
-        bin = bin.display(),
-        rec = record.display(),
-        fx = FIXTURES,
-    );
-    let path = bin.join("dsh");
-    fs::write(&path, script).expect("fake dsh");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("executable");
-    path
-}
+use adapter_fakes::{
+    fake_dsh, recorded_argv, DSH_QUOTA_MARKER as QUOTA_MARKER, DSH_SESSION as SESSION,
+};
 
 fn runs(record: &Path) -> usize {
     fs::read_to_string(record.join("runs"))
@@ -73,12 +43,7 @@ fn runs(record: &Path) -> usize {
 }
 
 fn argv(record: &Path, run: usize) -> Vec<String> {
-    fs::read(record.join(format!("argv.{run}")))
-        .unwrap_or_default()
-        .split(|b| *b == 0)
-        .filter(|w| !w.is_empty())
-        .map(|w| String::from_utf8_lossy(w).into_owned())
-        .collect()
+    recorded_argv(record, &format!("argv.{run}"))
 }
 
 fn task(record: &Path, run: usize) -> String {
