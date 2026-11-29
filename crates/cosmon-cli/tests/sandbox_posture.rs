@@ -7,17 +7,18 @@
 //! an isolated tmux server, then reads `events.jsonl` the way an auditor would:
 //! one `sandbox_posture_selected` line carrying the posture cosmon requested,
 //! the posture the launched argv realizes, and the argv words as sent. The
-//! fakes record nothing and answer nothing beyond what readiness needs: what is
-//! under test is the receipt, not the harness.
+//! fakes are the shared ones in `adapter_fakes`; this file reads only the
+//! receipt, not what the fakes recorded.
 //!
 //! A second group dispatches with an operator-replaced permission mode and
 //! checks that the receipt records the departure from the default.
 
 #![cfg(unix)]
 
+mod adapter_fakes;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
@@ -27,59 +28,6 @@ use serde_json::Value;
 
 const OFF: SandboxPosture = SandboxPosture::HarnessSandboxOffWorktreeBoundary;
 const OWN: SandboxPosture = SandboxPosture::HarnessOwn;
-const DSH_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dsh");
-
-fn executable(bin: &Path, name: &str, script: &str) {
-    fs::create_dir_all(bin).expect("bin dir");
-    let path = bin.join(name);
-    fs::write(&path, script).expect("fake harness");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("executable");
-}
-
-/// A fake claude: a ready prompt, then it stays alive.
-fn fake_claude(bin: &Path) {
-    executable(
-        bin,
-        "claude",
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 9.9.9-fake; exit 0; fi\n\
-         printf '\\342\\235\\257 Type your message\\n'\nexec sleep 600\n",
-    );
-}
-
-/// A fake codex: the banner its readiness probe looks for, then it stays alive.
-fn fake_codex(bin: &Path) {
-    executable(
-        bin,
-        "codex",
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo codex-cli 9.9.9-fake; exit 0; fi\n\
-         printf 'OpenAI Codex (fake)\\n'\nexec sleep 600\n",
-    );
-}
-
-/// A fake agy in multi-turn print mode: an `init` frame, then it reads stdin.
-fn fake_agy(bin: &Path) {
-    executable(
-        bin,
-        "agy",
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 9.9.9-fake; exit 0; fi\n\
-         printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"fake-1\",\"init\":{\"model\":\"fake\",\"tools\":[]}}'\n\
-         while IFS= read -r line; do :; done\n",
-    );
-}
-
-/// A fake dsh: one session line and one completed turn per run.
-fn fake_dsh(bin: &Path) {
-    executable(
-        bin,
-        "dsh",
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 0.2.3-alpha.3; exit 0; fi\n\
-             cat > /dev/null\n\
-             printf '{{\"type\":\"session\",\"sessionId\":\"s1\",\"cwd\":\"%s\"}}\\n' \"$PWD\"\n\
-             sed 's/SID/s1/' '{DSH_FIXTURES}/turn.jsonl'\n"
-        ),
-    );
-}
 
 struct Rig {
     root: tempfile::TempDir,
@@ -135,6 +83,11 @@ impl Rig {
             );
         }
         Some(rig)
+    }
+
+    /// Where the fake harness records what it received.
+    fn record(&self) -> PathBuf {
+        self.root.path().join("record")
     }
 
     fn command(&self, program: &str) -> Command {
@@ -268,15 +221,8 @@ fn a_claude_dispatch_records_its_sandbox_posture() {
     let Some(rig) = Rig::new("posture-claude", "") else {
         return;
     };
-    fake_claude(&rig.bins);
-    // The dispatch refuses a claude worker with no credential to launch under.
-    let claude_home = rig.root.path().join(".claude");
-    fs::create_dir_all(&claude_home).unwrap();
-    fs::write(
-        claude_home.join(".credentials.json"),
-        r#"{"claudeAiOauth":{"accessToken":"fake","refreshToken":"fake","expiresAt":4102444800000}}"#,
-    )
-    .unwrap();
+    // The fake also writes the credential a claude dispatch requires.
+    adapter_fakes::fake_claude(&rig.bins, &rig.record(), rig.root.path(), "fake-model");
     rig.dispatch("claude");
     let r = sole_receipt(&rig, "claude");
     assert_eq!(r.requested, OFF);
@@ -297,7 +243,7 @@ fn a_codex_dispatch_records_its_sandbox_posture() {
     let Some(rig) = Rig::new("posture-codex", "") else {
         return;
     };
-    fake_codex(&rig.bins);
+    adapter_fakes::fake_codex(&rig.bins, &rig.record(), "fake-model");
     rig.dispatch("codex");
     let r = sole_receipt(&rig, "codex");
     assert_eq!(r.requested, OFF);
@@ -317,7 +263,7 @@ fn an_agy_dispatch_records_its_sandbox_posture() {
     let Some(rig) = Rig::new("posture-agy", "") else {
         return;
     };
-    fake_agy(&rig.bins);
+    adapter_fakes::fake_agy(&rig.bins, &rig.record(), 0, None);
     rig.dispatch("agy");
     let r = sole_receipt(&rig, "agy");
     assert_eq!(r.requested, OFF);
@@ -332,7 +278,7 @@ fn a_dsh_dispatch_records_its_sandbox_posture() {
     let Some(rig) = Rig::new("posture-dsh", "") else {
         return;
     };
-    fake_dsh(&rig.bins);
+    adapter_fakes::fake_dsh(&rig.bins, &rig.record());
     rig.dispatch("dsh");
     let r = sole_receipt(&rig, "dsh");
     assert_eq!(r.requested, OFF);
@@ -351,7 +297,7 @@ fn an_operator_replaced_dsh_mode_is_recorded_as_a_departure() {
     ) else {
         return;
     };
-    fake_dsh(&rig.bins);
+    adapter_fakes::fake_dsh(&rig.bins, &rig.record());
     rig.dispatch("dsh");
     let r = sole_receipt(&rig, "dsh");
     assert_eq!(r.requested, OFF);
@@ -368,7 +314,7 @@ fn an_operator_replaced_codex_flag_set_is_recorded_as_a_departure() {
     ) else {
         return;
     };
-    fake_codex(&rig.bins);
+    adapter_fakes::fake_codex(&rig.bins, &rig.record(), "fake-model");
     rig.dispatch("codex");
     let r = sole_receipt(&rig, "codex");
     assert_eq!(r.requested, OFF);
@@ -381,12 +327,7 @@ fn an_adapter_without_a_posture_writes_no_receipt() {
     let Some(rig) = Rig::new("posture-none", "") else {
         return;
     };
-    executable(
-        &rig.bins,
-        "aider",
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo aider 0.0-fake; exit 0; fi\n\
-         printf 'Aider v0.0-fake\\nmodel: fake\\n'\nexec sleep 600\n",
-    );
+    adapter_fakes::fake_aider(&rig.bins, &rig.record());
     let value: Value =
         serde_json::from_slice(&rig.cs(&["--json", "nucleate", "witness"]).stdout).unwrap();
     let id = value["id"].as_str().expect("molecule id").to_owned();
