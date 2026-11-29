@@ -556,6 +556,16 @@ checkpoint_json() {
         '{schema: "cosmon.checkpoint/v2", id: $id, lease_epoch: 1, evidence_refs: [{sha256: $d, size: $s}]}'
 }
 
+# The checks every comparison read must pass, from either side.
+compare_checks() {
+    local rc="$1" f="$2"
+    check "comparison read" "0 none" "$rc $(code_of "$f")"
+    check "both sides complete" "complete complete" "$(jq -r '"\(.revision.completeness) \(.against.completeness)"' "$f" 2>/dev/null || echo unparsable)"
+    check "no unresolved evidence in the comparison" 0 \
+        "$(jq -r '[.drift.findings[] | select(.class == "unresolved_evidence")] | length' "$f" 2>/dev/null || echo unparsable)"
+    observe compare "$(jq -c '{revision, against, verdict: .drift.verdict, classes: [.drift.findings[].class]}' "$f" 2>/dev/null || echo '{"unparsable": true}')"
+}
+
 step_checkpoint_publish() {
     local role="$1" w="$CLIENT_DIR/work" rc file digest size
     begin_step checkpoint-publish "$role" "$CLIENT_EVIDENCE" "06-checkpoint-publish-$role"
@@ -599,12 +609,8 @@ step_checkpoint_read() {
     rc="$(call "$w/publish" pilot checkpoint publish "$MISSION" --file "$w/checkpoint-$role.json")"
     check "this client publishes its own checkpoint citing the same evidence" "0 none" "$rc $(code_of "$w/publish")"
     rc="$(call "$w/compare" pilot checkpoint compare "$MISSION" "w8-$role" --against w8-A)"
-    check "comparison read" "0 none" "$rc $(code_of "$w/compare")"
-    check "both sides complete" "complete complete" "$(jq -r '"\(.revision.completeness) \(.against.completeness)"' "$w/compare")"
-    check "no unresolved evidence in the comparison" 0 \
-        "$(jq -r '[.drift.findings[] | select(.class == "unresolved_evidence")] | length' "$w/compare")"
+    compare_checks "$rc" "$w/compare"
     observe show "$(jq -c '{completeness, evidence, checkpoint: (.checkpoint | {id, schema, session_id, mission_id})}' "$w/show")"
-    observe compare "$(jq -c '{revision, against, verdict: .drift.verdict, classes: [.drift.findings[].class]}' "$w/compare")"
     finish_step
 }
 
@@ -612,11 +618,7 @@ step_checkpoint_compare() {
     local role="$1" w="$CLIENT_DIR/work" rc
     begin_step checkpoint-compare "$role" "$CLIENT_EVIDENCE" "08-checkpoint-compare-$role"
     rc="$(call "$w/compare" pilot checkpoint compare "$MISSION" "w8-$role" --against w8-B)"
-    check "comparison read" "0 none" "$rc $(code_of "$w/compare")"
-    check "both sides complete" "complete complete" "$(jq -r '"\(.revision.completeness) \(.against.completeness)"' "$w/compare")"
-    check "no unresolved evidence in the comparison" 0 \
-        "$(jq -r '[.drift.findings[] | select(.class == "unresolved_evidence")] | length' "$w/compare")"
-    observe compare "$(jq -c '{revision, against, verdict: .drift.verdict, classes: [.drift.findings[].class]}' "$w/compare")"
+    compare_checks "$rc" "$w/compare"
     finish_step
 }
 
@@ -738,6 +740,10 @@ cmd_restore_check() {
     check "at least one checkpoint verified" true "$(jq -r '(.checkpoints | length) > 0' "$out" 2>/dev/null || echo false)"
     check "every reference readable" true \
         "$(jq -r '[.checkpoints[].evidence[]] | (length > 0) and all(.status == "readable")' "$out" 2>/dev/null || echo false)"
+    # Names each reference that is not readable, so a failure says which blob.
+    check "references not readable" none \
+        "$(jq -r '[.checkpoints[] | .mission as $m | .id as $c | .evidence[] | select(.status != "readable")
+                   | "\($m)/\($c):\(.sha256):\(.status)"] | if length == 0 then "none" else join(",") end' "$out" 2>/dev/null || echo unparsable)"
     observe verify "$(jq -c . "$out" 2>/dev/null || echo '{"unparsable": true}')"
     rm -f "$out" "$out.stderr"
     finish_step
@@ -827,7 +833,8 @@ while True:
 # --- scan -------------------------------------------------------------------
 #
 # Fails if any evidence file holds a secret value (each line of each secret
-# file), this machine's host name, $HOME, or an absolute path.
+# file), a JWT- or proof-shaped value, this machine's host name, $HOME, an
+# absolute path or a URL.
 
 cmd_scan() {
     [ $# -ge 1 ] || die "usage: scan <evidence-dir> [<secret-file>...]"
@@ -862,6 +869,16 @@ cmd_scan() {
         echo "scan: an absolute path appears in: $(grep -rlE '(^|["[:space:]=])/(Users|home|private|tmp|var|etc|opt|root|Volumes|mnt|srv|nix)(/|")' "$dir" | sed "s|^$dir/||" | tr '\n' ' ')"
         found=1
     fi
+    # Shapes, for values no secret file names (a proof deleted after import,
+    # a bearer re-minted since): a JWT, and an attachment proof.
+    if grep -rlE 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' "$dir" >/dev/null 2>&1; then
+        echo "scan: a JWT-shaped value appears in: $(grep -rlE 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' "$dir" | sed "s|^$dir/||" | tr '\n' ' ')"
+        found=1
+    fi
+    if grep -rlE 'cap1-[0-9a-fA-F]{64}' "$dir" >/dev/null 2>&1; then
+        echo "scan: an attachment-proof-shaped value appears in: $(grep -rlE 'cap1-[0-9a-fA-F]{64}' "$dir" | sed "s|^$dir/||" | tr '\n' ' ')"
+        found=1
+    fi
     if grep -rlE 'https?://' "$dir" >/dev/null 2>&1; then
         echo "scan: a URL appears in: $(grep -rlE 'https?://' "$dir" | sed "s|^$dir/||" | tr '\n' ' ')"
         found=1
@@ -878,6 +895,8 @@ cmd_scan() {
 # The whole acceptance on one machine: host, A and C dial the adapter
 # directly, B dials it through the relay. This is what the operator's
 # two-machine run is checked against, and what the nightly e2e lane runs.
+
+relay_count() { grep -c '^relay: connection' "$1" 2>/dev/null || true; }
 
 cleanup_local() {
     if [ -n "${L_RELAY_PID:-}" ]; then kill "$L_RELAY_PID" 2>/dev/null || true; fi
@@ -929,16 +948,19 @@ cmd_local() {
 
     # Secrets the scan must not find, collected before setup moves the proofs.
     (umask 077 && for role in $ROLES; do
-        cat "$host/handoff/$role/proof" "$host/handoff/$role/token"
-        echo
+        printf '%s\n' "$(cat "$host/handoff/$role/proof")" "$(cat "$host/handoff/$role/token")"
     done >"$L_SECRETS")
 
     "$SELF" client A setup "$work/client-A" "$host/handoff/A" "$url_direct" || rc=1
     "$SELF" client B setup "$work/client-B" "$host/handoff/B" "$url_relay" || rc=1
     "$SELF" client C setup "$work/client-C" "$host/handoff/C" "$url_direct" || rc=1
 
+    local relay_before_a relay_after_a relay_after_b
+    relay_before_a="$(relay_count "$work/relay.log")"
     run presence-A client A presence "$work/client-A"
+    relay_after_a="$(relay_count "$work/relay.log")"
     run presence-B client B presence "$work/client-B"
+    relay_after_b="$(relay_count "$work/relay.log")"
     run third-attach client C third-attach "$work/client-C"
     run mailbox-send client A mailbox-send "$work/client-A"
     run mailbox-receive client B mailbox-receive "$work/client-B"
@@ -953,12 +975,14 @@ cmd_local() {
     run after-revoke client B after-revoke "$work/client-B"
     run unchanged-revoke host-unchanged "$host" after-revoke
 
-    # B was configured with the relay URL; the relay's own count shows its
-    # calls took that path.
+    # The relay's own count, read around one step of each client: A's calls
+    # never cross it, B's do.
     begin_step relay B "$evidence" 15-relay-B
-    check "the relay carried client B's connections" true \
-        "$([ "$(grep -c '^relay: connection' "$work/relay.log" || true)" -gt 0 ] && echo true || echo false)"
-    observe relay "$(jq -cn --argjson n "$(grep -c '^relay: connection' "$work/relay.log" || true)" '{connections: $n}')"
+    check "client A's presence step opened no relay connection" "$relay_before_a" "$relay_after_a"
+    check "client B's presence step went through the relay" true \
+        "$([ "$relay_after_b" -gt "$relay_after_a" ] && echo true || echo false)"
+    observe relay "$(jq -cn --argjson a "$((relay_after_a - relay_before_a))" --argjson b "$((relay_after_b - relay_after_a))" \
+        '{connections_during_A_presence: $a, connections_during_B_presence: $b}')"
     finish_step || rc=1
 
     # Off-host restore, simulated: a copy of the host's canonical state.

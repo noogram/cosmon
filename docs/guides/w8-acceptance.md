@@ -69,7 +69,8 @@ scripts/w8-acceptance.sh host-unchanged "$H" after-revoke-B  # nothing written
 
 scripts/w8-acceptance.sh host-down "$H"
 # back up "$H/galaxies/w8/.cosmon/state", restore it on a disposable directory of B
-B: scripts/w8-acceptance.sh restore-check <restored-state>   # exit 0, every reference readable
+B: scripts/w8-acceptance.sh restore-check <restored-state>   # exit 0, every reference readable;
+                                                             # otherwise names each unreadable one
 B: scripts/w8-acceptance.sh restore-drill <restored-state>   # one blob removed: named missing
 ```
 
@@ -94,8 +95,10 @@ directory and run:
 scripts/w8-acceptance.sh scan <evidence-dir> <file-with-one-secret-per-line>...
 ```
 
-with the bearers and proofs of the run as secret files. It also refuses this
-machine's host name, `$HOME`, any absolute path and any URL. Exit codes of
+naming as secret files whatever secrets of the run you still hold (the
+bearers; a proof file is removed by `setup` once imported). It also refuses
+any JWT-shaped or proof-shaped value, this machine's host name, `$HOME`, any
+absolute path and any URL. Exit codes of
 every command: 0 every check held, 1 a check failed, 2 usage error or a
 missing prerequisite.
 
@@ -103,8 +106,9 @@ missing prerequisite.
 
 `scripts/w8-acceptance.sh local <empty-dir>` runs the whole sequence on the
 host, with B dialing a loopback relay (`relay`, a plain TCP forward written in
-Python) instead of the adapter. It adds a check that the relay carried B's
-connections, scans the evidence with the run's real secrets, and writes
+Python) instead of the adapter. It adds a check, read from the relay's own
+connection count, that A's presence step opened no relay connection and B's
+did; it then scans the evidence with the run's real secrets, and writes
 `evidence/summary.json`. `W8_LOCAL_SKIP=host-revoke` leaves the revocation
 out; the run must then fail on `after-revoke` and on the nothing-written
 check, which is how the script's refusal checks are shown to be able to fail.
