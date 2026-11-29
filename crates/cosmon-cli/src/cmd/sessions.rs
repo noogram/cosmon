@@ -415,6 +415,21 @@ pub enum CheckpointSub {
     List(CheckpointListArgs),
     /// Show one checkpoint in full.
     Show(CheckpointShowArgs),
+    /// Resolve every evidence reference of every stored checkpoint on this
+    /// host, or of one mission, and print each checkpoint's completeness and
+    /// reference statuses. Read-only. Exit 0 only when every checkpoint is
+    /// `complete` or `none_cited`; 1 when one is `incomplete`; 2 when there is
+    /// no checkpoint; 3 when the store cannot be read (`custody_unavailable`).
+    /// Run it on a host restored from backup to prove the evidence survived.
+    Verify(CheckpointVerifyArgs),
+}
+
+/// Arguments for `cs sessions checkpoint verify`.
+#[derive(clap::Args, Default)]
+pub struct CheckpointVerifyArgs {
+    /// Verify only this mission's checkpoints. Default: every mission.
+    #[arg(long, value_name = "MOLECULE_ID")]
+    pub mission: Option<String>,
 }
 
 /// Arguments for `cs sessions checkpoint publish`.
@@ -2055,6 +2070,27 @@ fn run_checkpoint(ctx: &Context, sub: &CheckpointSub) -> anyhow::Result<()> {
         CheckpointSub::Stage(a) => run_checkpoint_stage(ctx, a),
         CheckpointSub::List(a) => run_checkpoint_list(ctx, a),
         CheckpointSub::Show(a) => run_checkpoint_show(ctx, a),
+        CheckpointSub::Verify(a) => run_checkpoint_verify(ctx, a),
+    }
+}
+
+/// `cs sessions checkpoint verify` — see [`super::sessions_verify`]. The
+/// report is printed before the process exits with the report's code.
+fn run_checkpoint_verify(ctx: &Context, args: &CheckpointVerifyArgs) -> anyhow::Result<()> {
+    let mission = args.mission.clone().map(MissionId::new).transpose()?;
+    let report =
+        super::sessions_verify::verify(&checkpoints(ctx), &evidence_cas(ctx), mission.as_ref());
+    if ctx.json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text());
+    }
+    if let Some(message) = report.failure_message(mission.as_ref()) {
+        eprintln!("{message}");
+    }
+    match report.exit_code() {
+        0 => Ok(()),
+        code => std::process::exit(code),
     }
 }
 

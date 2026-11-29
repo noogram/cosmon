@@ -30,9 +30,8 @@ use cosmon_core::remote_mailbox::mailbox_of;
 use cosmon_filestore::cas::FileCas;
 use cosmon_pilot_checkpoint::{
     compare_with_evidence, CheckpointError, CheckpointId, CheckpointStore, Claim, EvidenceCitation,
-    EvidenceCompleteness, EvidenceRead, EvidenceResolution, EvidenceStatus, MissionId,
-    PilotCheckpoint, Scope, CHECKPOINT_SCHEMA_V2, MAX_CHECKPOINT_BYTES, MAX_EVIDENCE_BYTES,
-    MAX_EVIDENCE_REFS,
+    EvidenceCompleteness, EvidenceRead, EvidenceResolution, MissionId, PilotCheckpoint, Scope,
+    CHECKPOINT_SCHEMA_V2, MAX_CHECKPOINT_BYTES, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_REFS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -136,24 +135,6 @@ fn digest_of(path: &str) -> Result<ContentHash, ApiError> {
     ContentHash::new(path).map_err(|_| invalid())
 }
 
-fn status_name(status: EvidenceStatus) -> &'static str {
-    match status {
-        EvidenceStatus::Readable => "readable",
-        EvidenceStatus::Unknown => "unknown",
-        EvidenceStatus::Missing => "missing",
-        EvidenceStatus::Mismatched => "mismatched",
-        EvidenceStatus::Unresolvable => "unresolvable",
-    }
-}
-
-fn completeness_name(completeness: EvidenceCompleteness) -> &'static str {
-    match completeness {
-        EvidenceCompleteness::Complete => "complete",
-        EvidenceCompleteness::NoneCited => "none_cited",
-        EvidenceCompleteness::Incomplete => "incomplete",
-    }
-}
-
 /// One entry per citation in checkpoint order; a v2 citation also names its
 /// digest and size, which the caller already holds in the record.
 fn statuses_view(checkpoint: &PilotCheckpoint, resolution: &EvidenceResolution<'_>) -> Value {
@@ -164,9 +145,9 @@ fn statuses_view(checkpoint: &PilotCheckpoint, resolution: &EvidenceResolution<'
             EvidenceCitation::V2(reference) => json!({
                 "sha256": reference.sha256().as_str(),
                 "size": reference.size(),
-                "status": status_name(*status),
+                "status": status.as_str(),
             }),
-            EvidenceCitation::Legacy(_) => json!({"status": status_name(*status)}),
+            EvidenceCitation::Legacy(_) => json!({"status": status.as_str()}),
         })
         .collect::<Vec<_>>())
 }
@@ -339,7 +320,7 @@ pub(crate) async fn show(
     let mut output = envelope(&door);
     output["checkpoint"] = serde_json::to_value(&checkpoint).map_err(|_| corrupt())?;
     output["evidence"] = statuses_view(&checkpoint, &resolution);
-    output["completeness"] = json!(completeness_name(resolution.completeness()));
+    output["completeness"] = json!(resolution.completeness().as_str());
     output["resolved_at"] = json!(Utc::now());
     Ok(Json(output))
 }
@@ -369,11 +350,11 @@ pub(crate) async fn compare(
     output["drift"] = serde_json::to_value(&report).map_err(|_| corrupt())?;
     output["revision"] = json!({
         "id": left.id,
-        "completeness": completeness_name(left_resolution.completeness()),
+        "completeness": left_resolution.completeness().as_str(),
     });
     output["against"] = json!({
         "id": right.id,
-        "completeness": completeness_name(right_resolution.completeness()),
+        "completeness": right_resolution.completeness().as_str(),
     });
     output["resolved_at"] = json!(now);
     Ok(Json(output))

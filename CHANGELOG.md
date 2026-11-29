@@ -19,6 +19,7 @@ this stage.
 
 ## [Unreleased]
 
+- `cs sessions checkpoint verify [--mission <ID>] [--json]` resolves every evidence reference of every stored checkpoint on the host and prints each checkpoint's completeness and reference statuses, with the names `GET /v1/pilot/{mission}/checkpoints/{revision}` uses. It writes nothing and exits 0 only when every checkpoint is `complete` or `none_cited`; 1 when one is `incomplete`, 2 when there is no checkpoint, 3 when the store cannot be read (`custody_unavailable`). Run it on a host restored from backup (#212 W8a).
 - W7d closes the pilot collaboration surface audit (#212). The server refuses remote takeover requests and reads without writing state, and two-machine acceptance and off-host restore verification remain in W8.
 
 - `cs tackle --adapter dsh [--model <provider>/<model>]` runs a DeepSeek Harness worker under a hidden `cs dsh-pane` driver: one headless `dsh --json` run per turn, the brief first, each line typed into the pane or sent with `cs whisper` resuming the same dsh Session. Raw run events are appended to `dsh-stream.jsonl`, and `cs peek` and `cs pulse --json` show cumulative usage, the latest run's outcome, and quota or rate-limit refusals. `cs tackle` refuses any dsh version but the tested 0.2.3-alpha.3, a model pin without a provider route, and `--harness` (#244).
