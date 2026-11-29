@@ -286,6 +286,7 @@ evidence is readable. Control handover (W6) is not shipped, so
 | Publish a checkpoint | `cs sessions checkpoint publish` (v1 locators, no readability check) | `cosmon-remote pilot checkpoint publish MISSION --file FILE`; `POST /v1/pilot/{mission}/checkpoints` (v2 only; every cited reference must be readable first) |
 | Read a checkpoint with the status of its evidence | `cs sessions checkpoint show` (record only) | `cosmon-remote pilot checkpoint show MISSION REVISION`; `GET /v1/pilot/{mission}/checkpoints/{revision}` |
 | Compare two checkpoints | `cs sessions drift` (unchanged output) | `cosmon-remote pilot checkpoint compare MISSION REVISION --against REVISION`; `GET /v1/pilot/{mission}/checkpoints/{revision}/comparison` |
+| Resolve the evidence of every stored checkpoint (off-host restore check, W8a) | `cs sessions checkpoint verify [--mission ID] [--json]` on the host: read-only; per checkpoint its mission, id, completeness and reference statuses, using the status and completeness names of S-CKGET; exit 0 only when every checkpoint is `complete` or `none_cited`, 1 `incomplete`, 2 no checkpoint, 3 `custody_unavailable` | None by design: the route is bound to one mission, the check runs on the restored host |
 
 Both columns use the checkpoint store and the host content-addressed store.
 The differences are deliberate. A remote checkpoint declares

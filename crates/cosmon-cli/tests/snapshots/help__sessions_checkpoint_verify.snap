@@ -1,0 +1,14 @@
+---
+source: crates/cosmon-cli/tests/help_goldens.rs
+expression: stdout
+---
+Resolve every evidence reference of every stored checkpoint on this host, or of one mission, and print each checkpoint's completeness and reference statuses. Read-only. Exit 0 only when every checkpoint is `complete` or `none_cited`; 1 when one is `incomplete`; 2 when there is no checkpoint; 3 when the store cannot be read (`custody_unavailable`). Run it on a host restored from backup to prove the evidence survived
+
+Usage: cs sessions checkpoint verify [OPTIONS]
+
+Options:
+      --config <PATH>          Path to the state directory (default: the galaxy's .cosmon/state/)
+      --mission <MOLECULE_ID>  Verify only this mission's checkpoints. Default: every mission
+  -v, --verbose                Enable verbose output
+      --json                   Output in JSON format
+  -h, --help                   Print help

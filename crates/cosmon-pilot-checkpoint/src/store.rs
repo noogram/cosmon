@@ -326,44 +326,43 @@ impl CheckpointStore {
     /// [`CheckpointError::Io`] if the directory cannot be listed, or
     /// [`CheckpointError::Malformed`] if a file in it is not a checkpoint.
     pub fn list(&self, mission: &MissionId) -> Result<Vec<PilotCheckpoint>, CheckpointError> {
-        let dir = self.mission_dir(mission);
-        if !dir.is_dir() {
+        let mut out = read_dir_records(&self.mission_dir(mission))?;
+        out.retain(|record| record.mission_id == *mission);
+        sort_oldest_first(&mut out);
+        Ok(out)
+    }
+
+    /// Every checkpoint of every mission in the store, ordered by mission,
+    /// then oldest first.
+    ///
+    /// A mission is the one its record names, not the directory it sits in, so
+    /// two missions that differ only by case stay separate. An absent store is
+    /// an empty list. Read-only: it creates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckpointError::Io`] if a directory cannot be listed, or
+    /// [`CheckpointError::Malformed`] if a file in one is not a checkpoint. A
+    /// partial list is never returned.
+    pub fn list_all(&self) -> Result<Vec<PilotCheckpoint>, CheckpointError> {
+        if !self.root.is_dir() {
             return Ok(Vec::new());
         }
-
-        let entries = std::fs::read_dir(&dir).map_err(|source| CheckpointError::Io {
-            path: dir.clone(),
+        let io_error = |source| CheckpointError::Io {
+            path: self.root.clone(),
             source,
-        })?;
-
+        };
         let mut out = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|source| CheckpointError::Io {
-                path: dir.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            // Skip the in-flight temporaries of a concurrent `publish`, and
-            // anything an operator dropped in the directory by hand.
-            if path.extension().is_none_or(|ext| ext != "json") {
-                continue;
-            }
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with('.'))
-            {
-                continue;
-            }
-            let record = read_record(&path)?;
-            if record.mission_id == *mission {
-                out.push(record);
+        for entry in std::fs::read_dir(&self.root).map_err(io_error)? {
+            let path = entry.map_err(io_error)?.path();
+            if path.is_dir() {
+                out.extend(read_dir_records(&path)?);
             }
         }
-
         out.sort_by(|x, y| {
-            x.created_at
-                .cmp(&y.created_at)
+            x.mission_id
+                .cmp(&y.mission_id)
+                .then_with(|| x.created_at.cmp(&y.created_at))
                 .then_with(|| x.id.cmp(&y.id))
         });
         Ok(out)
@@ -527,6 +526,46 @@ fn read_mission_evidence(
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(EvidenceRead::Mismatched),
         Err(source) => Err(CheckpointError::EvidenceIo { source }),
     }
+}
+
+/// Ordered by `(created_at, id)`: the id breaks ties so two checkpoints written
+/// in the same second still have a total order.
+fn sort_oldest_first(records: &mut [PilotCheckpoint]) {
+    records.sort_by(|x, y| {
+        x.created_at
+            .cmp(&y.created_at)
+            .then_with(|| x.id.cmp(&y.id))
+    });
+}
+
+/// The checkpoint records directly inside `dir`, in no particular order. A
+/// missing directory holds none.
+fn read_dir_records(dir: &Path) -> Result<Vec<PilotCheckpoint>, CheckpointError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let io_error = |source| CheckpointError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let path = entry.map_err(io_error)?.path();
+        // Skip the in-flight temporaries of a concurrent `publish`, the
+        // evidence directory, and anything an operator dropped in by hand.
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        out.push(read_record(&path)?);
+    }
+    Ok(out)
 }
 
 fn read_record(path: &Path) -> Result<PilotCheckpoint, CheckpointError> {

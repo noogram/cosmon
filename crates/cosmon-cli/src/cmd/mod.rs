@@ -111,6 +111,7 @@ pub mod sessions;
 pub mod sessions_hook;
 pub mod sessions_launch;
 pub mod sessions_lifecycle;
+pub mod sessions_verify;
 pub mod spark;
 pub(crate) mod spawn_admission;
 pub mod spec_audit;

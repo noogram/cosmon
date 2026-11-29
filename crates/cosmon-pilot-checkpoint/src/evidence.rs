@@ -125,6 +125,21 @@ pub enum EvidenceStatus {
     Unresolvable,
 }
 
+impl EvidenceStatus {
+    /// The wire and CLI name of the status, the one spelling every reader
+    /// (the S-CKGET route, `cs sessions checkpoint verify`) prints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Readable => "readable",
+            Self::Unknown => "unknown",
+            Self::Missing => "missing",
+            Self::Mismatched => "mismatched",
+            Self::Unresolvable => "unresolvable",
+        }
+    }
+}
+
 /// The derived summary of a checkpoint's evidence statuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +150,18 @@ pub enum EvidenceCompleteness {
     NoneCited,
     /// At least one citation was not readable.
     Incomplete,
+}
+
+impl EvidenceCompleteness {
+    /// The wire and CLI name of the completeness, shared by every reader.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::NoneCited => "none_cited",
+            Self::Incomplete => "incomplete",
+        }
+    }
 }
 
 /// Derive completeness from the statuses at the time of resolution.
