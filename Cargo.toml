@@ -270,7 +270,7 @@ ratatui = "0.29"
 crossterm = "0.28"
 unicode-width = "0.2"
 unicode-normalization = "0.1"
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "rand_core"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 # Deterministic CBOR for the detached `ScopeBadge` (ADR-0023 MVP-B):
 # offline/sneakernet-first interchange. The canonical signing form is a
