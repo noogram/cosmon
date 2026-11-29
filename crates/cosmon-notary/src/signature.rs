@@ -203,9 +203,11 @@ impl Ed25519Scheme {
     /// Draw a fresh keypair from the OS RNG.
     #[must_use]
     pub fn generate() -> Self {
-        let mut rng = rand_core::OsRng;
+        use rand_core::RngCore as _;
+        let mut seed = [0u8; 32];
+        rand_core::OsRng.fill_bytes(&mut seed);
         Self {
-            signing_key: ed25519_dalek::SigningKey::generate(&mut rng),
+            signing_key: ed25519_dalek::SigningKey::from_bytes(&seed),
         }
     }
 
@@ -346,6 +348,47 @@ impl Scheme for BlsStub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 8032 §7.1 test 1 (empty message). The vector was produced by
+    /// the reference implementation, independently of the crate, so it
+    /// pins signing, key derivation and verification across a
+    /// dependency upgrade (ed25519-dalek 2 → 3).
+    const RFC8032_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const RFC8032_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const RFC8032_SIGNATURE: &str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+    fn rfc8032_scheme() -> Ed25519Scheme {
+        let seed: [u8; 32] = hex_decode(RFC8032_SEED)
+            .expect("seed hex")
+            .try_into()
+            .expect("32-byte seed");
+        Ed25519Scheme::generate_from_seed(seed)
+    }
+
+    #[test]
+    fn ed25519_derives_the_rfc8032_public_key() {
+        assert_eq!(rfc8032_scheme().public_key().bytes_hex, RFC8032_PUBLIC);
+    }
+
+    #[test]
+    fn ed25519_signs_the_rfc8032_vector_byte_for_byte() {
+        let sig = rfc8032_scheme().sign(b"").unwrap();
+        assert_eq!(sig.bytes_hex, RFC8032_SIGNATURE);
+    }
+
+    #[test]
+    fn ed25519_verifies_the_rfc8032_signature_produced_elsewhere() {
+        let scheme = rfc8032_scheme();
+        let sig = Signature::new(
+            Ed25519Scheme::TAG,
+            &hex_decode(RFC8032_SIGNATURE).expect("signature hex"),
+        );
+        Ed25519Scheme::verify(&scheme.public_key(), b"", &sig).unwrap();
+        assert!(matches!(
+            Ed25519Scheme::verify(&scheme.public_key(), b"x", &sig),
+            Err(SigningError::VerifyFailed)
+        ));
+    }
 
     #[test]
     fn ed25519_sign_verify_roundtrip() {
