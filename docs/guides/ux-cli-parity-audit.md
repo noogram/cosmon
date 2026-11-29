@@ -86,7 +86,7 @@ a valid record leaves only by its own detach. A heartbeat is server-timed and ac
 seconds, detach is safe to repeat, and peers returns at most 100 attachments
 per page with a stable cursor and writes nothing. The client profile and proof
 setup are those of `work` (`config set attachment ID`, `work store-proof`).
-The mailbox routes (W7b) and the checkpoint and evidence routes (W7c) follow
+The mailbox routes (W7b) and the checkpoint and evidence routes (W7c) are listed
 below.
 
 ## Cross-machine pilot messages (issue #212 W7b)
@@ -251,7 +251,7 @@ refused on a leased mission.
 
 | Capability | CLI | Native UI | Remote service |
 |---|---|---|---|
-| Acknowledge one envelope separately from reading the mailbox | `cs sessions ack <key> [--session <SID>] [--json]` writes through the existing mailbox acknowledgment writer; duplicates exit successfully without writing, and unknown keys are refused | No separate acknowledgment control audited | S-ACK remains specified for W7; no route added |
+| Acknowledge one envelope separately from reading the mailbox | `cs sessions ack <key> [--session <SID>] [--json]` writes through the existing mailbox acknowledgment writer; duplicates exit successfully without writing, and unknown keys are refused | No separate acknowledgment control audited | See [cross-machine pilot messages](#cross-machine-pilot-messages-issue-212-w7b) |
 
 `inbox` still acknowledges the messages it prints; `inbox --peek` does not.
 Acknowledgment records consumption only and grants no lifecycle authority.
@@ -260,7 +260,7 @@ Acknowledgment records consumption only and grants no lifecycle authority.
 
 | Capability | CLI | Native UI | Remote service |
 |---|---|---|---|
-| End a session's presence without waiting for `gc` | `cs presence detach [--session <SID>] [--json]` removes the snapshot through the presence store; a repeat exits successfully, writes nothing and says "nothing to detach" | No detach control audited | S-DETACH remains specified for W7; no route added |
+| End a session's presence without waiting for `gc` | `cs presence detach [--session <SID>] [--json]` removes the snapshot through the presence store; a repeat exits successfully, writes nothing and says "nothing to detach" | No detach control audited | See [cross-machine pilot presence](#cross-machine-pilot-presence-issue-212-w7a) |
 
 Detach keeps the session's mailbox envelopes, checkpoints, logs and lease
 ledger, and neither requests nor grants a lease. `presence` is a hidden command,
@@ -270,7 +270,7 @@ so no help golden, man page or reference page lists it.
 
 | Capability | CLI | Native UI | Remote service |
 |---|---|---|---|
-| Publish a checkpoint under a retry-safe key | `cs sessions checkpoint publish --id <ID>` writes through the existing checkpoint store. The same id with the same content (publication time aside) exits 0 and writes nothing; other content under that id is refused. `--json` adds `duplicate` | No checkpoint publisher audited | `POST /v1/pilot/{mission}/checkpoints` and `cosmon-remote pilot checkpoint publish --file` (W7c, see below) |
+| Publish a checkpoint under a retry-safe key | `cs sessions checkpoint publish --id <ID>` writes through the existing checkpoint store. The same id with the same content (publication time aside) exits 0 and writes nothing; other content under that id is refused. `--json` adds `duplicate` | No checkpoint publisher audited | See [cross-machine checkpoints and evidence](#cross-machine-checkpoints-and-evidence-issue-212-w7c) |
 | Bound a checkpoint | Refuses more than 262144 serialised bytes, more than 100 evidence references (claims included), or evidence whose locator is a path or `file:` URL of the publisher's machine; nothing is written. `checkpoint show` and `list` refuse a stored record over 262144 bytes before reading it | None audited | The routes bound a checkpoint the same way; see below |
 
 The local publication still accepts v1 locators and does not check that

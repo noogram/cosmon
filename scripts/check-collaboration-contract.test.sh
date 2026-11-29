@@ -10,6 +10,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 CHECK="$HERE/check-collaboration-contract.py"
+SPEC="$ROOT/docs/specs/cross-machine-collaboration.md"
+CANON="$ROOT/crates/cosmon-rpp-adapter/data/surface_events.txt"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -20,17 +22,22 @@ bad() { echo "FAIL: $*" >&2; fail=$((fail+1)); }
 SURFACE="$WORK/surface.txt"
 echo 'GET /v1/workers | task-x | 2026-01-01 | tenant | cosmon:worker:read | adapter-only | x' > "$SURFACE"
 printf '%s\n' 'GET /v1/work/{owner} | task-x | 2026-01-01 | tenant | cosmon:work:read | adapter-only | x' 'POST /v1/work/{owner}/messages | task-x | 2026-01-01 | tenant | cosmon:work:write | adapter-only | x' >> "$SURFACE"
-
+grep -E '^[A-Z]+ /v1/pilot/' "$CANON" >> "$SURFACE"
 
 cat > "$WORK/valid.md" <<'MD'
 | Scope | Grants | Implies |
 |---|---|---|
 | `cosmon:work:read` | read | - |
 | `cosmon:work:write` | write | `cosmon:work:read` |
+| `cosmon:sessions:read` | read | - |
+| `cosmon:sessions:write` | write | `cosmon:sessions:read` |
 
 | Writer | Record class | Location |
 |---|---|---|
 | `owner-store` | envelopes | owner dir |
+| `presence-store` | pilot presence | presence dir |
+| `pilot-mailbox` | pilot messages | mailbox dir |
+| `checkpoint-store` | checkpoints and evidence | checkpoint dir |
 
 | ID | Verb | Route | Scope | CLI counterpart | Writer | Limit | Retry | Effect perimeter | Phase |
 |---|---|---|---|---|---|---|---|---|---|
@@ -47,6 +54,7 @@ cat > "$WORK/valid.md" <<'MD'
 | X6 | automatic wake-up | refused | no scheduler |
 | X7 | remote nucleate | refused | lifecycle |
 | X8 | remote tackle | refused | lifecycle |
+| X-TAKEOVER | remote takeover request or show | refused | host-local |
 
 | Code | HTTP | Meaning |
 |---|---|---|
@@ -63,6 +71,9 @@ cat > "$WORK/valid.md" <<'MD'
 | O7 | a | adopted-default |
 | O8 | a | adopted-default |
 MD
+grep -E '^\| S-[A-Z]+ \|' "$SPEC" > "$WORK/w7.rows"
+sed "/^| R2 /r $WORK/w7.rows" "$WORK/valid.md" > "$WORK/with-w7.md"
+mv "$WORK/with-w7.md" "$WORK/valid.md"
 
 run() { python3 "$CHECK" --spec "$1" --surface "$SURFACE" 2>&1; }
 
@@ -95,6 +106,7 @@ expect_fail "unknown retry rule"         's#\| idempotent-key \|#| try-again |#'
 expect_fail "duplicate route"            's#`GET /v1/work/\{owner\}`#`POST /v1/work/{owner}/messages`#' "duplicate route"
 expect_fail "already mounted route"      's#`GET /v1/work/\{owner\}`#`GET /v1/workers`#' "already mounted"
 expect_fail "missing refusal"            '/transcript sync/d' "does not name 'transcript'"
+expect_fail "missing takeover refusal"   '/^\| X-TAKEOVER /d' "missing X-TAKEOVER refusal"
 expect_fail "missing decision"           '/^\| O5 /d' "omits O5"
 expect_fail "decision without status"    's#^\| O3 \| a \| adopted-default#| O3 | a | maybe#' "decision O3"
 expect_fail "bad error status"           's#\| 409 \|#| 200 |#' "HTTP must be"
@@ -114,37 +126,35 @@ else bad "missing shipped route (rc=$rc): $out"; fi
 cp "$WORK/surface.saved" "$SURFACE"
 expect_fail "W7 remains unmounted" 's#\| advisory-write \| W4#| advisory-write | W7#' "only the five W4 work routes, the four W7a presence routes, the three W7b mailbox routes and the five W7c checkpoint and evidence routes are shipped"
 
-# W7a: the four presence routes are shipped under W7; any other session route
-# mounted next to them is refused.
-printf '%s\n' 'POST /v1/pilot/{mission}/attachments | task-x | 2026-01-01 | tenant | cosmon:sessions:write | adapter-only | x' >> "$SURFACE"
-# The W4 list row becomes a W7a presence row; everything else stays valid.
-sed -E 's#^\| R2 .*$#| S1 | attach | `POST /v1/pilot/{mission}/attachments` | `cosmon:work:write` | `cs sessions attach` | `owner-store` | 2 attachments per mission | idempotent-key | advisory-write | W7 |#' "$WORK/valid.md" > "$WORK/w7a.md"
-out="$(run "$WORK/w7a.md")" && ok "a mounted W7a presence route passes" || bad "W7a presence route should pass: $out"
-sed -E 's#\| W7 \|#| W4 |#' "$WORK/w7a.md" > "$WORK/case.md"
-out="$(run "$WORK/case.md")"; rc=$?
-if [ $rc -ne 0 ] && grep -qF "already mounted" <<<"$out"; then ok "a W7a route declared under W4 is refused"
-else bad "W7a route under W4 (rc=$rc): $out"; fi
-# W7b: the three mailbox routes are shipped under W7 as well.
-printf '%s\n' 'POST /v1/pilot/{mission}/messages | task-x | 2026-01-01 | tenant | cosmon:sessions:write | adapter-only | x' >> "$SURFACE"
-sed -E 's#`POST /v1/pilot/\{mission\}/attachments`#`POST /v1/pilot/{mission}/messages`#' "$WORK/w7a.md" > "$WORK/w7b.md"
-out="$(run "$WORK/w7b.md")" && ok "a mounted W7b mailbox route passes" || bad "W7b mailbox route should pass: $out"
-# W7c: the three checkpoint and two evidence routes are shipped under W7 too.
-for route in 'POST /v1/pilot/{mission}/checkpoints' 'GET /v1/pilot/{mission}/checkpoints/{revision}' \
-  'GET /v1/pilot/{mission}/checkpoints/{revision}/comparison' 'PUT /v1/pilot/{mission}/evidence/{sha256}' \
-  'GET /v1/pilot/{mission}/evidence/{sha256}'; do
-  printf '%s\n' "$route | task-x | 2026-01-01 | tenant | cosmon:sessions:write | adapter-only | x" >> "$SURFACE"
-  sed -E "s#\`POST /v1/pilot/\{mission\}/attachments\`#\`$route\`#" "$WORK/w7a.md" > "$WORK/w7c.md"
-  out="$(run "$WORK/w7c.md")" && ok "a mounted W7c route passes: $route" || bad "W7c route should pass ($route): $out"
-done
-# A session route that no increment has shipped stays refused while mounted.
-printf '%s\n' 'POST /v1/pilot/{mission}/takeover | task-x | 2026-01-01 | tenant | cosmon:sessions:write | adapter-only | x' >> "$SURFACE"
-sed -E 's#`POST /v1/pilot/\{mission\}/attachments`#`POST /v1/pilot/{mission}/takeover`#' "$WORK/w7a.md" > "$WORK/case.md"
-out="$(run "$WORK/case.md")"; rc=$?
-if [ $rc -ne 0 ] && grep -qF "already mounted" <<<"$out"; then ok "a later session route stays refused"
-else bad "later session route (rc=$rc): $out"; fi
-cp "$WORK/surface.saved" "$SURFACE"
+# W7 is a closed set. Mutate the real surface and spec independently.
+ATTACH='POST /v1/pilot/{mission}/attachments'
+TAKEOVER='POST /v1/pilot/{mission}/takeover-requests | task-x | 2026-01-01 | tenant | cosmon:sessions:write | adapter-only | x'
 
-# The real contract.
+expect_w7_fail() {
+  local name="$1" spec="$2" surface="$3" needle="$4" out rc
+  out="$(python3 "$CHECK" --spec "$spec" --surface "$surface" 2>&1)"; rc=$?
+  if [ "$rc" -eq 1 ] && grep -qF -- "$needle" <<<"$out"; then ok "$name"
+  else bad "$name (rc=$rc, wanted '$needle'): $out"; fi
+}
+
+awk -v route="$ATTACH" 'index($0, route " |") != 1' "$CANON" > "$SURFACE"
+expect_w7_fail "missing W7 mount" "$SPEC" "$SURFACE" "shipped W7 route is missing from the surface"
+cp "$CANON" "$SURFACE"
+grep -F "$ATTACH |" "$CANON" >> "$SURFACE"
+expect_w7_fail "duplicate W7 mount" "$SPEC" "$SURFACE" "duplicate live W7 route: $ATTACH"
+cp "$CANON" "$SURFACE"
+echo "$TAKEOVER" >> "$SURFACE"
+expect_w7_fail "undeclared takeover mount" "$SPEC" "$SURFACE" "unexpected pilot route: POST /v1/pilot/{mission}/takeover-requests"
+echo "${TAKEOVER/adapter-only/withdrawn}" >> "$SURFACE"
+if out="$(python3 "$CHECK" --spec "$SPEC" --surface "$SURFACE" 2>&1)"; then ok "withdrawn pilot route is absent"
+else bad "withdrawn pilot route: $out"; fi
+sed '/^| S-ATTACH /d' "$SPEC" > "$WORK/case.md"
+expect_w7_fail "missing W7 declaration" "$WORK/case.md" "$CANON" "missing W7 declaration: $ATTACH"
+sed -E '/^\| S-ATTACH /s/\| W7 \|/| W4 |/' "$SPEC" > "$WORK/case.md"
+expect_w7_fail "W7 declaration under W4" "$WORK/case.md" "$CANON" "already mounted"
+sed -E '/^\| S-ATTACH /{p;s#S-ATTACH#S-EXTRA#;s#/attachments#/takeover-requests#;}' "$SPEC" > "$WORK/case.md"
+expect_w7_fail "extra W7 declaration" "$WORK/case.md" "$CANON" "unexpected W7 declaration: POST /v1/pilot/{mission}/takeover-requests"
+
 if out="$(python3 "$CHECK" 2>&1)"; then ok "real contract passes"; else bad "real contract: $out"; fi
 
 echo "$pass passed, $fail failed"
