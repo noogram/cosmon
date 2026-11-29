@@ -96,9 +96,12 @@ async fn collaboration_cannot_take_over_or_exercise_lifecycle_authority() {
                 capability: CollaborationCapability::PilotMission {
                     mission: MoleculeId::new(MISSION).unwrap(),
                 },
-                scopes: [CollaborationScope::SessionsWrite, CollaborationScope::SessionsRead]
-                    .into_iter()
-                    .collect(),
+                scopes: [
+                    CollaborationScope::SessionsWrite,
+                    CollaborationScope::SessionsRead,
+                ]
+                .into_iter()
+                .collect(),
                 label: None,
             },
             Utc::now(),
@@ -182,7 +185,10 @@ async fn collaboration_cannot_take_over_or_exercise_lifecycle_authority() {
         ),
         (
             "S-TKGET",
-            request(Method::GET, &format!("{pilot}/takeover-requests/w7d-request")),
+            request(
+                Method::GET,
+                &format!("{pilot}/takeover-requests/w7d-request"),
+            ),
         ),
     ] {
         let response = endpoint.send().await.unwrap();
@@ -190,8 +196,14 @@ async fn collaboration_cannot_take_over_or_exercise_lifecycle_authority() {
         let body = response.text().await.unwrap();
         assert_eq!(status, StatusCode::NOT_FOUND, "X-TAKEOVER {id}: {body}");
         assert!(body.is_empty(), "X-TAKEOVER {id} disclosed a body: {body}");
-        assert!(snapshot(home.path()) == host_before, "X-TAKEOVER {id} wrote host state");
-        assert!(snapshot(tenant.tenant_root()) == tenant_before, "X-TAKEOVER {id} wrote tenant state");
+        assert!(
+            snapshot(home.path()) == host_before,
+            "X-TAKEOVER {id} wrote host state"
+        );
+        assert!(
+            snapshot(tenant.tenant_root()) == tenant_before,
+            "X-TAKEOVER {id} wrote tenant state"
+        );
     }
 
     // The established molecule routes have their own authority. A pilot
@@ -201,7 +213,10 @@ async fn collaboration_cannot_take_over_or_exercise_lifecycle_authority() {
         (Method::POST, "/v1/molecules".to_owned()),
         (Method::POST, "/v1/molecules/merge".to_owned()),
         (Method::POST, format!("/v1/molecules/{MISSION}/collapse")),
-        (Method::PUT, format!("/v1/molecules/{MISSION}/collapse-receipts/w7d")),
+        (
+            Method::PUT,
+            format!("/v1/molecules/{MISSION}/collapse-receipts/w7d"),
+        ),
         (Method::POST, format!("/v1/molecules/{MISSION}/evolve")),
         (Method::POST, format!("/v1/molecules/{MISSION}/freeze")),
         (Method::POST, format!("/v1/molecules/{MISSION}/stuck")),
@@ -221,6 +236,9 @@ async fn collaboration_cannot_take_over_or_exercise_lifecycle_authority() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
         assert_eq!(body["error"], "forbidden", "{method} {path}: {body}");
-        assert!(snapshot(tenant.state_dir()) == tenant_state_before, "{method} {path} wrote tenant state");
+        assert!(
+            snapshot(tenant.state_dir()) == tenant_state_before,
+            "{method} {path} wrote tenant state"
+        );
     }
 }
