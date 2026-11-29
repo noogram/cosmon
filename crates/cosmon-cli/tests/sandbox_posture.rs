@@ -152,6 +152,11 @@ impl Rig {
             .env("HOME", self.root.path())
             .env("LANG", "C.UTF-8")
             .env("NO_COLOR", "1")
+            // The receipt, not spawn latency, is under test: a loaded CI runner
+            // can take longer than the default 12 s proof-of-life window to
+            // start the fake claude, which tears the spawn down before the
+            // posture line is written. Same widening as pilot_env_boundary.rs.
+            .env("COSMON_SPAWN_POSTCONDITION_SECS", "90")
             .env("COSMON_CONFIG_HOME", self.root.path().join("config-home"))
             .env("TMUX_TMPDIR", self.sockets.path())
             .env("GIT_AUTHOR_NAME", "Noogram")
