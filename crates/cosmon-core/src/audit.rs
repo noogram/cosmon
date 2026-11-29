@@ -166,6 +166,7 @@ impl Action {
             // pins are, which is why `[steps.harness]` does not affect the TLA+
             // seal.
             | EventV2::HarnessSettingSelected { .. }
+            | EventV2::SandboxPostureSelected { .. }
             | EventV2::EffortObserved { .. }
             // Its negative sibling (task-20260727-3f46): a forensic receipt
             // that the observation seam itself is broken (session-log root

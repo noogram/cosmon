@@ -294,6 +294,7 @@ pub mod rig;
 pub mod root_spawn_policy;
 #[doc(hidden)]
 pub mod run_state;
+pub mod sandbox_posture;
 #[doc(hidden)]
 pub mod scope_guard;
 #[doc(hidden)]
