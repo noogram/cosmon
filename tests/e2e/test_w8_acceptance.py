@@ -19,9 +19,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Dict, List
 
@@ -47,17 +47,22 @@ EXPECTED_STEPS = {
 
 @pytest.fixture(scope="module")
 def w8_bin_dir() -> Path:
-    """The four binaries, from ``W8_BIN_DIR`` or a release build of this tree."""
+    """The four binaries, from ``W8_BIN_DIR`` or a debug build of this tree.
+
+    Debug, not release: the job already builds two container images and the
+    release ``cosmon-remote``, inside a 90-minute limit, and the acceptance
+    judges behaviour, not speed.
+    """
     pinned = os.environ.get("W8_BIN_DIR")
     if pinned:
         return Path(pinned)
     proc = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "cosmon-cli", "-p", "cosmon-remote",
+        ["cargo", "build", "--locked", "-p", "cosmon-cli", "-p", "cosmon-remote",
          "-p", "cosmon-rpp-adapter", "-p", "cosmon-oidc-testkit", "--bins"],
         cwd=REPO, capture_output=True, text=True,
     )
     assert proc.returncode == 0, "cargo build of the W8 binaries failed:\n" + proc.stderr[-4000:]
-    return REPO / "target" / "release"
+    return REPO / "target" / "debug"
 
 
 def _free_ports(count: int) -> List[int]:
@@ -103,12 +108,28 @@ def test_local_run_passes_and_its_evidence_is_clean(w8_bin_dir, tmp_path):
     receive = json.loads((evidence / "05-mailbox-receive-B.json").read_text())
     inbox = next(o["value"] for o in receive["observed"] if o["label"] == "inbox")
     assert len(inbox["messages"]) == 1, "one admission despite the replay"
+    relay = json.loads((evidence / "15-relay-B.json").read_text())
+    counts = relay["observed"][0]["value"]
+    assert counts["connections_during_A_presence"] == 0 and counts["connections_during_B_presence"] > 0
     drill = json.loads((evidence / "14-restore-drill.json").read_text())
     removed = next(o["value"]["sha256"] for o in drill["observed"] if o["label"] == "removed blob")
     after = next(o["value"] for o in drill["observed"] if o["label"] == "verify")
     assert after["outcome"] == "incomplete"
     assert {e["status"] for c in after["checkpoints"] for e in c["evidence"]
             if e["sha256"] == removed} == {"missing"}
+
+    # restore-check itself, on a damaged copy, fails and names the blob.
+    damaged = tmp_path / "damaged"
+    shutil.copytree(work / "restored-state", damaged)
+    (damaged / "cas" / removed[:2] / removed).unlink()
+    out = tmp_path / "damaged-evidence"
+    proc = subprocess.run(["bash", str(SCRIPT), "restore-check", str(damaged)],
+                          env=dict(os.environ, W8_BIN_DIR=str(w8_bin_dir), W8_EVIDENCE=str(out)),
+                          capture_output=True, text=True)
+    assert proc.returncode == 1, proc.stdout
+    report = json.loads((out / "13-restore-check.json").read_text())
+    named = next(c for c in report["checks"] if c["check"] == "references not readable")
+    assert f":{removed}:missing" in named["observed"]
 
 
 def test_without_the_revocation_the_refusal_checks_fail(w8_bin_dir, tmp_path):
@@ -124,14 +145,17 @@ def test_without_the_revocation_the_refusal_checks_fail(w8_bin_dir, tmp_path):
     assert send["observed"] == "none", "the unrevoked send was admitted, and the script said so"
 
 
-@pytest.mark.parametrize("leak", ["secret", "home", "hostname", "path", "url"])
+@pytest.mark.parametrize("leak", ["secret", "jwt", "proof", "home", "hostname", "path", "url"])
 def test_scan_catches_each_kind_of_leak(tmp_path, leak):
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     secrets = tmp_path / "secrets"
-    secret = "cap1-0123456789abcdef-planted-proof"
+    # A secret of no recognisable shape: only the secret file can catch it.
+    secret = "w8-planted-opaque-secret-7f3a"
     secrets.write_text(secret + "\n")
-    home = tempfile.mkdtemp(prefix="w8-home-")
+    # HOME outside the absolute-path rule's roots, so only the HOME rule
+    # can catch it. The scan reads the variable; the directory need not exist.
+    home = "/w8-scan-test-home"
     env = dict(os.environ, HOME=home)
     clean = {"step": "presence", "observed": [{"attachment": "att-0123456789abcdef"}],
              "label": "machine-A"}
@@ -144,6 +168,9 @@ def test_scan_catches_each_kind_of_leak(tmp_path, leak):
     assert scan() == 0, "the clean file must pass, or the planted leak proves nothing"
     planted = {
         "secret": secret,
+        # Shapes with no secret file naming them.
+        "jwt": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3OCJ9.c2lnbmF0dXJl",
+        "proof": "cap1-" + "0123456789abcdef" * 4,
         "home": home + "/client",
         "hostname": socket.gethostname().split(".")[0],
         "path": "/home/someone/w8/evidence",
