@@ -15,9 +15,10 @@
 
 #![cfg(unix)]
 
+mod adapter_fakes;
+
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -29,41 +30,9 @@ use cosmon_filestore::FileStore;
 use cosmon_state::{Fleet, MoleculeData, StateStore, WorkerData};
 use serde_json::{json, Value};
 
-const QUOTA: &str = include_str!("fixtures/agy/quota.jsonl");
+use adapter_fakes::{fake_agy, recorded_argv};
 
-/// Write a fake `agy` into `bin`. It records under `record`; with `quota` it
-/// answers the first message with that receipt and exits 3 at once, as agy
-/// does on a quota refusal.
-fn fake_agy(bin: &Path, record: &Path, exit_code: i32, quota: Option<&Path>) -> PathBuf {
-    fs::create_dir_all(bin).expect("bin dir");
-    fs::create_dir_all(record).expect("record dir");
-    let quota_branch = quota.map_or_else(String::new, |q| {
-        format!("  cat '{}'; exit 3\n", q.display())
-    });
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = --version ]; then printf '1.5.19-fake\n'; exit 0; fi
-printf '%s\0' "$@" > '{rec}/argv'
-printf '%s\n' '{{"event":"init","conversation_id":"fake-1","init":{{"model":"fake-model","tools":["read_file"]}}}}'
-n=0
-while IFS= read -r line; do
-  n=$((n+1))
-  printf '%s\n' "$line" >> '{rec}/stdin'
-{quota_branch}  printf '{{"event":"step_update","step_update":{{"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"/w/f%d.rs"}}}}}}}}\n' "$n"
-  printf '{{"event":"step_update","step_update":{{"state":"ACTIVE","step_type":"agent_response","text_delta":"reply %d"}}}}\n' "$n"
-  printf '{{"event":"step_update","step_update":{{"state":"DONE","step_type":"agent_response","text_delta":""}}}}\n'
-  printf '{{"event":"result","result":{{"conversation_id":"fake-1","status":"SUCCESS","num_turns":%d,"usage":{{"input_tokens":%d,"output_tokens":%d,"thinking_tokens":0,"cache_read_tokens":%d}}}}}}\n' "$n" $((n*100)) $((n*10)) $((n*1000))
-done
-echo "fake agy: input closed" >&2
-exit {exit_code}
-"#,
-        rec = record.display(),
-    );
-    let path = bin.join("agy");
-    fs::write(&path, script).expect("fake agy");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("executable");
-    path
-}
+const QUOTA: &str = include_str!("fixtures/agy/quota.jsonl");
 
 fn stdin_messages(record: &Path) -> Vec<Value> {
     fs::read_to_string(record.join("stdin"))
@@ -74,12 +43,7 @@ fn stdin_messages(record: &Path) -> Vec<Value> {
 }
 
 fn argv(record: &Path) -> Vec<String> {
-    fs::read(record.join("argv"))
-        .unwrap_or_default()
-        .split(|b| *b == 0)
-        .filter(|w| !w.is_empty())
-        .map(|w| String::from_utf8_lossy(w).into_owned())
-        .collect()
+    recorded_argv(record, "argv")
 }
 
 fn wait_for(limit: Duration, mut predicate: impl FnMut() -> bool) -> bool {

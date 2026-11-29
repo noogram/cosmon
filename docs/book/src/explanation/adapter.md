@@ -323,6 +323,57 @@ for the four, because it is a property of the boundary, not of the harness:
 Changing a default is a separate decision; this section and the receipt only
 make the current choice readable.
 
+## Conformance
+
+One test suite, `crates/cosmon-cli/tests/adapter_conformance.rs`, checks every
+external adapter against the same list of capabilities. It dispatches each
+adapter with `cs tackle` against a fake harness, a POSIX shell script on
+`PATH` that records the argv and input it receives, and reads the result the
+way an operator would: `events.jsonl`, `cs peek --json`, and what the fake
+recorded. Every dispatch must spawn: `cs tackle` exits 0, the fake records its
+launch, and `adapter_selected` and `worker_spawned` name the adapter. The
+other capabilities are a table, with one cell per adapter that is either a
+check or a declared absence with its reason:
+
+| Adapter | Turn observed as | `--harness` | Sandbox posture | Model pin | `cs whisper` |
+| --- | --- | --- | --- | --- | --- |
+| `claude` | `model_observed` from the session log | `--effort high` (`claude:flag`) | `--permission-mode bypassPermissions` | `--model <model>` | delivered |
+| `codex` | `model_observed` from the session log | `-c model_reasoning_effort=high` (`codex:-c`) | `--dangerously-bypass-approvals-and-sandbox` | `--model <model>` | delivered |
+| `agy` | `cs peek` `/agy_usage/input_tokens` | `--effort high` (`agy:flag`) | `--dangerously-skip-permissions` | `--model <model>` | delivered |
+| `dsh` | `cs peek` `/dsh/outcome/kind` | refused, naming the adapter | `--permission-mode danger-full-access` | `--patch` overlay, `<provider>/<model>` | delivered |
+| `opencode` | `worker_exited` 0 when the run ends | refused, naming the adapter | none: `opencode run` is launched with no permission flag | `--model <model>` | none: one-shot `opencode run`: the pane ends with the run |
+| `aider` | `worker_exited` 0 when the run ends | refused, naming the adapter | none: aider has no sandbox layer to turn off | `--model <model>` | none: one-shot `aider --message`: the pane ends with the run |
+
+What each column checks:
+
+- **Turn.** For claude and codex, the fake writes one assistant turn to the
+  session log the real harness keeps, and the realized-model watcher that
+  `cs tackle` leaves running records `model_observed`. For agy and dsh,
+  `cs peek --json` reads the turn from the receipt the pane driver writes. For
+  the one-shot adapters, the run ends and the pane-died hook records
+  `worker_exited` with status 0.
+- **`--harness`.** A carried setting must appear in the fake's argv and in a
+  `harness_setting_selected` receipt with its channel (ADR-177). A refusal
+  must fail `cs tackle` with the adapter named and start no worker.
+- **Sandbox posture.** One `sandbox_posture_selected` line whose argv words
+  contain the flag, or no line at all.
+- **Model pin.** `model_selected` records the pin, and the fake receives it in
+  the adapter's channel.
+- **`cs whisper`.** The whispered text reaches the fake's input. The claude
+  and codex fakes are shell scripts, which the pane-signature gate does not
+  recognise as `claude` or `codex`, so the suite admits the pane's program
+  through `[whisper].allowed_commands`; the gate itself has its own tests.
+
+The suite fails when `cs config adapters` lists a pane adapter that has no
+row, and when this table differs from the one in the test. A new adapter
+therefore gets a row, with a declared absence for each capability it lacks.
+The in-process adapters,
+`openai`, `anthropic`, `llama-cpp`, `llama`, `local`, `ollama`,
+have no external binary to fake and are not part of the suite. A fake checks
+what cosmon sends
+and reads; it cannot show that the real harness honours it, which remains the
+job of the nightly `cross-adapter-smoke` job.
+
 ## The seam is typed
 
 The choice of adapter and the harness that actually launches are guaranteed to be

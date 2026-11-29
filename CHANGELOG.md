@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- One adapter conformance suite, `crates/cosmon-cli/tests/adapter_conformance.rs`, dispatches `claude`, `codex`, `agy`, `dsh`, `opencode` and `aider` against fake harnesses and checks one table of capabilities through the built `cs` binary: spawn, a completed turn, `--harness` carried or refused, the sandbox posture receipt, the model pin, and `cs whisper`. A capability an adapter lacks is a declared absence with its reason, and a pane adapter without a row fails the suite. The book's adapter page carries the table (#258).
+
 - A `cs tackle` dispatch of `claude`, `codex`, `agy` or `dsh` writes one `sandbox_posture_selected` line on `events.jsonl` with the requested and the realized sandbox posture (`harness-sandbox-off/worktree-boundary`, or `harness-own` when the operator replaced the adapter's flags) and the argv words that carry it. No default changes. The book's adapter page tabulates what the worktree-and-pane boundary contains per adapter (#256).
 
 - `docs/design/acp-transport.md` is a design note on an Agent Client Protocol transport: which harnesses cosmon drives speak ACP (sourced and dated), what the protocol exposes that the pane does not, how it fits ADR-079's adapter obligations, and a measurement-only first increment. No code changes (#257).
