@@ -106,8 +106,8 @@ port_in_use() {
 }
 
 wait_healthy() {
-    local url="$1" what="$2" i
-    for i in $(seq 1 100); do
+    local url="$1" what="$2"
+    for _ in $(seq 1 100); do
         if curl -fsS --max-time 2 "$url/healthz" >/dev/null 2>&1; then
             return 0
         fi
@@ -358,7 +358,7 @@ cmd_host_revoke() {
 cmd_host_down() {
     [ $# -eq 1 ] || die "usage: host-down <host-dir>"
     host_env "$1"
-    local p port i
+    local p port
     for p in adapter idp; do
         if [ -f "$HOST_DIR/run/$p.pid" ]; then
             kill "$(cat "$HOST_DIR/run/$p.pid")" 2>/dev/null || true
@@ -367,7 +367,7 @@ cmd_host_down() {
     done
     [ -f "$HOST_JSON" ] || { echo "host stopped"; return 0; }
     for port in "$(jq -r .adapter_port "$HOST_JSON")" "$(jq -r .idp_port "$HOST_JSON")"; do
-        for i in $(seq 1 50); do
+        for _ in $(seq 1 50); do
             port_in_use "$(jq -r .bind "$HOST_JSON")" "$port" || break
             sleep 0.1
         done
