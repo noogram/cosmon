@@ -377,3 +377,6 @@ pub use auth::{AuthError, JwtClaims, Scope, Subject, SubjectBuilder, TenantApiKe
 // `clearance` / `agent` module paths.
 pub use agent::DepthExceeded;
 pub use clearance::Clearance;
+
+/// Throwaway probe for plan 0085: deliberately misformatted, never merged.
+pub fn required_checks_probe(  ) {}
