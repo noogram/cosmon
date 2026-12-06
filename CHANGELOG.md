@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: the provenance gate (`scripts/check-provenance.sh`) accepts `Merge pull request #N from <owner>/feat/<mol_id>` when the branch carries the fold `Merge branch 'feat/<mol_id>'` of that same molecule over a provenance-clean history; a molecule-shaped branch with no fold, or another molecule's fold, is still refused. It had failed on main since 2026-11-28 because every PR now arrives in this shape. PRs #268 and #265 (hand-named `chore/` and `docs/` branches) get per-commit entries in `docs/provenance-waivers.tsv`. A PR to main starts from `feat/issue-<N>` or `feat/<mol_id>`.
+
 - docs: Give background `cs wait` help examples an explicit six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out). The default timeout remains 600 seconds.
 
 - fix: `pin-project-lite` 0.2.17 was yanked from crates.io, which failed `cargo deny` (`error[yanked]`) and `cargo audit`; `Cargo.lock` now pins 0.2.19 (no other crate changes) and the `cargo vet` exemption follows it.
