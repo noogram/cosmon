@@ -3653,6 +3653,9 @@ fn advance_gate_step(
     }
 
     store.save_molecule_if_revision(mol_id, &updated, &revision)?;
+    if updated.status == MoleculeStatus::Completed {
+        super::harvest_queue::record_completion_head(&ctx.state_dir(), mol_id);
+    }
 
     // Emit step-completed event.
     let events_path = ctx.state_dir().join("events.jsonl");
@@ -5628,6 +5631,9 @@ Use --var-file key=path at nucleation to pass durable task content.",
         store.save_molecule_if_revision(mol_id, &current, &revision)?;
         current
     };
+    if updated.status == MoleculeStatus::Completed {
+        super::harvest_queue::record_completion_head(state_dir, mol_id);
+    }
 
     let events_path = state_dir.join("events.jsonl");
     let step_sequence = cosmon_state::event_log::emit_one(

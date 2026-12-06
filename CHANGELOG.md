@@ -21,6 +21,8 @@ this stage.
 
 - fix: `cs gates slot --configured` reports a missing `[gate_slots]` section, missing pool, zero bound, or unreadable configuration with its path on stderr, retaining exit 0 with the configured count and exit 3 otherwise. Refs #266.
 
+- fix: A completed molecule reopened by a whisper no longer stays in the harvest queue. `cs complete` and the formula tails of `cs evolve` and `cs tackle` record the branch head in the molecule directory (`completion-head`); `cs status` and `cs peek --phase harvestable` leave a `Completed` molecule out while its pane reads as working or its branch has moved past that head, and name it with the reason (`harvestable.reopened` in `cs status --json`, `reopened` in `cs peek --json`). A second `cs complete` re-records the head and puts the molecule back. No lifecycle status is added. `docs/specs/HarvestReopen.tla` models the race, with a must-fail configuration without the guard and a must-pass one with it, both checked by the TLA+ workflow. Refs #266.
+
 - docs: Give background `cs wait` help examples an explicit six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out). The default timeout remains 600 seconds.
 
 - fix: `pin-project-lite` 0.2.17 was yanked from crates.io, which failed `cargo deny` (`error[yanked]`) and `cargo audit`; `Cargo.lock` now pins 0.2.19 (no other crate changes) and the `cargo vet` exemption follows it.

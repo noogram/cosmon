@@ -5396,11 +5396,14 @@ pub(crate) fn filter_snapshot_by_phase(
     harvest: &super::harvest_queue::HarvestAssessment,
 ) {
     snap.retain_molecules(|m| {
-        let archived = super::harvest_queue::effectively_archived(
-            m.archived,
-            harvest.is_settled(m.id.0.as_str()),
-        );
-        phase_filter.matches_molecule(m.status, archived)
+        let id = m.id.0.as_str();
+        // `matches_molecule` reads its second argument only for the harvest
+        // queue: a settled (#174) or reopened (#266) molecule is out of it,
+        // and still matches every phase its status belongs to.
+        let out_of_queue =
+            super::harvest_queue::effectively_archived(m.archived, harvest.is_settled(id))
+                || harvest.reopened(id).is_some();
+        phase_filter.matches_molecule(m.status, out_of_queue)
     });
 }
 

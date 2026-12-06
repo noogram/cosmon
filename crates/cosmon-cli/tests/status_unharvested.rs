@@ -762,3 +762,93 @@ fn unmerged_completed_work_is_listed_as_before() {
     );
     assert_eq!(peek_harvestable_ids(&repo, &state_dir), status_ids(&out));
 }
+
+/// `cs complete <id>`, run from inside `repo`, as a worker or an operator would.
+fn complete_in_repo(repo: &Path, state_dir: &Path, id: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cs"))
+        .current_dir(repo)
+        .env_remove("COSMON_PARENT_MOL_ID")
+        .env_remove("COSMON_MOL_DIR")
+        .args([
+            "complete",
+            id,
+            "--ignore-mindguard",
+            "--ops-dir",
+            state_dir.to_str().expect("utf-8 state dir"),
+        ])
+        .output()
+        .expect("run cs complete");
+    // `cs complete` reports a per-molecule failure on stderr and exits 0, so
+    // success is read from the absence of that report.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && !stderr.contains("error completing"),
+        "cs complete failed: {stderr}"
+    );
+}
+
+/// The `harvestable.reopened` entry `cs status --json` gives for `id`, if any.
+fn reopened_entry(out: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
+    out["harvestable"]["reopened"]
+        .as_array()?
+        .iter()
+        .find(|item| item["molecule"] == id)
+        .cloned()
+}
+
+/// Issue #266 point 1: a completed molecule whose worker commits again (a
+/// whispered correction) still read `completed`, so every harvester kept
+/// listing it and could pin the head from before the correction. Once its
+/// branch moves past the head `cs complete` recorded, it leaves the harvest
+/// queue on both surfaces with a reason, and a second `cs complete` (the
+/// correction is finished) puts it back.
+#[test]
+fn completed_molecule_whose_branch_moved_leaves_the_harvest_queue_until_recompleted() {
+    let id = "task-20260101-d001";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_merged_branches(tmp.path(), &[], &[id]);
+    let state_dir = tmp.path().join("state");
+    let mut running = completed_in_project(id);
+    running.status = MoleculeStatus::Running;
+    running.current_step = 1;
+    seed(&state_dir, &[running]);
+    // Writes the project config `cs peek` is scoped by; harmless for status.
+    let _ = peek_harvestable_ids(&repo, &state_dir);
+
+    complete_in_repo(&repo, &state_dir, id);
+    let out = status_json_in_repo(&repo, &state_dir);
+    assert_eq!(status_ids(&out), [id], "completed and unmoved: {out}");
+    assert_eq!(peek_harvestable_ids(&repo, &state_dir), [id]);
+
+    // The whispered worker commits a correction on its branch.
+    git_in(&repo, &["checkout", "-q", &format!("feat/{id}")]);
+    git_in(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "correction"],
+    );
+    git_in(&repo, &["checkout", "-q", "main"]);
+
+    let out = status_json_in_repo(&repo, &state_dir);
+    assert!(
+        status_ids(&out).is_empty(),
+        "a branch that moved after completion is not harvestable: {out}"
+    );
+    assert!(
+        peek_harvestable_ids(&repo, &state_dir).is_empty(),
+        "cs peek --phase harvestable must agree with cs status"
+    );
+    let reopened = reopened_entry(&out, id)
+        .unwrap_or_else(|| panic!("{id} must be listed as reopened: {out}"));
+    let reason = reopened["reason"].as_str().expect("reason string");
+    assert!(
+        reason.contains("moved") && reason.contains(&format!("cs complete {id}")),
+        "the reason names what happened and the re-admitting command: {reason}"
+    );
+
+    // The correction is finished: a second `cs complete` re-stamps the head.
+    complete_in_repo(&repo, &state_dir, id);
+    let out = status_json_in_repo(&repo, &state_dir);
+    assert_eq!(status_ids(&out), [id], "re-completed: {out}");
+    assert!(reopened_entry(&out, id).is_none(), "{out}");
+    assert_eq!(peek_harvestable_ids(&repo, &state_dir), [id]);
+}

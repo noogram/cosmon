@@ -358,9 +358,17 @@ fn activity_of(status: &cosmon_transport::readiness::SessionStatus) -> PaneActiv
     use cosmon_transport::readiness::SessionStatus;
     match status {
         SessionStatus::Dead => PaneActivity::Gone,
-        SessionStatus::Working | SessionStatus::Loading => PaneActivity::Working,
+        s if pane_is_working(s) => PaneActivity::Working,
         _ => PaneActivity::Idle,
     }
+}
+
+/// Whether a classified pane shows its worker mid-turn. Shared with the
+/// harvest queue (issue #266), which asks the same question of a completed
+/// molecule's pane, so the two cannot disagree on what "working" means.
+pub(super) fn pane_is_working(status: &cosmon_transport::readiness::SessionStatus) -> bool {
+    use cosmon_transport::readiness::SessionStatus;
+    matches!(status, SessionStatus::Working | SessionStatus::Loading)
 }
 
 /// Second phase of `cs wait`: when a whisper holds the wait (see
