@@ -50,6 +50,20 @@
 #     2026-09-09/10 stack broke in both directions — numbering drift
 #     (#55→issue 52, #66→issue 60) and several PRs per issue (#62/#63/
 #     #64 all answered issue #51). See ADR-052 §D5-quater.
+#   - Since 2026-12-06: a pull request opened from a molecule's own branch,
+#     "Merge pull request #<N> from <owner>/feat/<mol_id>", is accepted iff
+#     (1) every merge on its second parent since the merge-base is
+#     provenance-clean (same walk as feat/issue-<N>) AND (2) that walk
+#     contains the fold `Merge branch 'feat/<mol_id>'` for the SAME
+#     <mol_id> the branch is named after. The name is the anchor: a
+#     molecule-shaped branch with no fold, or carrying another molecule's
+#     fold, is refused. Since main takes only pull requests (2026-12-05),
+#     this is the shape every `cs done` harvest now arrives in.
+#   - Rule for pilots: a pull request to main starts from `feat/issue-<N>`
+#     (optionally `-<slug>`) or from `feat/<mol_id>`, never from a branch
+#     named by hand (`chore/…`, `docs/…`, `fix/…`). A merge from any other
+#     name is refused; the rare genuine exception takes a per-commit line
+#     in docs/provenance-waivers.tsv, never a wider pattern.
 #   - The base-sync class (below) also accepts `Merge branch 'main' into
 #     feat/issue-<N>`, not only `feat/<mol_id>`.
 #   - mol_id has a recorded molecule_completed or molecule_collapsed
@@ -230,6 +244,13 @@ BASE_SYNC_ISSUE_RE="^Merge branch [\"']main[\"'] into feat/issue-${ISSUE_N_RE}\$
 # protects (2026-09-10).
 PR_MERGE_RE="^Merge pull request #([0-9]+) from [^/[:space:]]+/feat/issue-${ISSUE_N_RE}\$"
 
+# A pull request opened from a molecule's own branch (2026-12-06). The
+# captured mol_id is the branch name and is the anchor: it must equal the
+# mol_id of a `Merge branch 'feat/<mol_id>'` fold on the second parent (see
+# verify_molecule_pr_clean). Disjoint from PR_MERGE_RE: a mol_id has an
+# 8-digit date field, `issue-<N>` does not.
+PR_MOL_MERGE_RE="^Merge pull request #([0-9]+) from [^/[:space:]]+/feat/${MOL_ID_RE}\$"
+
 # The same landing without GitHub's wrapper — a local
 # `git merge --no-ff feat/issue-<N>` straight onto main.
 LOCAL_INTEGRATION_MERGE_RE="^Merge branch [\"']feat/issue-${ISSUE_N_RE}[\"']\$"
@@ -366,6 +387,29 @@ verify_integration_clean() {
     return 0
 }
 
+# Is $1, a molecule-branch PR landing for molecule $2, anchored? Everything
+# the branch added must be provenance-clean (verify_integration_clean), and
+# it must contain the fold of THIS molecule. Prints the offending commit
+# (or the landing itself when no fold is found) and returns 1 on failure.
+verify_molecule_pr_clean() {
+    local commit="$1" mol="$2" p1 p2 mb inner out
+    if ! out=$(verify_integration_clean "$commit"); then
+        printf '%s\n' "$out"
+        return 1
+    fi
+    p1=$(git rev-parse --verify "$commit^1" 2>/dev/null || true)
+    p2=$(git rev-parse --verify "$commit^2" 2>/dev/null || true)
+    mb=$(git merge-base "$p1" "$p2" 2>/dev/null || true)
+    while IFS= read -r inner; do
+        [ -n "$inner" ] || continue
+        if [[ "$(git log -1 --format='%s' "$inner")" =~ ^Merge\ branch\ [\"\']feat/${mol}[\"\']$ ]]; then
+            return 0
+        fi
+    done < <(git rev-list --merges "$mb..$p2" 2>/dev/null || true)
+    printf '%s\n' "$commit"
+    return 1
+}
+
 TMPDIR_PROV="$(mktemp -d -t cosmon-provenance-XXXXXX)"
 trap 'rm -rf "$TMPDIR_PROV"' EXIT
 
@@ -462,6 +506,21 @@ while IFS= read -r commit; do
     # single mol_id to look up, and each inner molecule merge either
     # already went through its own ledger check when scanned directly,
     # or is a base-sync/nested-integration shape that never carries one.
+    if [[ "$subject" =~ $PR_MOL_MERGE_RE ]]; then
+        mol_id="${BASH_REMATCH[2]}"
+        if out=$(verify_molecule_pr_clean "$commit" "$mol_id"); then
+            shape_only=$((shape_only + 1))
+            echo "ok    $commit  ($mol_id)  molecule-branch PR, carries its own fold"
+        else
+            echo "FAIL  $commit  ($mol_id)"
+            echo "      pull request from feat/$mol_id, but its branch does not"
+            echo "      carry the fold \`Merge branch 'feat/$mol_id'\` over a"
+            echo "      provenance-clean history (offending commit: $out)"
+            failed=$((failed + 1))
+        fi
+        continue
+    fi
+
     integration_n=""
     if n=$(integration_target_n "$subject"); then
         integration_n="$n"
