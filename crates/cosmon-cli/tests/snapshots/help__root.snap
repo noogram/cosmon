@@ -32,7 +32,7 @@ PILOT WORKFLOW — the full cycle is nucleate → tackle → wait → done:
                                   leaf, never walks the DAG. The verb is
                                   picked by the operator: cs tackle = single
                                   node; cs run = N≥1 nodes (resident runtime).
-  cs wait <id> &                  background wait, get notified on completion
+  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out
   cs done <id>                    merge branch to its base + teardown (required!)
 
 WORKER HOST. [transport] backend defaults to tmux. Herdr protocol 22
@@ -117,7 +117,7 @@ MONITORING — the operator's toolkit (use these, not tmux/tail/cat):
                                    --blocked-by edge; shows the latest recorded
                                    briefing outcome and recovery gesture
   cs ensemble --tag temp:hot      actionable backlog snapshot
-  cs wait <id> &                  block on a worker without hanging the pilot
+  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out
   cs events journal <id>          one molecule's whole history, projected
                                   out of the ledger — including the case
                                    where the worker produced nothing
