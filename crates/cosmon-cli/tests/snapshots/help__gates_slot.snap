@@ -12,7 +12,7 @@ Arguments:
 Options:
       --config <PATH>        Path to the state directory (default: the galaxy's .cosmon/state/)
       --pool <NAME>          Pool to take a slot from (sized by `[gate_slots]` in `.cosmon/config.toml`) [default: full_gate]
-      --configured           Print the configured slot count of the pool and exit 0, or exit 3 when the pool is unbounded; runs no command
+      --configured           Print the configured slot count of the pool and exit 0, or exit 3 when the pool is unbounded or config unreadable (reason and path on stderr); runs no command
   -v, --verbose              Enable verbose output
       --json                 Output in JSON format
       --ready-file <PATH>    Create this file once the slot is held, just before the command starts

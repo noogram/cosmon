@@ -16,7 +16,10 @@ runs a command while holding one slot of a pool sized by `[gate_slots]` in
 `.cosmon/config.toml` (`full_gate = N`, named pools under `[gate_slots.pools]`).
 It waits for a free slot, runs the command with the caller's stdio, releases the
 slot on exit and returns the command's exit code. A pool with no configured
-size is unbounded. The verb supervises the command's process group and
+size is unbounded. `--configured` prints the count and exits 0 when bounded;
+otherwise it exits 3 and explains the missing section, missing pool, zero bound,
+or unreadable configuration on stderr, including the config path.
+The verb supervises the command's process group and
 forwards SIGTERM, SIGINT and SIGHUP. `--timeout <secs>` limits command runtime
 and `--require-dir <path>` probes a writable directory before and after the
 run. `--verdict-file <path>` records `ran:<code>`, `timed_out` or

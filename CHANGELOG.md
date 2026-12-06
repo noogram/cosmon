@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: `cs gates slot --configured` reports a missing `[gate_slots]` section, missing pool, zero bound, or unreadable configuration with its path on stderr, retaining exit 0 with the configured count and exit 3 otherwise. Refs #266.
+
 - docs: Give background `cs wait` help examples an explicit six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out). The default timeout remains 600 seconds.
 
 - fix: `pin-project-lite` 0.2.17 was yanked from crates.io, which failed `cargo deny` (`error[yanked]`) and `cargo audit`; `Cargo.lock` now pins 0.2.19 (no other crate changes) and the `cargo vet` exemption follows it.
