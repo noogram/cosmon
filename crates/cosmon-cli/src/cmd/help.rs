@@ -289,7 +289,7 @@ fn print_grouped_reference() {
     println!("Pilot workflow — the full cycle is nucleate → tackle → wait → done:");
     println!("  cs nucleate ...              # create molecule");
     println!("  cs tackle <id>               # spawn ONE worker (always leaf, no DAG walk)");
-    println!("  cs wait <id> &               # background wait, get notified");
+    println!("  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out");
     println!("                               # pilot stays free for other work");
     println!("  cs done <id>                 # merge branch + teardown (required!)");
     println!();
@@ -360,7 +360,7 @@ fn print_grouped_reference() {
     println!("                               #   cs observe --json. --phase harvestable");
     println!("                               #   slices it the same way it slices the TUI.");
     println!("  cs ensemble --tag temp:hot   # actionable backlog snapshot");
-    println!("  cs wait <id> &               # block on a worker (pilot stays responsive)");
+    println!("  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out");
     println!();
     println!("  NEVER 'tmux attach' to a worker — use 'cs peek' + p.");
     println!("  NEVER 'watch cs observe' or 'while cs observe' — use 'cs wait'.");

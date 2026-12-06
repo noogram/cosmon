@@ -2,6 +2,13 @@
 
 # CLI and UI parity audit
 
+## Wait help
+
+`cs wait --help`, `cs help` and root help give background waits an explicit
+six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out).
+The default remains 600 seconds. This changes CLI help and its generated man
+page only; no native UI control changes.
+
 ## Gate slots
 
 `cs gates slot [--pool <name>] [--configured] [--ready-file <path>] -- <command…>`
