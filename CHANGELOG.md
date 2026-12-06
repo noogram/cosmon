@@ -21,6 +21,8 @@ this stage.
 
 - docs: Give background `cs wait` help examples an explicit six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out). The default timeout remains 600 seconds.
 
+- fix: `pin-project-lite` 0.2.17 was yanked from crates.io, which failed `cargo deny` (`error[yanked]`) and `cargo audit`; `Cargo.lock` now pins 0.2.19 (no other crate changes) and the `cargo vet` exemption follows it.
+
 - `docs/specs/cross-machine-collaboration.md` marks W8 delivered after the two-machine run of `scripts/w8-acceptance.sh` (19 steps, 97 checks) and the off-host restore check with `cs sessions checkpoint verify`, resolves O7, and records the two limits of the run: a demo identity provider, and a restore by copy rather than from a configured RR-4b backup path (#212).
 
 - One adapter conformance suite, `crates/cosmon-cli/tests/adapter_conformance.rs`, dispatches `claude`, `codex`, `agy`, `dsh`, `opencode` and `aider` against fake harnesses and checks one table of capabilities through the built `cs` binary: spawn, a completed turn, `--harness` carried or refused, the sandbox posture receipt, the model pin, and `cs whisper`. A capability an adapter lacks is a declared absence with its reason, and a pane adapter without a row fails the suite. The book's adapter page carries the table (#258).
