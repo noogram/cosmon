@@ -51,7 +51,7 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
                leaf, never walks the DAG. The verb is\n                                  \
                picked by the operator: cs tackle = single\n                                  \
                node; cs run = N≥1 nodes (resident runtime).\n  \
-             cs wait <id> &                  background wait, get notified on completion\n  \
+             cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out\n  \
              cs done <id>                    merge branch to its base + teardown (required!)\n\n\
              WORKER HOST. [transport] backend defaults to tmux. Herdr protocol 22
 \
@@ -222,7 +222,7 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
                --blocked-by edge; shows the latest recorded\n                                   \
                briefing outcome and recovery gesture\n  \
              cs ensemble --tag temp:hot      actionable backlog snapshot\n  \
-             cs wait <id> &                  block on a worker without hanging the pilot\n  \
+             cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out\n  \
              cs events journal <id>          one molecule's whole history, projected\n                                  \
                out of the ledger — including the case\n                                   \
                 where the worker produced nothing\n\n\

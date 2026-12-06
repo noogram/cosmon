@@ -465,3 +465,37 @@ fn book_internal_links_resolve() {
         broken.join("\n  ")
     );
 }
+
+/// Background examples must make the bounded wait explicit on every help surface.
+#[test]
+fn background_wait_examples_specify_timeout() {
+    for args in [vec!["wait", "--help"], vec!["help"], vec!["--help"]] {
+        let (stdout, code) = run_cs(&args);
+        assert_eq!(code, 0, "cs {args:?} failed");
+        let examples: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.trim_start().starts_with("cs wait") && line.contains('&'))
+            .collect();
+        assert!(
+            !examples.is_empty(),
+            "cs {args:?} has no background wait example"
+        );
+        for line in examples {
+            assert!(
+                line.contains("--timeout"),
+                "cs {args:?} has an implicit background wait timeout: {line}"
+            );
+        }
+    }
+}
+
+/// A wait ending on its time limit must not be mistaken for a reached target.
+#[test]
+fn wait_help_explains_timeout_exit_code() {
+    let (stdout, code) = run_cs(&["wait", "--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains("124"),
+        "wait help must document timeout exit 124"
+    );
+}

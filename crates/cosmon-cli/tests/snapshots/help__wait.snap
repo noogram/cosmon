@@ -23,11 +23,12 @@ EXAMPLES:
   cs wait <mol>                           # block until terminal
   cs wait <mol> --timeout 600             # 10-minute cap
   cs wait <mol> --for completed           # custom target set
-  cs wait <mol> &                         # background wait, notified on exit
+  cs wait <mol> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out
   cs whisper <mol> -f fix.md; cs wait <mol>   # wait for the correction
 
 This is kubectl-wait, not kubectl-watch. One molecule, bounded poll,
-exits on target. Never poll `cs observe` in a shell loop.
+exits 0 when the target is reached, or 124 on timeout (target not reached).
+Never poll `cs observe` in a shell loop.
 
 After a whisper to a molecule already in the target status, the wait
 also covers the worker's answer: it returns once feat/<mol> has moved
