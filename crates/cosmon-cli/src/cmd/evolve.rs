@@ -852,6 +852,7 @@ they would have been destroyed at `cs done` teardown.",
 
     fn on_completed(&self, state_dir: &Path, id: &MoleculeId) {
         crate::energy_probe::capture_realized_at_completion(state_dir, id);
+        super::harvest_queue::record_completion_head(state_dir, id);
     }
 
     fn warn(&self, message: &str) {
@@ -1000,6 +1001,7 @@ impl CliEffects<'_> {
                                     crate::energy_probe::capture_realized_at_completion(
                                         ops_dir, mol_id,
                                     );
+                                    super::harvest_queue::record_completion_head(ops_dir, mol_id);
                                 }
                                 store.save_molecule(&updated.id.clone(), updated)?;
 
