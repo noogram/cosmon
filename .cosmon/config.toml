@@ -67,6 +67,9 @@ on_pane_died = "mark"
 # Run after `cs done` successfully merges a worker branch.
 # Keeps the `cs` binary on disk in sync with the freshly-landed code.
 post_merge = "just install"
+# Blocking Definition-of-Done gate: runs before the merge and aborts teardown on a
+# non-zero exit (exit 76). Bypass for one run with `--skip-pre-done-hook`.
+pre_done = "just quick"
 
 [gates]
 # Verification gates that `cs tackle` injects into every worker prompt.
