@@ -908,3 +908,97 @@ fn no_cs_done_path_acquires_a_gate_slot() {
         "slot primitive used outside its owners: {offenders:?}"
     );
 }
+
+/// Configuration probes explain why a pool cannot supply a bound, with its source path.
+#[test]
+fn configured_probe_distinguishes_missing_section_pool_and_unreadable_config() {
+    for (config, pool, diagnostic) in [
+        ("", "full_gate", "[gate_slots] section absent"),
+        ("[gate_slots]", "full_gate", "pool 'full_gate' absent"),
+        (
+            "[gate_slots.pools]\nother = 0",
+            "other",
+            "pool 'other' has zero slots",
+        ),
+        (
+            "[gate_slots]\nfull_gate = 1",
+            "other",
+            "pool 'other' absent",
+        ),
+        (
+            "[gate_slots]\nfull_gate = 0",
+            "full_gate",
+            "pool 'full_gate' has zero slots",
+        ),
+        (
+            "[gate_slots]\nfull_gate = [",
+            "full_gate",
+            "config unreadable",
+        ),
+        (
+            "[gate_slots]\nfull_gate = 'invalid'",
+            "full_gate",
+            "config unreadable",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = galaxy(tmp.path(), config);
+        let output = cs(&state)
+            .env("COSMON_CONFIG", state.parent().unwrap().join("config.toml"))
+            .args(["gates", "slot", "--pool", pool, "--configured"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(diagnostic),
+            "expected {diagnostic}: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                state
+                    .parent()
+                    .unwrap()
+                    .join("config.toml")
+                    .to_str()
+                    .unwrap()
+            ),
+            "{stderr}"
+        );
+    }
+}
+
+/// A missing config file is a read failure, rather than a missing table.
+#[test]
+fn configured_probe_reports_missing_config_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = galaxy(tmp.path(), "");
+    fs::remove_file(state.parent().unwrap().join("config.toml")).unwrap();
+    let output = cs(&state)
+        .env("COSMON_CONFIG", state.parent().unwrap().join("config.toml"))
+        .args(["gates", "slot", "--configured"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("config unreadable"));
+}
+
+/// An existing path which cannot be read as a file is diagnosed with that path.
+#[test]
+fn configured_probe_reports_config_read_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = galaxy(tmp.path(), "");
+    let path = state.parent().unwrap().join("config.toml");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let output = cs(&state)
+        .env("COSMON_CONFIG", state.parent().unwrap().join("config.toml"))
+        .args(["gates", "slot", "--configured"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config unreadable"), "{stderr}");
+    assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+}
