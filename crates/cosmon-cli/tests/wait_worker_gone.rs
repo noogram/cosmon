@@ -206,6 +206,35 @@ fn the_exit_code_file_of_the_worker_is_used_when_no_event_exists() {
 }
 
 #[test]
+fn json_reports_the_awaited_workers_exit_despite_a_later_unrelated_exit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    seed(&state_dir, chrono::Duration::minutes(10));
+    record_exit(&state_dir, 3);
+    let log = cosmon_state::event_log::resolve_events_log_path(&state_dir);
+    cosmon_state::event_log::emit_one(
+        &log,
+        cosmon_core::event_v2::EventV2::WorkerExited {
+            molecule_id: MoleculeId::new("task-20260101-else").expect("other molecule id"),
+            exit_code: Some(7),
+            reason: "other_worker_failed".to_owned(),
+        },
+        None,
+    )
+    .expect("emit later unrelated worker_exited");
+
+    let run = cs_wait(tmp.path(), &state_dir, true, 30);
+
+    assert_eq!(run.code, Some(EXIT_WORKER_GONE), "stderr: {}", run.stderr);
+    let line = format!("{}{}", run.stdout, run.stderr);
+    let value: serde_json::Value = serde_json::from_str(line.trim()).expect("one JSON document");
+    assert_eq!(value["error"], "worker_gone");
+    assert_eq!(value["molecule"], MOL);
+    assert_eq!(value["worker_gone"]["exit_code"], 3);
+    assert_eq!(value["worker_gone"]["reason"], "pane_died");
+}
+
+#[test]
 fn json_carries_a_typed_worker_gone_field_and_not_reached() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let state_dir = tmp.path().join("state");
