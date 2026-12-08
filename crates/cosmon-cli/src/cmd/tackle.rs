@@ -5172,6 +5172,8 @@ pub(super) fn spawn_and_prompt(
             posture_words,
         });
     }
+    let worker_environment =
+        cosmon_transport::spawn::molecule_environment(Some(mol_state_dir), Some(mol.id.as_str()));
     let mut outcome = match adapter.as_str() {
         "aider" => spawn_aider_and_prompt(
             backend,
@@ -5183,6 +5185,7 @@ pub(super) fn spawn_and_prompt(
             adapter_entry,
             preferred_model,
             &mut terminal,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         // Gap#5 (`task-20260615-df30`) — codex joins claude/aider as the
@@ -5242,6 +5245,7 @@ pub(super) fn spawn_and_prompt(
             adapter_entry,
             preferred_model,
             &mut terminal,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         "agy" => spawn_agy_and_prompt(
@@ -5256,6 +5260,7 @@ pub(super) fn spawn_and_prompt(
             &harness_argv(harness_args),
             &mut terminal,
             &mut posture_words,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         "dsh" => spawn_dsh_and_prompt(
@@ -5269,6 +5274,7 @@ pub(super) fn spawn_and_prompt(
             preferred_model,
             &mut terminal,
             &mut posture_words,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         "openai" => spawn_openai_session(
@@ -7241,6 +7247,7 @@ fn spawn_aider_and_prompt(
     adapter_entry: Option<&AdapterEntry>,
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::aider;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -7250,7 +7257,7 @@ fn spawn_aider_and_prompt(
     // [`cosmon_transport::aider::AiderPermissionFlags`] — `Write` is
     // the safe default; `cs resurrect` keeps Claude's flow).
     let clearance = aider_clearance_for(mol);
-    let config = aider::session_config(
+    let mut config = aider::session_config(
         backend.socket(),
         session_name,
         worktree_path,
@@ -7258,6 +7265,8 @@ fn spawn_aider_and_prompt(
         aider_model(adapter_entry, preferred_model),
         Some(prompt.to_owned()),
     );
+
+    config.environment.extend_from_slice(worker_environment);
 
     *terminal = aider::spawn_aider_session_witnessed(&config)
         .map_err(|e| anyhow::anyhow!("cs tackle: aider spawn failed: {e}"))?;
@@ -8105,6 +8114,7 @@ fn spawn_opencode_and_prompt(
     adapter_entry: Option<&AdapterEntry>,
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::opencode;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8117,7 +8127,8 @@ fn spawn_opencode_and_prompt(
         || preferred_model.map(str::to_owned),
         |value| Some(value.model.clone()),
     );
-    let environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    let mut environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    environment.extend_from_slice(worker_environment);
     let mut config = opencode_session_config(
         backend.socket(),
         session_name,
@@ -8188,6 +8199,7 @@ fn spawn_agy_and_prompt(
     harness_args: &[String],
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
     posture_words: &mut Option<Vec<String>>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::agy;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8199,7 +8211,8 @@ fn spawn_agy_and_prompt(
         || preferred_model.map(str::to_owned),
         |value| Some(value.model.clone()),
     );
-    let environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    let mut environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    environment.extend_from_slice(worker_environment);
     // The pane runs this same `cs` binary's hidden `agy-pane` driver (#240).
     let driver = std::env::current_exe().map_err(|e| {
         anyhow::anyhow!("cs tackle: cannot locate the cs binary for the agy pane driver: {e}")
@@ -8272,6 +8285,7 @@ fn spawn_dsh_and_prompt(
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
     posture_words: &mut Option<Vec<String>>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::dsh;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8309,7 +8323,7 @@ fn spawn_dsh_and_prompt(
         permission_args,
         telemetry: None,
         pre_existing_worker: None,
-        environment: Vec::new(),
+        environment: worker_environment.to_vec(),
     };
 
     *posture_words = Some(config.permission_args.clone());

@@ -266,6 +266,7 @@ fn cross_adapter_event_lineage_equivalence_modulo_adapter_name(
         extra_args: Vec::new(),
         telemetry: Some(ta.clone()),
         pre_existing_worker: None,
+        environment: Vec::new(),
     })?;
     assert!(
         aider::check_alive(&socket.0, wa.as_str(), Some(&ta))?,
