@@ -204,6 +204,51 @@ fn tackle_if_needed_succeeds_only_on_a_matching_live_dispatch() {
     let dead = tackle(&["--if-needed"]);
     kill_server();
 
+    // A dispatch claim survives both worker death and an explicit purge.
+    // Plain tackle keeps its claim-lost refusal; --force starts a new worker.
+    for purge_worker in [false, true] {
+        let before: serde_json::Value = serde_json::from_slice(&state_json()).unwrap();
+        assert_eq!(before["status"], "running");
+        if purge_worker {
+            let worker = before["process"]["worker_id"].as_str().unwrap();
+            let purged = cs(root)
+                .args(["purge", worker, "--config"])
+                .arg(&state_dir)
+                .output()
+                .unwrap();
+            assert!(purged.status.success(), "{}", stderr(&purged));
+            let after: serde_json::Value = serde_json::from_slice(&state_json()).unwrap();
+            assert_eq!(after["status"], "running", "purge must not collapse");
+            assert_eq!(after["process"], before["process"], "purge retains the claim");
+        }
+        let refused = tackle(&[]);
+        let after_refusal = state_json();
+        fs::remove_file(&launched).unwrap();
+        let forced = tackle(&["--force", "--adapter", "claude", "--model", MODEL]);
+        let respawned = forced.status.success() && wait_for(&launched);
+        let workers_after_force = session_count(&socket);
+        kill_server();
+
+        assert!(
+            !refused.status.success(),
+            "plain re-tackle unexpectedly dispatched (purged={purge_worker})"
+        );
+        assert!(
+            stderr(&refused).contains("dispatch claim lost for"),
+            "plain refusal (purged={purge_worker}): {}",
+            stderr(&refused)
+        );
+        let after: serde_json::Value = serde_json::from_slice(&after_refusal).unwrap();
+        assert_eq!(after["status"], "running");
+        assert_eq!(after["process"], before["process"]);
+        assert!(
+            respawned,
+            "forced re-tackle (purged={purge_worker}): {}",
+            stderr(&forced)
+        );
+        assert_eq!(workers_after_force, 1, "--force must respawn one worker");
+    }
+
     assert!(accepted, "--if-needed: {line:?} / {}", stderr(&again));
     assert!(explicit_ok, "{}", stderr(&explicit));
     assert!(model_only.status.success(), "{}", stderr(&model_only));

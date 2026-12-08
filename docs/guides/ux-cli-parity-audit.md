@@ -2,6 +2,12 @@
 
 # CLI and UI parity audit
 
+## Tackle recovery help
+
+`cs tackle --force` help explains that the dispatch claim outlives a dead or
+purged worker, so re-dispatching its non-collapsed molecule requires the flag.
+This changes help text only; tackle, purge and native UI behavior are unchanged.
+
 ## Wait help
 
 `cs wait --help`, `cs help` and root help give background waits an explicit
