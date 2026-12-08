@@ -127,7 +127,7 @@ Global options:
 Pilot workflow — the full cycle is nucleate → tackle → wait → done:
   cs nucleate ...              # create molecule
   cs tackle <id>               # spawn ONE worker (always leaf, no DAG walk)
-  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out
+  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 95 = worker gone, 124 = timed out
                                # pilot stays free for other work
   cs done <id>                 # merge branch + teardown (required!)
 
@@ -194,7 +194,7 @@ Monitoring — the operator's toolkit (use these, not tmux/tail/cat):
                                #   cs observe --json. --phase harvestable
                                #   slices it the same way it slices the TUI.
   cs ensemble --tag temp:hot   # actionable backlog snapshot
-  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out
+  cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 95 = worker gone, 124 = timed out
 
   NEVER 'tmux attach' to a worker — use 'cs peek' + p.
   NEVER 'watch cs observe' or 'while cs observe' — use 'cs wait'.

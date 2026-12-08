@@ -49,7 +49,8 @@ commands. Errors under `--json` are emitted to `stderr` as
 | `92` | `cs run` refused the plan: deeper than `--max-depth` (nothing was started). |
 | `93` | `cs run` finished with a failed teardown: a molecule's branch is not integrated and its worktree still stands. |
 | `94` | `cs run` stopped on a permanent dispatch refusal (for example an unsupported step kind). |
-| `124` | `cs run --timeout` reached its deadline. |
+| `95` | `cs wait` stopped: the molecule is outside the target set and its worker is gone (same liveness as the dead workers of `cs status`). The output gives the worker's exit code and reason, or `unknown`; `--json` carries them in `worker_gone`. |
+| `124` | `cs run --timeout` or `cs wait --timeout` reached its deadline. |
 
 Codes `70` to `78` are the nine **harvest door refusals** of `cs done`, with the
 same labels on the wire (`POST /v1/molecules/{id}/done`). Codes `90` to `94`
