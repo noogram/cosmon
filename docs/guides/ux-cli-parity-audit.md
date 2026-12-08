@@ -2,6 +2,14 @@
 
 # CLI and UI parity audit
 
+## Worker molecule environment
+
+`cs tackle` gives every external adapter worker `COSMON_MOL_DIR` and
+`COSMON_PARENT_MOL_ID`, including agy, dsh, opencode, and aider. This restores
+worker access to molecule artifacts and automatic child lineage through the
+existing environment contract; CLI flags, help, and UI controls are unchanged.
+The adapter conformance suite checks the values received by each harness.
+
 ## Wait help
 
 `cs wait --help`, `cs help` and root help give background waits an explicit

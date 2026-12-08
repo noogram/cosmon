@@ -18,6 +18,7 @@
 //! | Capability | Observable |
 //! | --- | --- |
 //! | spawn | `cs tackle` exits 0 (the readiness probe demanded harness output), the fake recorded its launch, and `adapter_selected` and `worker_spawned` name the adapter |
+//! | worker environment | the fake receives `COSMON_MOL_DIR` equal to its state directory and `COSMON_PARENT_MOL_ID` equal to its molecule id |
 //! | turn | a completed turn as cosmon reads it: the realized-model watcher's `model_observed`, a field of `cs peek --json`, or a one-shot run's `worker_exited` with status 0 |
 //! | harness | `--harness k=v` reaches the fake's argv and `harness_setting_selected`, or `cs tackle` refuses it naming the adapter (`UnsupportedHarnessCarrier`) and starts no worker |
 //! | posture | one `sandbox_posture_selected` with the argv words and channel, or no line at all |
@@ -317,6 +318,7 @@ fn conform(row: &Row) {
     rig.tackle(&id, row.adapter, &args);
 
     check_spawn(&rig, row, &id);
+    check_worker_environment(&rig, row, &id);
     check_model(&rig, row, &id);
     check_harness(&rig, row, &id);
     check_posture(&rig, row);
@@ -347,6 +349,24 @@ fn check_spawn(rig: &Rig, row: &Row, id: &str) {
             EventV2::WorkerSpawned { molecule: Some(m), adapter_name, .. }
                 if m.as_str() == id && adapter_name == row.adapter)),
         "{}: worker_spawned names the adapter",
+        row.adapter
+    );
+}
+
+/// Read the harness's own environment, beyond the tmux and pane-driver boundaries.
+fn check_worker_environment(rig: &Rig, row: &Row, id: &str) {
+    let observed = fs::read_to_string(rig.record.join("environment"))
+        .expect("the fake records its worker environment before argv");
+    let expected_dir = rig
+        .state_dir()
+        .join("fleets/default/molecules")
+        .join(id)
+        .canonicalize()
+        .expect("the molecule state directory exists");
+    let expected = format!("{}\n{id}\n", expected_dir.display());
+    assert_eq!(
+        observed, expected,
+        "{}: worker molecule environment",
         row.adapter
     );
 }
