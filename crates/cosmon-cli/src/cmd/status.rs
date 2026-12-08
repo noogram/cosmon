@@ -1788,32 +1788,7 @@ fn dead_workers(
             let mol = molecules
                 .iter()
                 .find(|m| Some(&m.id) == w.current_molecule.as_ref())?;
-            if !mol.status.is_alive() {
-                return None;
-            }
-            let supervision = mol
-                .process
-                .as_ref()
-                .and_then(|pr| pr.adapter_name.as_deref())
-                .map_or(
-                    cosmon_transport::registry::SupervisionMode::TmuxPane,
-                    cosmon_transport::registry::supervision_mode_for,
-                );
-            let transport = if let Some(process) =
-                mol.process.as_ref().filter(|p| p.transport.is_some())
-            {
-                match cosmon_transport::worker_host::WorkerHost::for_process(Some(process), "") {
-                    Ok(backend) => {
-                        super::ensemble::probe_transport(&[backend], &w.id, mol.tackled_at)
-                    }
-                    Err(_) => cosmon_core::worker::TransportState::Unknown,
-                }
-            } else {
-                super::ensemble::probe_transport(backends, &w.id, mol.tackled_at)
-            };
-            let ghost =
-                super::ensemble::molecule_ghost(mol.status, mol.merged_at, supervision, transport);
-            super::ensemble::is_dead_ghost(ghost).then(|| DeadWorker {
+            worker_is_dead(&w.id, mol, backends).then(|| DeadWorker {
                 worker: w.id.to_string(),
                 molecule: mol.id.to_string(),
             })
@@ -1823,8 +1798,41 @@ fn dead_workers(
     dead
 }
 
+/// Whether worker `worker` bound to `mol` is dead: its molecule is still
+/// non-terminal and its session is gone, past the post-tackle spawn grace.
+///
+/// The one liveness decision behind `cs status`'s dead workers and
+/// `cs wait`'s worker-gone exit, so the two cannot disagree.
+pub(super) fn worker_is_dead(
+    worker: &cosmon_core::id::WorkerId,
+    mol: &cosmon_state::MoleculeData,
+    backends: &[cosmon_transport::TmuxBackend],
+) -> bool {
+    if !mol.status.is_alive() {
+        return false;
+    }
+    let supervision = mol
+        .process
+        .as_ref()
+        .and_then(|pr| pr.adapter_name.as_deref())
+        .map_or(
+            cosmon_transport::registry::SupervisionMode::TmuxPane,
+            cosmon_transport::registry::supervision_mode_for,
+        );
+    let transport = if let Some(process) = mol.process.as_ref().filter(|p| p.transport.is_some()) {
+        match cosmon_transport::worker_host::WorkerHost::for_process(Some(process), "") {
+            Ok(backend) => super::ensemble::probe_transport(&[backend], worker, mol.tackled_at),
+            Err(_) => cosmon_core::worker::TransportState::Unknown,
+        }
+    } else {
+        super::ensemble::probe_transport(backends, worker, mol.tackled_at)
+    };
+    let ghost = super::ensemble::molecule_ghost(mol.status, mol.merged_at, supervision, transport);
+    super::ensemble::is_dead_ghost(ghost)
+}
+
 /// Discover all fleet-scoped tmux backends (same as ensemble.rs).
-fn discover_fleet_backends(
+pub(super) fn discover_fleet_backends(
     state_dir: &std::path::Path,
     project_socket: &str,
 ) -> Vec<cosmon_transport::TmuxBackend> {
