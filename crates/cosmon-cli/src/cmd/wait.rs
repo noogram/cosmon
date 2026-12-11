@@ -69,7 +69,8 @@ use colored::Colorize;
 use cosmon_core::id::{MoleculeId, WorkerId};
 use cosmon_core::molecule::MoleculeStatus;
 use cosmon_filestore::FileStore;
-use cosmon_state::wait::{wait_for_status_with_metrics_probed, WaitError};
+use cosmon_state::wait::{wait_for_status_with_metrics_watched, WaitError};
+use cosmon_state::StateStore;
 
 use super::whisper::WhisperRecord;
 use super::Context;
@@ -78,6 +79,14 @@ use super::Context;
 /// BSD so that shell composition feels native:
 /// `cs tackle M && cs wait M --timeout 30 || echo "stuck"`.
 pub const EXIT_TIMEOUT: i32 = 124;
+
+/// Exit code when the awaited molecule's worker is gone while the molecule is
+/// still outside the target set: nothing will move it, so waiting on is
+/// pointless. 95 sits in the free band between `cs run`'s 90–94 and the
+/// `timeout(1)`/shell range (124–127, 137), and clashes with no code `cs`
+/// already returns (1–5, 17, 75, 90–94, 124, 125, 137). The code only says
+/// "the worker died"; the cause is on the output.
+pub const EXIT_WORKER_GONE: i32 = 95;
 
 /// Arguments for the `wait` subcommand.
 ///
@@ -163,7 +172,23 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     let mut capture = crate::energy_probe::RuntimeCapture::new(&state_dir, &mol_id, backends);
     let on_poll = || capture.poll();
 
-    match wait_for_status_with_metrics_probed(
+    // Same liveness decision as `cs status`'s dead workers (issue #172),
+    // post-tackle spawn grace included. A molecule with no bound worker
+    // (freshly nucleated) is never gone.
+    let liveness_backends =
+        super::status::discover_fleet_backends(&state_dir, &super::tmux_socket_name(ctx));
+    let worker_gone = |mol: &cosmon_state::MoleculeData| {
+        let Ok(fleet) = store.load_fleet() else {
+            return false;
+        };
+        fleet
+            .workers
+            .values()
+            .filter(|w| w.current_molecule.as_ref() == Some(&mol.id))
+            .any(|w| super::status::worker_is_dead(&w.id, mol, &liveness_backends))
+    };
+
+    match wait_for_status_with_metrics_watched(
         &store,
         &state_dir,
         &mol_id,
@@ -171,6 +196,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         timeout,
         poll_interval,
         on_poll,
+        worker_gone,
     ) {
         Ok(outcome) => finish(ctx, &store, &mol_id, outcome, args),
         Err(WaitError::Timeout {
@@ -196,8 +222,93 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
             }
             std::process::exit(EXIT_TIMEOUT);
         }
+        Err(WaitError::WorkerGone {
+            elapsed,
+            last_status,
+        }) => {
+            report_worker_gone(ctx, &state_dir, &store, &mol_id, elapsed, last_status);
+        }
         Err(WaitError::MoleculeNotFound(id)) => Err(anyhow::anyhow!("molecule not found: {id}")),
         Err(WaitError::Store(msg)) => Err(anyhow::anyhow!("state store error: {msg}")),
+    }
+}
+
+/// Report the recorded worker exit cause and terminate with the worker-gone code.
+fn report_worker_gone(
+    ctx: &Context,
+    state_dir: &std::path::Path,
+    store: &FileStore,
+    mol_id: &MoleculeId,
+    elapsed: Duration,
+    last_status: MoleculeStatus,
+) -> ! {
+    let cause = WorkerExit::recorded(state_dir, &store.molecule_dir(mol_id), mol_id);
+    if ctx.json {
+        let json = serde_json::json!({
+            "error": "worker_gone",
+            "molecule": mol_id.as_str(),
+            "last_status": last_status.to_string(),
+            "elapsed_seconds": elapsed.as_secs_f64(),
+            "worker_gone": {
+                "exit_code": cause.exit_code,
+                "reason": cause.reason,
+            },
+        });
+        eprintln!("{}", serde_json::to_string(&json).unwrap_or_default());
+    } else {
+        eprintln!(
+            "cs: {mol_id} is still {last_status} but its worker is gone after {:.1}s \
+             (exit code {}, reason {})",
+            elapsed.as_secs_f64(),
+            cause
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |c| c.to_string()),
+            cause.reason.as_deref().unwrap_or("unknown"),
+        );
+    }
+    std::process::exit(EXIT_WORKER_GONE);
+}
+
+/// What is recorded about how the worker left. Either part is `None` when
+/// nothing was recorded; the output then says "unknown".
+struct WorkerExit {
+    exit_code: Option<i32>,
+    reason: Option<String>,
+}
+
+impl WorkerExit {
+    /// Latest `worker_exited` event of the molecule, then the exit files the
+    /// worker wrapper writes (`worker.exit`, `agy-exit.code`) for whatever
+    /// the event did not carry.
+    fn recorded(state_dir: &std::path::Path, mol_dir: &std::path::Path, id: &MoleculeId) -> Self {
+        use cosmon_core::event_v2::EventV2;
+        let log = cosmon_state::event_log::resolve_events_log_path(state_dir);
+        let from_event = cosmon_state::event_log::read_all(log)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .find_map(|e| match e.event {
+                EventV2::WorkerExited {
+                    molecule_id,
+                    exit_code,
+                    reason,
+                } if &molecule_id == id => Some((exit_code, reason)),
+                _ => None,
+            });
+        let from_file = || {
+            ["worker.exit", "agy-exit.code"].iter().find_map(|name| {
+                std::fs::read_to_string(mol_dir.join(name))
+                    .ok()?
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            })
+        };
+        let (event_code, reason) = from_event.unzip();
+        Self {
+            exit_code: event_code.flatten().or_else(from_file),
+            reason,
+        }
     }
 }
 
@@ -558,7 +669,7 @@ mod tests {
             .unwrap();
         let callback = run.find("let on_poll = || capture.poll();").unwrap();
         let call = run
-            .find("match wait_for_status_with_metrics_probed(")
+            .find("match wait_for_status_with_metrics_watched(")
             .unwrap();
         assert!(held < callback && callback < call);
         assert!(run[call..].contains("        on_poll,"));
