@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Complete committee SOR test candidates with neutral plan-quota fields to preserve v1 admission and ordering.
+
 - Adapter conformance RunExit timeouts include molecule events and exit codes, private tmux pane state and hooks, and worker.exit contents.
 
 - feat: `sor` scores plan quota (`SCORE_VERSION = 2`, ADR-193): readings admit or reject a seat (`PlanWindowExhausted`, `WouldSpend`, `BelowClassFloor`, `BillingClassNotAdmitted`) and order admitted seats by earliest long-window reset, then headroom, with ordinal ranks only in the receipt; a future-dated observation is no longer `Fresh`.

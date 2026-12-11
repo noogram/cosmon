@@ -3593,6 +3593,9 @@ mod tests {
             honors_pin: true,
             capacity_ok: true,
             diversity_ok: true,
+            plan: crate::sor::Observation::missing(crate::sor::ObservationSource::WorkerSample),
+            billing: crate::sor::BillingClass::Subscription,
+            in_declared_seat_set: true,
             consumption: LocalConsumption::Available(0),
             budget_cap: Some(10),
             calibration: crate::sor::CalibrationObs::new(
@@ -3651,6 +3654,9 @@ mod tests {
             honors_pin: true,
             capacity_ok: true,
             diversity_ok: true,
+            plan: crate::sor::Observation::missing(crate::sor::ObservationSource::WorkerSample),
+            billing: crate::sor::BillingClass::Subscription,
+            in_declared_seat_set: true,
             consumption: LocalConsumption::Available(10),
             budget_cap: Some(10),
             calibration: crate::sor::CalibrationObs::new(
