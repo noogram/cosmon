@@ -627,7 +627,10 @@ fn run_exit_diagnostics_include_events_pane_hooks_and_exit_file(
         "tmux show-hooks -g:\npane-died[0] run-shell harvest-witness\n",
         "worker.exit:\n7",
     ] {
-        assert!(message.contains(expected), "missing {expected:?}: {message}");
+        assert!(
+            message.contains(expected),
+            "missing {expected:?}: {message}"
+        );
     }
     assert!(!message.contains(OTHER_MOLECULE_ID), "{message}");
     Ok(())
@@ -643,7 +646,10 @@ fn run_exit_diagnostics_preserve_unavailable_observations() {
         "unavailable: file not found",
     );
     assert!(message.contains("events:\n(none)\n"), "{message}");
-    assert!(message.contains("tmux failed: no server running"), "{message}");
+    assert!(
+        message.contains("tmux failed: no server running"),
+        "{message}"
+    );
     assert!(
         message.contains("tmux unavailable: executable missing"),
         "{message}"
