@@ -14,10 +14,36 @@
 //! [`SpawnError`] — the data envelope IFBDD-instrumented spawn sites
 //! exchange (ADR-097).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cosmon_core::clearance::Clearance;
 use cosmon_core::id::{MoleculeId, WorkerId};
+
+/// The molecule context a worker needs for artifact access and child lineage.
+///
+/// Callers choose the launch channel (session environment, shell prefix, or
+/// direct process environment). Optional inputs preserve context-free transport
+/// launches; `cs tackle` supplies both for every external adapter.
+#[must_use]
+pub fn molecule_environment(
+    mol_dir: Option<&Path>,
+    parent_mol_id: Option<&str>,
+) -> Vec<(String, String)> {
+    use cosmon_core::pilot_env::PilotVar;
+
+    [
+        mol_dir.map(|dir| {
+            (
+                PilotVar::MolDir.name().to_owned(),
+                dir.to_string_lossy().into_owned(),
+            )
+        }),
+        parent_mol_id.map(|id| (PilotVar::ParentMolId.name().to_owned(), id.to_owned())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
 
 /// IFBDD telemetry context every Adapter threads through its spawn /
 /// kill / probe path (ADR-097).
