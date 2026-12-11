@@ -226,35 +226,47 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
             elapsed,
             last_status,
         }) => {
-            let cause = WorkerExit::recorded(&state_dir, &store.molecule_dir(&mol_id), &mol_id);
-            if ctx.json {
-                let json = serde_json::json!({
-                    "error": "worker_gone",
-                    "molecule": mol_id.as_str(),
-                    "last_status": last_status.to_string(),
-                    "elapsed_seconds": elapsed.as_secs_f64(),
-                    "worker_gone": {
-                        "exit_code": cause.exit_code,
-                        "reason": cause.reason,
-                    },
-                });
-                eprintln!("{}", serde_json::to_string(&json).unwrap_or_default());
-            } else {
-                eprintln!(
-                    "cs: {mol_id} is still {last_status} but its worker is gone after {:.1}s \
-                     (exit code {}, reason {})",
-                    elapsed.as_secs_f64(),
-                    cause
-                        .exit_code
-                        .map_or_else(|| "unknown".to_owned(), |c| c.to_string()),
-                    cause.reason.as_deref().unwrap_or("unknown"),
-                );
-            }
-            std::process::exit(EXIT_WORKER_GONE);
+            report_worker_gone(ctx, &state_dir, &store, &mol_id, elapsed, last_status);
         }
         Err(WaitError::MoleculeNotFound(id)) => Err(anyhow::anyhow!("molecule not found: {id}")),
         Err(WaitError::Store(msg)) => Err(anyhow::anyhow!("state store error: {msg}")),
     }
+}
+
+/// Report the recorded worker exit cause and terminate with the worker-gone code.
+fn report_worker_gone(
+    ctx: &Context,
+    state_dir: &std::path::Path,
+    store: &FileStore,
+    mol_id: &MoleculeId,
+    elapsed: Duration,
+    last_status: MoleculeStatus,
+) -> ! {
+    let cause = WorkerExit::recorded(state_dir, &store.molecule_dir(mol_id), mol_id);
+    if ctx.json {
+        let json = serde_json::json!({
+            "error": "worker_gone",
+            "molecule": mol_id.as_str(),
+            "last_status": last_status.to_string(),
+            "elapsed_seconds": elapsed.as_secs_f64(),
+            "worker_gone": {
+                "exit_code": cause.exit_code,
+                "reason": cause.reason,
+            },
+        });
+        eprintln!("{}", serde_json::to_string(&json).unwrap_or_default());
+    } else {
+        eprintln!(
+            "cs: {mol_id} is still {last_status} but its worker is gone after {:.1}s \
+             (exit code {}, reason {})",
+            elapsed.as_secs_f64(),
+            cause
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |c| c.to_string()),
+            cause.reason.as_deref().unwrap_or("unknown"),
+        );
+    }
+    std::process::exit(EXIT_WORKER_GONE);
 }
 
 /// What is recorded about how the worker left. Either part is `None` when
