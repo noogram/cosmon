@@ -46,8 +46,11 @@
 //!    [`SCORE_VERSION`]) over quality, headroom, availability, cost, and a
 //!    staleness penalty. Integer arithmetic keeps the order total and free of
 //!    float-NaN hazards.
-//! 3. **Tie-break.** Survivors are ordered by `(score desc, adapter asc, model
-//!    asc)` — a **total** order, so the winner is deterministic even on ties.
+//! 3. **Tie-break.** Survivors are ordered by (earliest usable plan reset,
+//!    plan headroom desc — both ordinal, ADR-193 D4 — then `score desc, adapter
+//!    asc, model asc`); without plan observations the first two keys tie and the
+//!    order is the version-1 one. The order is **total**, so the winner is
+//!    deterministic even on ties.
 //! 4. **Receipt or typed refusal.** If no candidate is admissible the result is a
 //!    typed [`SorRefusal::NoAdmissibleCandidate`] carrying every reject — the
 //!    router **never** falls back to a global provider default. Otherwise the
@@ -85,7 +88,13 @@ use crate::criticality::CriticalityLevel;
 /// changes (new term, re-weighting, different normalisation) so two receipts are
 /// only score-comparable when their [`CandidateScore::version`] agree — the same
 /// discipline [`crate::calibration`] applies to `corpus_rev`.
-pub const SCORE_VERSION: u32 = 1;
+///
+/// Version 2 (ADR-193, plan 0089 C2) adds plan quota as an **ordinal** ordering
+/// key ahead of the additive total and leaves the additive total itself as
+/// version 1 defined it. Inputs without plan observations order exactly as
+/// version 1; recorded version-1 receipts are re-emitted as recorded, never
+/// re-scored, and scores of different versions are not comparable.
+pub const SCORE_VERSION: u32 = 2;
 
 /// The [`RoutingReceipt`] schema version, bumped on any breaking field change so
 /// a replayed receipt is only trusted when its schema matches.
@@ -100,6 +109,10 @@ pub enum ObservationStatus {
     Fresh,
     /// Observed, but older than its TTL — usable, but penalised and flagged.
     Stale,
+    /// Stamped after the decision instant (clock skew or a forged capture
+    /// time). Never `Fresh`: it carries a value but earns no full-weight
+    /// treatment, and a plan reading in this state supports no positive claim.
+    Future,
     /// Never observed (no report available) — contributes no signal.
     Missing,
     /// The *local* history the observation would fold was unreadable. Distinct
@@ -113,14 +126,16 @@ impl ObservationStatus {
     /// Classify an observation from its `observed_at` and `ttl` against `now`.
     /// `None` `observed_at` → [`Self::Missing`]. A non-negative age within `ttl`
     /// is [`Self::Fresh`]; beyond `ttl` is [`Self::Stale`]. A future timestamp
-    /// (clock skew) is treated as [`Self::Fresh`] (age clamped to zero).
+    /// (clock skew) is [`Self::Future`], never [`Self::Fresh`].
     #[must_use]
     pub fn classify(observed_at: Option<DateTime<Utc>>, ttl: Duration, now: DateTime<Utc>) -> Self {
         match observed_at {
             None => Self::Missing,
             Some(at) => {
                 let age = now.signed_duration_since(at);
-                if age <= ttl {
+                if age < Duration::zero() {
+                    Self::Future
+                } else if age <= ttl {
                     Self::Fresh
                 } else {
                     Self::Stale
@@ -129,8 +144,8 @@ impl ObservationStatus {
         }
     }
 
-    /// Whether the observation carries a usable value (fresh or stale). Missing
-    /// and unavailable carry none.
+    /// Whether the observation carries a usable value (fresh or stale). Missing,
+    /// future-dated and unavailable carry none.
     #[must_use]
     pub fn has_value(self) -> bool {
         matches!(self, Self::Fresh | Self::Stale)
@@ -150,6 +165,9 @@ pub enum ObservationSource {
     Calibration,
     /// An operator-declared config value.
     Config,
+    /// A sample a running worker wrote about its own plan quota (a status-line
+    /// or rollout payload), read from the machine store.
+    WorkerSample,
 }
 
 /// One decaying report about the world, carried through the router and recorded
@@ -231,6 +249,112 @@ impl<T: Serialize> Observation<T> {
             "status": self.status,
         });
         hash_canonical(&canonical)
+    }
+}
+
+/// One plan quota window as a worker reported it. Used share is in per-mille so
+/// the ordering stays integer; a value above 1000 is overage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanWindow {
+    /// Used share of the window in per-mille (1000 = the limit, above = overage).
+    pub used_permille: u32,
+    /// When the window resets, if the report said.
+    pub resets_at: Option<DateTime<Utc>>,
+    /// The window length in seconds. With `resets_at` it identifies the window:
+    /// a reading captured before `resets_at - window_secs` belongs to an earlier
+    /// window.
+    pub window_secs: i64,
+}
+
+impl PlanWindow {
+    /// Remaining share in per-mille, clamped to `0..=1000`.
+    #[must_use]
+    fn headroom_permille(&self) -> i64 {
+        (1_000 - i64::from(self.used_permille)).clamp(0, 1_000)
+    }
+}
+
+/// A plan-quota reading for one seat: the long window drives urgency and
+/// headroom, the short window is an admission gate only. Credits are recorded so
+/// the router can refuse to spend them; they are never headroom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHeadroom {
+    /// The provider reported the limit as reached.
+    pub limit_reached: bool,
+    /// Pay-per-use credits are attached to the plan. Never counted as headroom.
+    pub credits_present: bool,
+    /// The long window (weekly or longer), if reported.
+    pub long: Option<PlanWindow>,
+    /// The short window (hours), if reported.
+    pub short: Option<PlanWindow>,
+}
+
+impl Observation<PlanHeadroom> {
+    /// Build a plan observation. The content hash is left empty on purpose: a
+    /// plain digest over a low-entropy plan term is reversible by enumeration
+    /// (ADR-193 D5), and a keyed digest needs a machine secret that the pure core
+    /// does not hold. The source is [`ObservationSource::WorkerSample`]; `ttl` is
+    /// the bound within which a *positive* headroom claim stays usable.
+    #[must_use]
+    pub fn plan(
+        value: Option<PlanHeadroom>,
+        observed_at: Option<DateTime<Utc>>,
+        ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let status = if value.is_none() {
+            ObservationStatus::Missing
+        } else {
+            ObservationStatus::classify(observed_at, ttl, now)
+        };
+        Self {
+            value,
+            source: ObservationSource::WorkerSample,
+            observed_at,
+            ttl_secs: ttl.num_seconds(),
+            status,
+            hash: String::new(),
+        }
+    }
+}
+
+/// How a seat is billed. Only plan-billed and local seats may be routed to;
+/// a seat billed per token through an API key is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BillingClass {
+    /// A subscription plan with a quota window.
+    Subscription,
+    /// A local model: no provider billing.
+    Local,
+    /// The adapter carries `api_key_env`: usage is billed per token.
+    ApiKey,
+}
+
+impl BillingClass {
+    /// Whether a seat of this class may be admitted.
+    #[must_use]
+    pub const fn is_admissible(self) -> bool {
+        matches!(self, Self::Subscription | Self::Local)
+    }
+}
+
+/// Thresholds for plan admission, per-mille.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanPolicy {
+    /// A window used at or above this share is exhausted.
+    pub ceiling_permille: u32,
+    /// A short window with less than this share remaining is below the reserve
+    /// floor and rejects the seat.
+    pub short_reserve_floor_permille: u32,
+}
+
+impl Default for PlanPolicy {
+    fn default() -> Self {
+        Self {
+            ceiling_permille: 1_000,
+            short_reserve_floor_permille: 50,
+        }
     }
 }
 
@@ -361,6 +485,29 @@ pub struct SorCandidate {
     /// External cost band (lower is cheaper). Compared relatively across
     /// candidates.
     pub cost: Observation<i64>,
+    /// Plan-quota reading (ADR-193). Absent for callers that carry none, in
+    /// which case ordering is exactly version 1's.
+    #[serde(default = "missing_plan")]
+    pub plan: Observation<PlanHeadroom>,
+    /// How the seat is billed; only [`BillingClass::is_admissible`] classes pass.
+    #[serde(default = "default_billing")]
+    pub billing: BillingClass,
+    /// Whether the seat belongs to the formula's declared seat set. `true` when
+    /// the formula declared none. `false` is a seat under the declared set.
+    #[serde(default = "default_true")]
+    pub in_declared_seat_set: bool,
+}
+
+fn missing_plan() -> Observation<PlanHeadroom> {
+    Observation::missing(ObservationSource::WorkerSample)
+}
+
+fn default_billing() -> BillingClass {
+    BillingClass::Subscription
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl SorCandidate {
@@ -396,6 +543,16 @@ pub enum RejectReason {
     BudgetExhausted,
     /// The seat does not meet the diversity requirement.
     DiversityRequirementUnmet,
+    /// A plan window is exhausted (`limit_reached`, at the ceiling, or the short
+    /// window below its reserve floor) and its reset has not passed.
+    PlanWindowExhausted,
+    /// Routing here would spend money: utilization above 1.0, or credits
+    /// attached to a plan at its limit.
+    WouldSpend,
+    /// The seat is not in the formula's declared seat set.
+    BelowClassFloor,
+    /// The seat's billing class is not admissible (an `api_key_env` adapter).
+    BillingClassNotAdmitted,
 }
 
 impl RejectReason {
@@ -411,6 +568,10 @@ impl RejectReason {
             Self::LocalHistoryUnavailableOnCritical => "local-history-unavailable-on-critical",
             Self::BudgetExhausted => "budget-exhausted",
             Self::DiversityRequirementUnmet => "diversity-requirement-unmet",
+            Self::PlanWindowExhausted => "plan-window-exhausted",
+            Self::WouldSpend => "would-spend",
+            Self::BelowClassFloor => "below-class-floor",
+            Self::BillingClassNotAdmitted => "billing-class-not-admitted",
         }
     }
 }
@@ -466,6 +627,27 @@ pub struct CandidateScore {
     pub stale_penalty: i64,
     /// The total (sum of the terms above).
     pub total: i64,
+    /// The plan observation as the receipt may keep it (ADR-193 D5): source,
+    /// status and ordinal ranks, never a raw plan quantity. Absent when the seat
+    /// carried no plan observation, so version-1 inputs serialise as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanScoreRecord>,
+}
+
+/// What a sealed receipt keeps of one plan observation. Ranks are dense and
+/// zero-based among the admitted seats of the call: they order the seats without
+/// revealing a used fraction, a reset instant or a window length.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanScoreRecord {
+    /// Provenance class of the observation.
+    pub source: ObservationSource,
+    /// Usability status at decision time.
+    pub status: ObservationStatus,
+    /// Rank on D4 key 1 (earlier long-window reset first); `None` when the
+    /// reading supports no positive claim.
+    pub urgency_rank: Option<u32>,
+    /// Rank on D4 key 2 (more long-window headroom first); `None` as above.
+    pub headroom_rank: Option<u32>,
 }
 
 /// Integer weights for the five scoring terms. Tunable and testable; the
@@ -482,6 +664,9 @@ pub struct ScoreWeights {
     pub cost: i64,
     /// Flat penalty per stale observation used.
     pub stale_penalty: i64,
+    /// Plan-quota admission thresholds (not a scoring weight: plan quantities
+    /// never enter the additive total).
+    pub plan: PlanPolicy,
 }
 
 impl Default for ScoreWeights {
@@ -492,6 +677,7 @@ impl Default for ScoreWeights {
             availability: 3,
             cost: 2,
             stale_penalty: 1_000,
+            plan: PlanPolicy::default(),
         }
     }
 }
@@ -610,7 +796,12 @@ pub enum SorRefusal {
 /// capacity, which is reported before the critical-only calibration/budget gates.
 /// The critical gates are the fail-closed heart: a critical subject may not route
 /// to a seat with missing/stale calibration or unknown local budget history.
-pub fn admit(candidate: &SorCandidate, request: &SorRequest) -> Result<(), RejectReason> {
+pub fn admit(
+    candidate: &SorCandidate,
+    request: &SorRequest,
+    policy: PlanPolicy,
+    now: DateTime<Utc>,
+) -> Result<(), RejectReason> {
     if !candidate.spawnable {
         return Err(RejectReason::NotSpawnable);
     }
@@ -623,6 +814,15 @@ pub fn admit(candidate: &SorCandidate, request: &SorRequest) -> Result<(), Rejec
     if !candidate.diversity_ok {
         return Err(RejectReason::DiversityRequirementUnmet);
     }
+    if !candidate.billing.is_admissible() {
+        return Err(RejectReason::BillingClassNotAdmitted);
+    }
+    if !candidate.in_declared_seat_set {
+        return Err(RejectReason::BelowClassFloor);
+    }
+    if let Some(reason) = plan_rejection(&candidate.plan, policy, now) {
+        return Err(reason);
+    }
 
     let critical = candidate_is_critical(request.criticality);
     if critical {
@@ -630,7 +830,7 @@ pub fn admit(candidate: &SorCandidate, request: &SorRequest) -> Result<(), Rejec
             ObservationStatus::Missing | ObservationStatus::HistoryUnavailable => {
                 return Err(RejectReason::MissingCalibrationOnCritical);
             }
-            ObservationStatus::Stale => {
+            ObservationStatus::Stale | ObservationStatus::Future => {
                 return Err(RejectReason::StaleCalibrationOnCritical);
             }
             ObservationStatus::Fresh => {}
@@ -654,6 +854,155 @@ pub fn admit(candidate: &SorCandidate, request: &SorRequest) -> Result<(), Rejec
     }
 
     Ok(())
+}
+
+/// Freshness of a plan observation against the decision instant. Re-derived
+/// rather than read from the stored `status`, so a reading classified at an
+/// earlier instant is never trusted as fresher than `now` shows.
+fn plan_status(obs: &Observation<PlanHeadroom>, now: DateTime<Utc>) -> ObservationStatus {
+    if obs.value.is_none() {
+        return ObservationStatus::Missing;
+    }
+    ObservationStatus::classify(obs.observed_at, Duration::seconds(obs.ttl_secs), now)
+}
+
+/// Whether a window's reading still binds. With a `resets_at` it binds until
+/// that instant, however old the reading is, because usage only rises within a
+/// window. Without one nothing says when it ends, so it binds only while fresh.
+fn window_binds(window: &PlanWindow, fresh: bool, now: DateTime<Utc>) -> bool {
+    window.resets_at.map_or(fresh, |at| at > now)
+}
+
+/// The typed rejection a plan reading earns, if any. Exhaustion claims stay
+/// valid until their reset (usage only goes up inside a window); nothing here
+/// depends on how old the reading is.
+fn plan_rejection(
+    obs: &Observation<PlanHeadroom>,
+    policy: PlanPolicy,
+    now: DateTime<Utc>,
+) -> Option<RejectReason> {
+    let plan = obs.value.as_ref()?;
+    let fresh = plan_status(obs, now) == ObservationStatus::Fresh;
+    let binding = |w: &Option<PlanWindow>| w.filter(|w| window_binds(w, fresh, now));
+    let long = binding(&plan.long);
+    let short = binding(&plan.short);
+
+    // `limit_reached` has no window of its own: it binds while any reported
+    // window still runs, or while fresh when no window carries a reset.
+    let reported = [plan.long, plan.short];
+    let limit_binds = if reported.iter().flatten().any(|w| w.resets_at.is_some()) {
+        long.is_some() || short.is_some()
+    } else {
+        fresh
+    };
+
+    let overage = [long, short]
+        .iter()
+        .flatten()
+        .any(|w| w.used_permille > 1_000);
+    let at_limit = (plan.limit_reached && limit_binds)
+        || [long, short]
+            .iter()
+            .flatten()
+            .any(|w| w.used_permille >= policy.ceiling_permille);
+
+    if overage || (plan.credits_present && at_limit) {
+        return Some(RejectReason::WouldSpend);
+    }
+    if at_limit {
+        return Some(RejectReason::PlanWindowExhausted);
+    }
+    if short.is_some_and(|w| w.headroom_permille() < i64::from(policy.short_reserve_floor_permille))
+    {
+        return Some(RejectReason::PlanWindowExhausted);
+    }
+    None
+}
+
+/// The usable long-window claim of a reading: `(resets_at, headroom_permille)`.
+/// A positive claim needs a capture within the bound, not in the future, and the
+/// window unchanged (still running, and the capture inside it). Anything else is
+/// absent and contributes nothing.
+fn usable_long_window(
+    obs: &Observation<PlanHeadroom>,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, i64)> {
+    if plan_status(obs, now) != ObservationStatus::Fresh {
+        return None;
+    }
+    let window = obs.value.as_ref()?.long?;
+    let resets_at = window.resets_at?;
+    let captured = obs.observed_at?;
+    let window_start = resets_at - Duration::seconds(window.window_secs);
+    if resets_at <= now || captured < window_start {
+        return None;
+    }
+    Some((resets_at, window.headroom_permille()))
+}
+
+/// Dense zero-based rank of `value` among `all` (distinct values below it).
+fn dense_rank<T: Ord>(all: &[T], value: &T) -> u32 {
+    let below: std::collections::BTreeSet<&T> = all.iter().filter(|v| *v < value).collect();
+    u32::try_from(below.len()).unwrap_or(u32::MAX)
+}
+
+/// The plan part of the ordering key of one seat: its usable long-window claim.
+type PlanClaim = Option<(DateTime<Utc>, i64)>;
+
+/// Compare two seats on D4 keys 1 and 2: the earlier usable reset first, a seat
+/// with no usable claim after every seat with one, then more headroom first.
+fn plan_order(first: PlanClaim, second: PlanClaim) -> std::cmp::Ordering {
+    let urgency = match (first, second) {
+        (Some((reset_1, _)), Some((reset_2, _))) => reset_1.cmp(&reset_2),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    let room = |claim: PlanClaim| claim.map_or(0, |(_, h)| h);
+    urgency.then(room(second).cmp(&room(first)))
+}
+
+/// Score every survivor and order it by the total lexicographic key (ADR-193
+/// D4): plan urgency, plan headroom, the version-1 additive total descending,
+/// then adapter and model ascending. Plan quantities never enter the additive
+/// total. With no plan observation the first two keys tie for every seat and the
+/// order is version 1's. The returned scores carry ordinal plan ranks only.
+fn order_survivors<'a>(
+    admissible: &[&'a SorCandidate],
+    weights: &ScoreWeights,
+    now: DateTime<Utc>,
+) -> Vec<(&'a SorCandidate, CandidateScore)> {
+    let mut ranked: Vec<(&SorCandidate, CandidateScore, PlanClaim)> = admissible
+        .iter()
+        .map(|c| {
+            (
+                *c,
+                score_candidate(c, weights),
+                usable_long_window(&c.plan, now),
+            )
+        })
+        .collect();
+    ranked.sort_by(|left, right| {
+        plan_order(left.2, right.2)
+            .then_with(|| right.1.total.cmp(&left.1.total))
+            .then_with(|| left.0.adapter.cmp(&right.0.adapter))
+            .then_with(|| left.0.model.cmp(&right.0.model))
+    });
+
+    // Ranks for the receipt: ordinal only, never the quantities behind them.
+    let resets: Vec<DateTime<Utc>> = ranked.iter().filter_map(|r| r.2.map(|c| c.0)).collect();
+    let negated_room: Vec<i64> = ranked.iter().filter_map(|r| r.2.map(|c| -c.1)).collect();
+    for (candidate, score, claim) in &mut ranked {
+        if candidate.plan.value.is_some() {
+            score.plan = Some(PlanScoreRecord {
+                source: candidate.plan.source,
+                status: plan_status(&candidate.plan, now),
+                urgency_rank: claim.map(|c| dense_rank(&resets, &c.0)),
+                headroom_rank: claim.map(|c| dense_rank(&negated_room, &-c.1)),
+            });
+        }
+    }
+    ranked.into_iter().map(|(c, s, _)| (c, s)).collect()
 }
 
 /// Whether a criticality level demands the fail-closed gates.
@@ -680,13 +1029,17 @@ pub fn score_candidate(candidate: &SorCandidate, weights: &ScoreWeights) -> Cand
     let cost_term = -candidate.cost.value.unwrap_or(0) * weights.cost;
 
     let mut stale_penalty = 0;
-    if candidate.availability.status == ObservationStatus::Stale {
+    // Not fresh (stale or future-dated) is penalised; a missing observation
+    // already contributes zero. Plan readings are never penalised here.
+    let penalised =
+        |s: ObservationStatus| matches!(s, ObservationStatus::Stale | ObservationStatus::Future);
+    if penalised(candidate.availability.status) {
         stale_penalty += weights.stale_penalty;
     }
-    if candidate.cost.status == ObservationStatus::Stale {
+    if penalised(candidate.cost.status) {
         stale_penalty += weights.stale_penalty;
     }
-    if candidate.calibration.status == ObservationStatus::Stale {
+    if penalised(candidate.calibration.status) {
         stale_penalty += weights.stale_penalty;
     }
 
@@ -701,6 +1054,7 @@ pub fn score_candidate(candidate: &SorCandidate, weights: &ScoreWeights) -> Cand
         cost_term,
         stale_penalty,
         total,
+        plan: None,
     }
 }
 
@@ -728,7 +1082,7 @@ pub fn select(
     let mut rejects = Vec::new();
     let mut admissible = Vec::new();
     for candidate in candidates {
-        match admit(candidate, request) {
+        match admit(candidate, request, weights.plan, now) {
             Ok(()) => admissible.push(candidate),
             Err(reason) => rejects.push(RejectRecord {
                 candidate: candidate.id(),
@@ -744,18 +1098,7 @@ pub fn select(
         });
     }
 
-    // Score every survivor, then order by the TOTAL tie-break:
-    // (score desc, adapter asc, model asc). A total order → deterministic winner.
-    let mut ranked: Vec<(&SorCandidate, CandidateScore)> = admissible
-        .iter()
-        .map(|c| (*c, score_candidate(c, weights)))
-        .collect();
-    ranked.sort_by(|(a, sa), (b, sb)| {
-        sb.total
-            .cmp(&sa.total)
-            .then_with(|| a.adapter.cmp(&b.adapter))
-            .then_with(|| a.model.cmp(&b.model))
-    });
+    let ranked = order_survivors(&admissible, weights, now);
 
     let winner = ranked[0].0;
     let chosen = ChosenIncarnation {
@@ -1332,7 +1675,10 @@ mod tests {
         let dec = pick(&[reset]);
         assert_eq!(dec.chosen.adapter, "aaa");
         // The expired window is not a positive claim either.
-        assert_eq!(dec.receipt.scores[0].plan.as_ref().unwrap().urgency_rank, None);
+        assert_eq!(
+            dec.receipt.scores[0].plan.as_ref().unwrap().urgency_rank,
+            None
+        );
     }
 
     #[test]
@@ -1473,7 +1819,10 @@ mod tests {
                 Duration::minutes(1),
             ),
         );
-        assert_eq!(only_reject(drained_short), RejectReason::PlanWindowExhausted);
+        assert_eq!(
+            only_reject(drained_short),
+            RejectReason::PlanWindowExhausted
+        );
     }
 
     #[test]
@@ -1504,7 +1853,10 @@ mod tests {
         let mut keyed = candidate("aaa", Some("model"));
         keyed.billing = BillingClass::ApiKey;
         keyed.calibration = fresh_calib(1_000);
-        assert_eq!(only_reject(keyed.clone()), RejectReason::BillingClassNotAdmitted);
+        assert_eq!(
+            only_reject(keyed.clone()),
+            RejectReason::BillingClassNotAdmitted
+        );
 
         let plain = candidate("zzz", Some("model"));
         assert_eq!(pick(&[keyed, plain]).chosen.adapter, "zzz");
@@ -1694,7 +2046,15 @@ mod tests {
         let dec = pick(&[soon.clone(), exhausted]);
         let wire = serde_json::to_string(&dec.receipt).unwrap();
 
-        let resets_at = soon.plan.value.as_ref().unwrap().long.as_ref().unwrap().resets_at;
+        let resets_at = soon
+            .plan
+            .value
+            .as_ref()
+            .unwrap()
+            .long
+            .as_ref()
+            .unwrap()
+            .resets_at;
         let resets_wire = serde_json::to_string(&resets_at).unwrap();
         for forbidden in [
             resets_wire.trim_matches('"'),
@@ -1716,7 +2076,10 @@ mod tests {
         assert_eq!(record.urgency_rank, Some(0));
         assert_eq!(record.headroom_rank, Some(0));
         assert_eq!(dec.receipt.rejects.len(), 1);
-        assert_eq!(dec.receipt.rejects[0].reason, RejectReason::PlanWindowExhausted);
+        assert_eq!(
+            dec.receipt.rejects[0].reason,
+            RejectReason::PlanWindowExhausted
+        );
         assert!(dec.receipt.verify_hash());
     }
 
@@ -1727,7 +2090,10 @@ mod tests {
             None,
             Duration::minutes(1),
         );
-        assert!(obs.hash.is_empty(), "a plain hash over a plan term is reversible");
+        assert!(
+            obs.hash.is_empty(),
+            "a plain hash over a plan term is reversible"
+        );
         assert_eq!(obs.source, ObservationSource::WorkerSample);
     }
 }
