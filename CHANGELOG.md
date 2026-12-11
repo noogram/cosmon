@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: State missing worker exit codes explicitly in adapter conformance run-exit diagnostics while retaining event JSON.
+
 - fix: Use valid molecule IDs in the run-exit diagnostics conformance test so its assertions can run.
 
 - fix: Complete committee SOR test candidates with neutral plan-quota fields to preserve v1 admission and ordering.

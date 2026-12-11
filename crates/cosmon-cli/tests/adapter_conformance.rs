@@ -541,7 +541,7 @@ fn check_turn(rig: &Rig, row: &Row, id: &str) {
     }
 }
 
-/// Keep all molecule event fields, including exit observations, in wire form.
+/// Keep molecule events in wire form and state missing worker exit codes explicitly.
 fn format_run_exit_diagnostics(
     id: &str,
     events: &[EventV2],
@@ -553,8 +553,14 @@ fn format_run_exit_diagnostics(
         .iter()
         .filter(|event| event.molecule_id().is_some_and(|m| m.as_str() == id))
         .map(|event| {
-            serde_json::to_string(event)
-                .unwrap_or_else(|error| format!("event serialization failed: {error}"))
+            let json = serde_json::to_string(event)
+                .unwrap_or_else(|error| format!("event serialization failed: {error}"));
+            match event {
+                EventV2::WorkerExited {
+                    exit_code, reason, ..
+                } => format!("worker_exited exit_code={exit_code:?} reason={reason} | {json}"),
+                _ => json,
+            }
         })
         .collect::<Vec<_>>();
     let events = if events.is_empty() {
@@ -612,9 +618,10 @@ fn run_exit_diagnostics_include_events_pane_hooks_and_exit_file(
     );
     for expected in [
         "\"type\":\"worker_exited\"",
-        "\"exit_code\":null",
+        "worker_exited exit_code=None reason=pane_died | {\"type\":\"worker_exited\"",
+        "worker_exited exit_code=Some(7) reason=pane_died | {\"type\":\"worker_exited\"",
         "\"exit_code\":7",
-        "\"type\":\"gate_completed\"",
+        "\n{\"type\":\"gate_completed\"",
         "\"exit_code\":0",
         "tmux list-panes:\nopencode 1 7\n",
         "tmux show-hooks -g:\npane-died[0] run-shell harvest-witness\n",
