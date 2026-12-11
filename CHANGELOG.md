@@ -19,6 +19,17 @@ this stage.
 
 ## [Unreleased]
 
+- fix: State missing worker exit codes explicitly in adapter conformance run-exit diagnostics while retaining event JSON.
+
+- fix: Use valid molecule IDs in the run-exit diagnostics conformance test so its assertions can run.
+
+- fix: Complete committee SOR test candidates with neutral plan-quota fields to preserve v1 admission and ordering.
+
+- Adapter conformance RunExit timeouts include molecule events and exit codes, private tmux pane state and hooks, and worker.exit contents.
+
+- feat: `sor` scores plan quota (`SCORE_VERSION = 2`, ADR-193): readings admit or reject a seat (`PlanWindowExhausted`, `WouldSpend`, `BelowClassFloor`, `BillingClassNotAdmitted`) and order admitted seats by earliest long-window reset, then headroom, with ordinal ranks only in the receipt; a future-dated observation is no longer `Fresh`.
+- fix: Claude plan hooks retain per-attempt samples and write private machine-wide samples keyed by the resolved account, using a machine-secret keyed digest.
+
 - fix: Handle the shared worker-gone wait error in MCP and cover exit attribution when another molecule has a later worker-exited event.
 - fix: `cs wait` returns when the awaited molecule's worker is gone instead of polling to `--timeout`. It exits 95 (distinct from 0 and 124) using the same liveness decision as the dead workers of `cs status`, post-tackle grace included, and prints the worker's exit code and reason or `unknown`; `--json` carries them in a typed `worker_gone` field.
 - Every external worker receives `COSMON_MOL_DIR` and `COSMON_PARENT_MOL_ID`; agy, dsh, opencode, and aider now carry the same molecule context as Claude and Codex, checked at the harness process boundary by the adapter conformance suite.

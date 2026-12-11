@@ -2,6 +2,16 @@
 
 # CLI and UI parity audit
 
+## Private plan hook
+
+The internal `cs plan-observation-hook ROOT WORKER [ACCOUNT_KEY]` pipe accepts
+an optional opaque account key and writes through to the machine plan store,
+while retaining the attempt sample and forwarding stdin unchanged. Launch
+composition passes a keyed digest only when it resolved a Claude config
+directory. Account identity, machine secrets and readings remain private.
+This pre-parser worker hook has no public Clap command, generated help or
+native UI control; no generated surface requires regeneration.
+
 ## Worker molecule environment
 
 `cs tackle` gives every external adapter worker `COSMON_MOL_DIR` and

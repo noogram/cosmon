@@ -103,3 +103,73 @@ fn reused_worker_name_starts_without_the_previous_reading() {
         .expect("load")
         .is_none());
 }
+
+#[test]
+fn account_keys_are_stable_machine_keyed_and_private() -> Result<(), Box<dyn std::error::Error>> {
+    use cosmon_state::plan_observation::AccountKey;
+    let home = tempfile::tempdir()?;
+    let other_home = tempfile::tempdir()?;
+    let key = AccountKey::for_claude_config(home.path(), "synthetic-config-a")?;
+    assert_eq!(
+        key,
+        AccountKey::for_claude_config(home.path(), "synthetic-config-a")?
+    );
+    assert_ne!(
+        key,
+        AccountKey::for_claude_config(home.path(), "synthetic-config-b")?
+    );
+    assert_ne!(
+        key,
+        AccountKey::for_claude_config(other_home.path(), "synthetic-config-a")?
+    );
+    assert_eq!(AccountKey::parse(key.as_str())?, key);
+    assert!(AccountKey::parse("../escape").is_err());
+    assert!(AccountKey::parse(&"A".repeat(64)).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = home.path().join("plan-observations");
+        assert_eq!(
+            std::fs::metadata(&root)?.permissions().mode() & 0o777,
+            0o700
+        );
+        for entry in std::fs::read_dir(root)? {
+            assert_eq!(entry?.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn machine_newest_capture_wins_within_each_account() -> Result<(), Box<dyn std::error::Error>> {
+    use cosmon_state::plan_observation::AccountKey;
+    let home = tempfile::tempdir()?;
+    let a = AccountKey::parse(&"a".repeat(64))?;
+    let b = AccountKey::parse(&"b".repeat(64))?;
+    let worker = WorkerId::new("account")?;
+    let now: chrono::DateTime<chrono::Utc> = "2026-01-01T00:00:00Z".parse()?;
+    let sample = |percent: u8, seconds: i64| {
+        claude_plan(
+            &format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{percent}}}}}}}"#),
+            PlanSource::ClaudeStatusLine,
+            now + chrono::Duration::seconds(seconds),
+        )
+    };
+    let store_a = FilePlanObservationStore::for_claude_account(home.path(), &a)?;
+    let store_b = FilePlanObservationStore::for_claude_account(home.path(), &b)?;
+    let latest = sample(23, 2);
+    store_a.save(&worker, &latest)?;
+    store_b.save(&worker, &sample(67, 3))?;
+    let reconstructed = FilePlanObservationStore::for_claude_account(home.path(), &a)?;
+    reconstructed.save(&worker, &sample(11, 1))?;
+    reconstructed.save(&worker, &sample(99, 2))?;
+    assert_eq!(
+        reconstructed.load(&worker, PlanSource::ClaudeStatusLine)?,
+        Some(latest)
+    );
+    assert_eq!(
+        store_b.load(&worker, PlanSource::ClaudeStatusLine)?,
+        Some(sample(67, 3))
+    );
+    Ok(())
+}

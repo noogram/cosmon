@@ -5863,16 +5863,28 @@ fn install_plan_observation_overlay(
     mol_state_dir: &Path,
     worker: &WorkerId,
     effective: Option<&serde_json::Value>,
+    config_dir: Option<&str>,
+    cosmon_home: Option<&Path>,
 ) -> std::io::Result<bool> {
     let binary = std::env::current_exe()?;
     let plan_root = mol_state_dir.join("plan-observations");
     let quote = cosmon_cli::tackle_env::shell_quote;
-    let collector = format!(
+    let mut collector = format!(
         "{} plan-observation-hook {} {}",
         quote(&binary.to_string_lossy()),
         quote(&plan_root.to_string_lossy()),
         quote(worker.as_str())
     );
+    if let (Some(config_dir), Some(home)) = (config_dir, cosmon_home) {
+        // Identity is derived only from the resolved launch carrier, never
+        // guessed from the default provider home. Failure keeps local sensing.
+        if let Ok(key) =
+            cosmon_state::plan_observation::AccountKey::for_claude_config(home, config_dir)
+        {
+            collector.push(' ');
+            collector.push_str(&quote(key.as_str()));
+        }
+    }
     let Ok(status) =
         cosmon_state::plan_observation::claude_statusline_overlay(effective, &collector)
     else {
@@ -6275,7 +6287,14 @@ fn spawn_claude_and_prompt(
         }
         let settings =
             resolved_status_line_settings(config_dir.as_deref(), worktree_path, harness_args);
-        match install_plan_observation_overlay(overlay, mol_state_dir, wid, settings.as_ref()) {
+        match install_plan_observation_overlay(
+            overlay,
+            mol_state_dir,
+            wid,
+            settings.as_ref(),
+            config_dir.as_deref(),
+            super::codex_update::operator_cosmon_home().ok().as_deref(),
+        ) {
             Ok(true) => {
                 tracing::info!(target: "cosmon::dispatch", phase = "plan.overlay", plan_overlay = "installed");
             }
@@ -17646,9 +17665,15 @@ prompt = "Custom fleet prompt."
         let mint = mint_briefing_receipt_overlay_in(&temp.path().join("receipts"), &worker, false);
         let overlay = mint.path().unwrap();
         let effective = resolved_status_line_settings(config.to_str(), &worktree, &[]);
-        assert!(
-            install_plan_observation_overlay(overlay, &mol, &worker, effective.as_ref()).unwrap()
-        );
+        assert!(install_plan_observation_overlay(
+            overlay,
+            &mol,
+            &worker,
+            effective.as_ref(),
+            None,
+            None
+        )
+        .unwrap());
         let value: serde_json::Value = serde_json::from_slice(&fs::read(overlay).unwrap()).unwrap();
         assert!(value["hooks"]["UserPromptSubmit"].is_array());
         assert_eq!(value["statusLine"]["padding"], 2);
@@ -17659,8 +17684,40 @@ prompt = "Custom fleet prompt."
         assert!(!command.contains("printf user"));
 
         let before = fs::read(overlay).unwrap();
-        assert!(!install_plan_observation_overlay(overlay, &mol, &worker, None).unwrap());
+        assert!(
+            !install_plan_observation_overlay(overlay, &mol, &worker, None, None, None).unwrap()
+        );
         assert_eq!(fs::read(overlay).unwrap(), before);
+        let machine_home = temp.path().join("machine-home");
+        // A missing resolved config must not create even the machine secret.
+        assert!(install_plan_observation_overlay(
+            overlay,
+            &mol,
+            &worker,
+            effective.as_ref(),
+            None,
+            Some(&machine_home),
+        )
+        .unwrap());
+        assert!(!machine_home.exists());
+        assert!(install_plan_observation_overlay(
+            overlay,
+            &mol,
+            &worker,
+            effective.as_ref(),
+            Some("synthetic-config"),
+            Some(&machine_home),
+        )
+        .unwrap());
+        let keyed: serde_json::Value = serde_json::from_slice(&fs::read(overlay).unwrap()).unwrap();
+        let keyed_command = keyed["statusLine"]["command"].as_str().unwrap();
+        let key = cosmon_state::plan_observation::AccountKey::for_claude_config(
+            &machine_home,
+            "synthetic-config",
+        )
+        .unwrap();
+        assert!(keyed_command.contains(key.as_str()));
+        assert!(!keyed_command.contains("synthetic-config"));
         assert!(resolved_status_line_settings(
             config.to_str(),
             &worktree,
