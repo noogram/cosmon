@@ -854,6 +854,9 @@ mod tests {
             calibration: fresh_calib(800),
             availability: fresh_avail(900),
             cost: fresh_cost(100),
+            plan: Observation::missing(ObservationSource::WorkerSample),
+            billing: BillingClass::Subscription,
+            in_declared_seat_set: true,
         }
     }
 
@@ -880,6 +883,7 @@ mod tests {
             availability: 3,
             cost: 2,
             stale_penalty: 1_000,
+            ..ScoreWeights::default()
         };
         let mut seat = candidate("claude", Some("claude-opus-4-8"));
         seat.calibration = fresh_calib(750);
@@ -925,6 +929,10 @@ mod tests {
             RejectReason::LocalHistoryUnavailableOnCritical,
             RejectReason::BudgetExhausted,
             RejectReason::DiversityRequirementUnmet,
+            RejectReason::PlanWindowExhausted,
+            RejectReason::WouldSpend,
+            RejectReason::BelowClassFloor,
+            RejectReason::BillingClassNotAdmitted,
         ] {
             let wire = serde_json::to_string(&reason).unwrap();
             assert_eq!(
@@ -950,11 +958,13 @@ mod tests {
             ObservationStatus::classify(None, ttl, now()),
             ObservationStatus::Missing
         );
-        // Future timestamp (clock skew) → fresh, not a negative-age panic.
+        // A future timestamp (clock skew, or a forged capture time) is never
+        // `Fresh`: it must not buy the full-weight treatment of a real reading.
         assert_eq!(
             ObservationStatus::classify(Some(now() + Duration::minutes(5)), ttl, now()),
-            ObservationStatus::Fresh
+            ObservationStatus::Future
         );
+        assert!(!ObservationStatus::Future.has_value());
     }
 
     #[test]
@@ -1184,5 +1194,540 @@ mod tests {
             .iter()
             .all(|s| s.version == SCORE_VERSION));
         assert_eq!(dec.receipt.score_version, SCORE_VERSION);
+    }
+
+    // ---- plan quota (ADR-193, plan 0089 C2) -------------------------------
+
+    fn window(used_permille: u32, resets_in: Duration, length: Duration) -> PlanWindow {
+        PlanWindow {
+            used_permille,
+            resets_at: Some(now() + resets_in),
+            window_secs: length.num_seconds(),
+        }
+    }
+
+    fn long_window(used_permille: u32, resets_in: Duration) -> PlanWindow {
+        window(used_permille, resets_in, Duration::days(7))
+    }
+
+    fn reading(
+        long: Option<PlanWindow>,
+        short: Option<PlanWindow>,
+        captured_ago: Duration,
+    ) -> Observation<PlanHeadroom> {
+        Observation::plan(
+            Some(PlanHeadroom {
+                limit_reached: false,
+                credits_present: false,
+                long,
+                short,
+            }),
+            Some(now() - captured_ago),
+            Duration::minutes(15),
+            now(),
+        )
+    }
+
+    fn with_plan(adapter: &str, plan: Observation<PlanHeadroom>) -> SorCandidate {
+        let mut seat = candidate(adapter, Some("model"));
+        seat.plan = plan;
+        seat
+    }
+
+    fn pick(seats: &[SorCandidate]) -> SorDecision {
+        select(
+            &request(CriticalityLevel::Routine),
+            seats,
+            &ScoreWeights::default(),
+            now(),
+        )
+        .expect("a decision")
+    }
+
+    fn only_reject(seat: SorCandidate) -> RejectReason {
+        match select(
+            &request(CriticalityLevel::Routine),
+            &[seat],
+            &ScoreWeights::default(),
+            now(),
+        ) {
+            Err(SorRefusal::NoAdmissibleCandidate { rejects, .. }) => rejects[0].reason,
+            other => panic!("expected a typed rejection, got {other:?}"),
+        }
+    }
+
+    /// A stale reading claiming 95 % headroom must not beat a fresh 55 % one.
+    /// Under the v1 additive stale penalty it could; the ordinal key cannot.
+    #[test]
+    fn a_stale_reading_never_beats_a_fresh_one() {
+        let stale_rich = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(50, Duration::hours(1))),
+                None,
+                Duration::hours(3),
+            ),
+        );
+        let fresh_poor = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(450, Duration::hours(4))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let dec = pick(&[stale_rich.clone(), fresh_poor.clone()]);
+        assert_eq!(dec.chosen.adapter, "zzz");
+
+        // Control: the same seat with a fresh capture does win, so the test
+        // discriminates on freshness and not on the adapter name.
+        let mut fresh_rich = stale_rich;
+        fresh_rich.plan = reading(
+            Some(long_window(50, Duration::hours(1))),
+            None,
+            Duration::minutes(1),
+        );
+        assert_eq!(pick(&[fresh_rich, fresh_poor]).chosen.adapter, "aaa");
+    }
+
+    #[test]
+    fn the_additive_stale_penalty_never_applies_to_a_plan_reading() {
+        let seat = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(50, Duration::hours(1))),
+                None,
+                Duration::hours(3),
+            ),
+        );
+        let dec = pick(&[seat]);
+        assert_eq!(dec.receipt.scores[0].stale_penalty, 0);
+    }
+
+    /// Usage only rises inside a window, so an exhausted reading stays a valid
+    /// rejection however old it is, until its `resets_at`.
+    #[test]
+    fn an_aged_reading_at_the_limit_still_rejects_before_resets_at() {
+        let aged = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(1_000, Duration::hours(2))),
+                None,
+                Duration::hours(30),
+            ),
+        );
+        assert_eq!(only_reject(aged), RejectReason::PlanWindowExhausted);
+    }
+
+    #[test]
+    fn an_exhausted_reading_stops_rejecting_once_its_window_has_reset() {
+        let reset = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(1_000, -Duration::minutes(1))),
+                None,
+                Duration::hours(30),
+            ),
+        );
+        let dec = pick(&[reset]);
+        assert_eq!(dec.chosen.adapter, "aaa");
+        // The expired window is not a positive claim either.
+        assert_eq!(dec.receipt.scores[0].plan.as_ref().unwrap().urgency_rank, None);
+    }
+
+    #[test]
+    fn an_exhausted_reading_without_resets_at_rejects_only_while_fresh() {
+        let exhausted = |captured_ago: Duration| {
+            let mut obs = reading(None, None, captured_ago);
+            if let Some(v) = obs.value.as_mut() {
+                v.limit_reached = true;
+            }
+            with_plan("aaa", obs)
+        };
+        assert_eq!(
+            only_reject(exhausted(Duration::minutes(1))),
+            RejectReason::PlanWindowExhausted
+        );
+        assert_eq!(pick(&[exhausted(Duration::hours(5))]).chosen.adapter, "aaa");
+    }
+
+    #[test]
+    fn a_future_dated_reading_is_not_fresh_and_carries_no_positive_claim() {
+        let future = reading(
+            Some(long_window(0, Duration::hours(1))),
+            None,
+            -Duration::minutes(10),
+        );
+        assert_eq!(future.status, ObservationStatus::Future);
+        let forged = with_plan("aaa", future);
+        let honest = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(900, Duration::hours(5))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let dec = pick(&[forged, honest]);
+        assert_eq!(dec.chosen.adapter, "zzz");
+    }
+
+    #[test]
+    fn a_future_dated_exhausted_reading_still_rejects() {
+        let mut obs = reading(
+            Some(long_window(1_000, Duration::hours(1))),
+            None,
+            -Duration::minutes(10),
+        );
+        assert_eq!(obs.status, ObservationStatus::Future);
+        if let Some(v) = obs.value.as_mut() {
+            v.limit_reached = true;
+        }
+        assert_eq!(
+            only_reject(with_plan("aaa", obs)),
+            RejectReason::PlanWindowExhausted
+        );
+    }
+
+    #[test]
+    fn a_reading_from_another_window_is_not_a_positive_claim() {
+        // Captured one minute ago, but the window that resets in an hour is
+        // only 60 s long: the reading belongs to an earlier window.
+        let other_window = with_plan(
+            "aaa",
+            reading(
+                Some(window(0, Duration::hours(1), Duration::seconds(60))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let honest = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(900, Duration::hours(5))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(pick(&[other_window, honest]).chosen.adapter, "zzz");
+    }
+
+    #[test]
+    fn limit_reached_with_credits_is_would_spend() {
+        let mut obs = reading(
+            Some(long_window(1_000, Duration::hours(2))),
+            None,
+            Duration::minutes(1),
+        );
+        if let Some(v) = obs.value.as_mut() {
+            v.limit_reached = true;
+            v.credits_present = true;
+        }
+        assert_eq!(only_reject(with_plan("aaa", obs)), RejectReason::WouldSpend);
+    }
+
+    #[test]
+    fn credits_are_never_headroom() {
+        // Credits present, window not at the limit: credits add nothing, the
+        // seat is ranked on its window alone and is not rejected.
+        let mut obs = reading(
+            Some(long_window(400, Duration::hours(2))),
+            None,
+            Duration::minutes(1),
+        );
+        if let Some(v) = obs.value.as_mut() {
+            v.credits_present = true;
+        }
+        let with_credits = with_plan("aaa", obs);
+        let without = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(300, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(pick(&[with_credits, without]).chosen.adapter, "zzz");
+    }
+
+    #[test]
+    fn utilization_above_one_is_would_spend() {
+        let overage = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(1_100, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(only_reject(overage), RejectReason::WouldSpend);
+    }
+
+    #[test]
+    fn a_short_window_below_the_reserve_floor_rejects() {
+        let drained_short = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(100, Duration::hours(2))),
+                Some(window(960, Duration::minutes(30), Duration::hours(5))),
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(only_reject(drained_short), RejectReason::PlanWindowExhausted);
+    }
+
+    #[test]
+    fn the_short_window_is_an_admission_gate_never_a_ranking_term() {
+        let roomy_short = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(500, Duration::hours(2))),
+                Some(window(0, Duration::minutes(30), Duration::hours(5))),
+                Duration::minutes(1),
+            ),
+        );
+        let tight_short = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(500, Duration::hours(2))),
+                Some(window(900, Duration::minutes(30), Duration::hours(5))),
+                Duration::minutes(1),
+            ),
+        );
+        // Same long window: the short window does not break the tie, so the
+        // v1 order (adapter ascending) decides.
+        assert_eq!(pick(&[roomy_short, tight_short]).chosen.adapter, "aaa");
+    }
+
+    #[test]
+    fn an_api_key_billed_seat_is_never_admitted() {
+        let mut keyed = candidate("aaa", Some("model"));
+        keyed.billing = BillingClass::ApiKey;
+        keyed.calibration = fresh_calib(1_000);
+        assert_eq!(only_reject(keyed.clone()), RejectReason::BillingClassNotAdmitted);
+
+        let plain = candidate("zzz", Some("model"));
+        assert_eq!(pick(&[keyed, plain]).chosen.adapter, "zzz");
+
+        let mut local = candidate("local", None);
+        local.billing = BillingClass::Local;
+        assert_eq!(pick(&[local]).chosen.adapter, "local");
+    }
+
+    #[test]
+    fn a_seat_outside_the_declared_set_is_below_class_floor() {
+        let mut outside = candidate("aaa", Some("model"));
+        outside.in_declared_seat_set = false;
+        assert_eq!(only_reject(outside.clone()), RejectReason::BelowClassFloor);
+        let declared = candidate("zzz", Some("model"));
+        assert_eq!(pick(&[outside, declared]).chosen.adapter, "zzz");
+    }
+
+    /// D4 key 1: the earlier observed long-window reset wins, even over more
+    /// headroom.
+    #[test]
+    fn the_earlier_reset_wins_over_more_headroom() {
+        let soon_but_fuller = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(600, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let later_but_emptier = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(100, Duration::hours(50))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let dec = pick(&[later_but_emptier, soon_but_fuller]);
+        assert_eq!(dec.chosen.adapter, "zzz");
+        let ranks: Vec<_> = dec
+            .receipt
+            .scores
+            .iter()
+            .map(|s| (s.candidate.clone(), s.plan.as_ref().unwrap().urgency_rank))
+            .collect();
+        assert_eq!(
+            ranks,
+            vec![
+                ("zzz/model".to_string(), Some(0)),
+                ("aaa/model".to_string(), Some(1))
+            ]
+        );
+    }
+
+    /// D4 key 2: equal resets fall to long-window headroom, descending.
+    #[test]
+    fn equal_resets_fall_to_headroom_then_to_the_v1_total() {
+        let emptier = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(700, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let fuller = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(200, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(pick(&[emptier, fuller.clone()]).chosen.adapter, "zzz");
+
+        // Equal resets and equal headroom: the v1 additive total decides.
+        let mut better_quality = with_plan("zzz", fuller.plan.clone());
+        better_quality.calibration = fresh_calib(950);
+        let twin = with_plan("aaa", fuller.plan.clone());
+        assert_eq!(pick(&[twin, better_quality]).chosen.adapter, "zzz");
+    }
+
+    #[test]
+    fn a_seat_without_a_usable_reading_sorts_after_every_seat_with_one() {
+        let usable_late = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(900, Duration::days(6))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let no_reading = candidate("aaa", Some("model"));
+        assert_eq!(pick(&[no_reading, usable_late]).chosen.adapter, "zzz");
+    }
+
+    /// Without any plan observation, keys 1 and 2 tie and the order is v1's.
+    #[test]
+    fn inputs_without_plan_observations_order_exactly_as_v1() {
+        let mut strong = candidate("zzz", Some("model"));
+        strong.calibration = fresh_calib(950);
+        let weak = candidate("aaa", Some("model"));
+        let dec = pick(&[weak.clone(), strong.clone()]);
+        assert_eq!(dec.chosen.adapter, "zzz", "quality still decides");
+        assert!(dec.receipt.scores.iter().all(|s| s.plan.is_none()));
+        assert_eq!(dec.receipt.score_version, 2);
+
+        let tie = pick(&[candidate("zzz", None), candidate("aaa", None)]);
+        assert_eq!(tie.chosen.adapter, "aaa", "adapter ascending breaks ties");
+    }
+
+    /// A receipt recorded under `SCORE_VERSION = 1` carries none of the v2
+    /// fields. It deserialises, verifies against its own seal, and
+    /// re-serialises to the same document, so replay re-emits it unchanged.
+    #[test]
+    fn a_recorded_v1_receipt_replays_unchanged() {
+        let mut doc = serde_json::json!({
+            "schema_version": 1,
+            "score_version": 1,
+            "subject": "task-1",
+            "revision": "rev-1",
+            "attempt": 1,
+            "supersedes": null,
+            "policy_digest": "policy:default",
+            "criticality": "routine",
+            "criticality_actors": ["operator"],
+            "decided_at": "2026-07-12T12:00:00Z",
+            "candidates_considered": ["claude/claude-opus-4-8"],
+            "rejects": [],
+            "scores": [{
+                "candidate": "claude/claude-opus-4-8",
+                "version": 1,
+                "quality_term": 8000,
+                "headroom_term": 50,
+                "availability_term": 2700,
+                "cost_term": -200,
+                "stale_penalty": 0,
+                "total": 10550
+            }],
+            "chosen": {
+                "adapter": "claude",
+                "model": "claude-opus-4-8",
+                "effort": null
+            },
+            "receipt_hash": ""
+        });
+        doc["receipt_hash"] = serde_json::Value::String(hash_canonical(&doc));
+
+        let receipt: RoutingReceipt = serde_json::from_value(doc.clone()).unwrap();
+        assert!(receipt.verify_hash(), "the v1 seal still verifies");
+        assert_eq!(receipt.score_version, 1);
+        assert_eq!(serde_json::to_value(&receipt).unwrap(), doc);
+    }
+
+    #[test]
+    fn a_recorded_v1_candidate_deserialises_with_neutral_plan_fields() {
+        let seat = candidate("claude", Some("claude-opus-4-8"));
+        let mut doc = serde_json::to_value(&seat).unwrap();
+        for key in ["plan", "billing", "in_declared_seat_set"] {
+            doc.as_object_mut().unwrap().remove(key);
+        }
+        let back: SorCandidate = serde_json::from_value(doc).unwrap();
+        assert_eq!(back, seat);
+    }
+
+    /// D5: the sealed receipt keeps source, status, ranks and the rejection,
+    /// never a raw plan quantity.
+    #[test]
+    fn the_receipt_holds_ranks_and_no_raw_plan_term() {
+        let soon = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(437, Duration::minutes(137))),
+                Some(window(311, Duration::minutes(41), Duration::hours(5))),
+                Duration::minutes(1),
+            ),
+        );
+        let exhausted = with_plan(
+            "bbb",
+            reading(
+                Some(long_window(1_000, Duration::hours(9))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let dec = pick(&[soon.clone(), exhausted]);
+        let wire = serde_json::to_string(&dec.receipt).unwrap();
+
+        let resets_at = soon.plan.value.as_ref().unwrap().long.as_ref().unwrap().resets_at;
+        let resets_wire = serde_json::to_string(&resets_at).unwrap();
+        for forbidden in [
+            resets_wire.trim_matches('"'),
+            "used_permille",
+            "window_secs",
+            "resets_at",
+            "credits_present",
+            "limit_reached",
+        ] {
+            assert!(
+                !wire.contains(forbidden),
+                "receipt leaks `{forbidden}`: {wire}"
+            );
+        }
+
+        let record = dec.receipt.scores[0].plan.as_ref().unwrap();
+        assert_eq!(record.source, ObservationSource::WorkerSample);
+        assert_eq!(record.status, ObservationStatus::Fresh);
+        assert_eq!(record.urgency_rank, Some(0));
+        assert_eq!(record.headroom_rank, Some(0));
+        assert_eq!(dec.receipt.rejects.len(), 1);
+        assert_eq!(dec.receipt.rejects[0].reason, RejectReason::PlanWindowExhausted);
+        assert!(dec.receipt.verify_hash());
+    }
+
+    #[test]
+    fn a_plan_observation_carries_no_plain_digest() {
+        let obs = reading(
+            Some(long_window(437, Duration::hours(2))),
+            None,
+            Duration::minutes(1),
+        );
+        assert!(obs.hash.is_empty(), "a plain hash over a plan term is reversible");
+        assert_eq!(obs.source, ObservationSource::WorkerSample);
     }
 }
