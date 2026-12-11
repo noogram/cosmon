@@ -533,11 +533,41 @@ fn check_turn(rig: &Rig, row: &Row, id: &str) {
                 wait_for(|| rig.events().iter().any(|e| matches!(e,
                     EventV2::WorkerExited { molecule_id, exit_code: Some(0), .. }
                         if molecule_id.as_str() == id))),
-                "{}: worker_exited with status 0 after the run",
-                row.adapter
+                "{}: worker_exited with status 0 after the run\n{}",
+                row.adapter,
+                rig.run_exit_diagnostics(id)
             );
         }
     }
+}
+
+/// Keep all molecule event fields, including exit observations, in wire form.
+fn format_run_exit_diagnostics(
+    id: &str,
+    events: &[EventV2],
+    panes: &str,
+    hooks: &str,
+    worker_exit: &str,
+) -> String {
+    let events = events
+        .iter()
+        .filter(|event| event.molecule_id().is_some_and(|m| m.as_str() == id))
+        .map(|event| {
+            serde_json::to_string(event)
+                .unwrap_or_else(|error| format!("event serialization failed: {error}"))
+        })
+        .collect::<Vec<_>>();
+    let events = if events.is_empty() {
+        "(none)".to_owned()
+    } else {
+        events.join("\n")
+    };
+    format!(
+        "events:\n{events}\ntmux list-panes:\n{}\ntmux show-hooks -g:\n{}\nworker.exit:\n{}",
+        panes.trim(),
+        hooks.trim(),
+        worker_exit.trim(),
+    )
 }
 
 /// Fabricated observations exercise the timeout message without waiting 90 seconds.
@@ -604,8 +634,14 @@ fn run_exit_diagnostics_preserve_unavailable_observations() {
     );
     assert!(message.contains("events:\n(none)\n"), "{message}");
     assert!(message.contains("tmux failed: no server running"), "{message}");
-    assert!(message.contains("tmux unavailable: executable missing"), "{message}");
-    assert!(message.contains("worker.exit:\nunavailable: file not found"), "{message}");
+    assert!(
+        message.contains("tmux unavailable: executable missing"),
+        "{message}"
+    );
+    assert!(
+        message.contains("worker.exit:\nunavailable: file not found"),
+        "{message}"
+    );
 }
 
 fn check_steer(rig: &Rig, row: &Row, id: &str) {
@@ -921,6 +957,52 @@ impl Rig {
             .into_iter()
             .map(|env| env.event)
             .collect()
+    }
+
+    /// Read diagnostics only after the RunExit assertion's wait has failed.
+    fn run_exit_diagnostics(&self, id: &str) -> String {
+        use cosmon_core::id::MoleculeId;
+
+        let worker_exit = match MoleculeId::new(id) {
+            Ok(id) => {
+                let store = cosmon_filestore::FileStore::new(self.state_dir());
+                match fs::read_to_string(store.molecule_dir(&id).join("worker.exit")) {
+                    Ok(body) => body,
+                    Err(error) => format!("unavailable: {error}"),
+                }
+            }
+            Err(error) => format!("invalid molecule id: {error}"),
+        };
+        format_run_exit_diagnostics(
+            id,
+            &self.events(),
+            &self.tmux_diagnostic(&[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name} #{pane_dead} #{pane_dead_status}",
+            ]),
+            &self.tmux_diagnostic(&["show-hooks", "-g"]),
+            &worker_exit,
+        )
+    }
+
+    /// Use the same private server and environment as the worker under test.
+    fn tmux_diagnostic(&self, args: &[&str]) -> String {
+        match self
+            .command("tmux")
+            .args(["-L", &self.socket])
+            .args(args)
+            .output()
+        {
+            Ok(output) => format!(
+                "{}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ),
+            Err(error) => format!("tmux unavailable: {error}"),
+        }
     }
 
     fn state_dir(&self) -> PathBuf {

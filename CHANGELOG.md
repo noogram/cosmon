@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- Adapter conformance RunExit timeouts include molecule events and exit codes, private tmux pane state and hooks, and worker.exit contents.
+
 - feat: `sor` scores plan quota (`SCORE_VERSION = 2`, ADR-193): readings admit or reject a seat (`PlanWindowExhausted`, `WouldSpend`, `BelowClassFloor`, `BillingClassNotAdmitted`) and order admitted seats by earliest long-window reset, then headroom, with ordinal ranks only in the receipt; a future-dated observation is no longer `Fresh`.
 - fix: Claude plan hooks retain per-attempt samples and write private machine-wide samples keyed by the resolved account, using a machine-secret keyed digest.
 
