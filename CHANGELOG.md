@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Use valid molecule IDs in the run-exit diagnostics conformance test so its assertions can run.
+
 - fix: Complete committee SOR test candidates with neutral plan-quota fields to preserve v1 admission and ordering.
 
 - Adapter conformance RunExit timeouts include molecule events and exit codes, private tmux pane state and hooks, and worker.exit contents.

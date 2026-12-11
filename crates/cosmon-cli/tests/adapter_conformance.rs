@@ -570,13 +570,16 @@ fn format_run_exit_diagnostics(
     )
 }
 
+const DIAGNOSTICS_MOLECULE_ID: &str = "witness-diagnostics-20261211-ab12";
+const OTHER_MOLECULE_ID: &str = "witness-other-20261211-cd34";
+
 /// Fabricated observations exercise the timeout message without waiting 90 seconds.
 #[test]
 fn run_exit_diagnostics_include_events_pane_hooks_and_exit_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use cosmon_core::id::MoleculeId;
 
-    let id = MoleculeId::new("witness-diagnostics")?;
+    let id = MoleculeId::new(DIAGNOSTICS_MOLECULE_ID)?;
     let events = vec![
         EventV2::WorkerExited {
             molecule_id: id.clone(),
@@ -595,13 +598,13 @@ fn run_exit_diagnostics_include_events_pane_hooks_and_exit_file(
             duration_ms: 1,
         },
         EventV2::WorkerExited {
-            molecule_id: MoleculeId::new("witness-other")?,
+            molecule_id: MoleculeId::new(OTHER_MOLECULE_ID)?,
             exit_code: Some(0),
             reason: "unrelated".to_owned(),
         },
     ];
     let message = format_run_exit_diagnostics(
-        "witness-diagnostics",
+        DIAGNOSTICS_MOLECULE_ID,
         &events,
         "  opencode 1 7\n",
         "  pane-died[0] run-shell harvest-witness\n",
@@ -619,14 +622,14 @@ fn run_exit_diagnostics_include_events_pane_hooks_and_exit_file(
     ] {
         assert!(message.contains(expected), "missing {expected:?}: {message}");
     }
-    assert!(!message.contains("witness-other"), "{message}");
+    assert!(!message.contains(OTHER_MOLECULE_ID), "{message}");
     Ok(())
 }
 
 #[test]
 fn run_exit_diagnostics_preserve_unavailable_observations() {
     let message = format_run_exit_diagnostics(
-        "witness-diagnostics",
+        DIAGNOSTICS_MOLECULE_ID,
         &[],
         "tmux failed: no server running",
         "tmux unavailable: executable missing",
