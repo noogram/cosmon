@@ -540,6 +540,74 @@ fn check_turn(rig: &Rig, row: &Row, id: &str) {
     }
 }
 
+/// Fabricated observations exercise the timeout message without waiting 90 seconds.
+#[test]
+fn run_exit_diagnostics_include_events_pane_hooks_and_exit_file(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use cosmon_core::id::MoleculeId;
+
+    let id = MoleculeId::new("witness-diagnostics")?;
+    let events = vec![
+        EventV2::WorkerExited {
+            molecule_id: id.clone(),
+            exit_code: None,
+            reason: "pane_died".to_owned(),
+        },
+        EventV2::WorkerExited {
+            molecule_id: id.clone(),
+            exit_code: Some(7),
+            reason: "pane_died".to_owned(),
+        },
+        EventV2::GateCompleted {
+            molecule_id: id,
+            step_id: "observe".to_owned(),
+            exit_code: 0,
+            duration_ms: 1,
+        },
+        EventV2::WorkerExited {
+            molecule_id: MoleculeId::new("witness-other")?,
+            exit_code: Some(0),
+            reason: "unrelated".to_owned(),
+        },
+    ];
+    let message = format_run_exit_diagnostics(
+        "witness-diagnostics",
+        &events,
+        "  opencode 1 7\n",
+        "  pane-died[0] run-shell harvest-witness\n",
+        "7\n",
+    );
+    for expected in [
+        "\"type\":\"worker_exited\"",
+        "\"exit_code\":null",
+        "\"exit_code\":7",
+        "\"type\":\"gate_completed\"",
+        "\"exit_code\":0",
+        "tmux list-panes:\nopencode 1 7\n",
+        "tmux show-hooks -g:\npane-died[0] run-shell harvest-witness\n",
+        "worker.exit:\n7",
+    ] {
+        assert!(message.contains(expected), "missing {expected:?}: {message}");
+    }
+    assert!(!message.contains("witness-other"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn run_exit_diagnostics_preserve_unavailable_observations() {
+    let message = format_run_exit_diagnostics(
+        "witness-diagnostics",
+        &[],
+        "tmux failed: no server running",
+        "tmux unavailable: executable missing",
+        "unavailable: file not found",
+    );
+    assert!(message.contains("events:\n(none)\n"), "{message}");
+    assert!(message.contains("tmux failed: no server running"), "{message}");
+    assert!(message.contains("tmux unavailable: executable missing"), "{message}");
+    assert!(message.contains("worker.exit:\nunavailable: file not found"), "{message}");
+}
+
 fn check_steer(rig: &Rig, row: &Row, id: &str) {
     if let Steer::Absent(_) = row.steer {
         return;
