@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Claude plan hooks retain per-attempt samples and write private machine-wide samples keyed by the resolved account, using a machine-secret keyed digest.
+
 - fix: Handle the shared worker-gone wait error in MCP and cover exit attribution when another molecule has a later worker-exited event.
 - fix: `cs wait` returns when the awaited molecule's worker is gone instead of polling to `--timeout`. It exits 95 (distinct from 0 and 124) using the same liveness decision as the dead workers of `cs status`, post-tackle grace included, and prints the worker's exit code and reason or `unknown`; `--json` carries them in a typed `worker_gone` field.
 - Every external worker receives `COSMON_MOL_DIR` and `COSMON_PARENT_MOL_ID`; agy, dsh, opencode, and aider now carry the same molecule context as Claude and Codex, checked at the harness process boundary by the adapter conformance suite.

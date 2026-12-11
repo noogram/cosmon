@@ -8,10 +8,10 @@ use cosmon_core::{
     id::WorkerId,
     plan_observation::{claude_plan, PlanObservationStore, PlanSource},
 };
-use cosmon_state::plan_observation::FilePlanObservationStore;
+use cosmon_state::plan_observation::{AccountKey, FilePlanObservationStore};
 use std::io::{self, Read, Write};
 
-/// Intercept `cs plan-observation-hook ROOT WORKER` before CLI initialization.
+/// Intercept `cs plan-observation-hook ROOT WORKER [ACCOUNT_KEY]` before CLI initialization.
 ///
 /// The caller must exit with the returned code. Persistence failure cannot
 /// break an existing status line: its complete input is still passed through.
@@ -26,6 +26,7 @@ pub fn intercept() -> Option<i32> {
     let worker = args
         .next()
         .and_then(|s| s.to_str().and_then(|s| WorkerId::new(s).ok()));
+    let account = args.next();
     let extra = args.next().is_some();
     let input = io::stdin();
     let mut output = io::stdout().lock();
@@ -45,6 +46,23 @@ pub fn intercept() -> Option<i32> {
         if let (Some(root), Some(worker), Ok(raw)) = (root, worker, std::str::from_utf8(&bytes)) {
             let sample = claude_plan(raw, PlanSource::ClaudeStatusLine, chrono::Utc::now());
             let _ = FilePlanObservationStore::new(root.into()).save(&worker, &sample);
+            if let (Some(key), Some(home)) = (
+                account
+                    .as_deref()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| AccountKey::parse(s).ok()),
+                std::env::var_os("HOME"),
+            ) {
+                if let (Ok(store), Ok(account_worker)) = (
+                    FilePlanObservationStore::for_claude_account(
+                        &std::path::PathBuf::from(home).join(".cosmon"),
+                        &key,
+                    ),
+                    WorkerId::new("account"),
+                ) {
+                    let _ = store.save(&account_worker, &sample);
+                }
+            }
         }
     }
     let _ = output.write_all(&bytes);
