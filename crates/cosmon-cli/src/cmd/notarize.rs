@@ -516,7 +516,13 @@ mod tests {
             let (_, mut seal) = sample_seal();
             seal.commitment.operator_pubkey.bytes_hex = format!("abcdefghijk{character}suffix");
             assert!(verify_seal(&seal).is_err());
-            emit_verify(&ctx, Path::new("mint.json"), Some(&seal), "fail", "invalid key");
+            emit_verify(
+                &ctx,
+                Path::new("mint.json"),
+                Some(&seal),
+                "fail",
+                "invalid key",
+            );
         }
     }
 
