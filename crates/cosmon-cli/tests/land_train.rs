@@ -1998,8 +1998,9 @@ paths = ['docs/']"#,
 
 #[test]
 fn freshness_refuses_ignored_additions_and_deletions_outside_paths() {
+    // A literal a.txt in config would pin it as a delegated shell target.
     let t = happy_train(Fixture::new(
-        "[land_train]\nregenerate = ['mkdir .worktrees && touch .worktrees/new && rm a.txt']\npaths = ['docs/']", true));
+        "[land_train]\nregenerate = ['mkdir .worktrees && touch .worktrees/new && rm a*.txt']\npaths = ['docs/']", true));
     grant_train_trust(&t.fx);
     let out = check_without_trace(&t);
     for needle in ["outside", ".worktrees/new", "a.txt"] {
