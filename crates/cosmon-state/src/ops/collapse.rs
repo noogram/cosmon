@@ -74,6 +74,9 @@ pub enum CollapseError {
     /// cannot be collapsed.
     #[error("molecule {0} is completed — cannot collapse a completed molecule")]
     AlreadyCompleted(MoleculeId),
+    /// The target changed after admission. The key remains reserved.
+    #[error("molecule {0} changed after collapse admission; key reserved but not applied")]
+    RevisionConflict(MoleculeId),
     /// The state store could not be read or written.
     #[error("state store unavailable: {0}")]
     StoreUnavailable(String),
@@ -83,6 +86,7 @@ impl CollapseError {
     fn from_cosmon(id: &MoleculeId, err: CosmonError) -> Self {
         match err {
             CosmonError::MoleculeNotFound(_) => Self::MoleculeNotFound(id.clone()),
+            CosmonError::RevisionConflict(target) => Self::RevisionConflict(target),
             other => Self::StoreUnavailable(other.to_string()),
         }
     }
@@ -95,6 +99,7 @@ impl OpsError for CollapseError {
             Self::InvalidCause(_) => "invalid-cause",
             Self::MismatchedAccountKind(_) => "mismatched-account-kind",
             Self::AlreadyCompleted(_) => "already-completed",
+            Self::RevisionConflict(_) => "revision-conflict",
             Self::StoreUnavailable(_) => "store-unavailable",
         }
     }
@@ -103,7 +108,7 @@ impl OpsError for CollapseError {
         match self {
             Self::MoleculeNotFound(_) => 404,
             Self::InvalidCause(_) | Self::MismatchedAccountKind(_) => 400,
-            Self::AlreadyCompleted(_) => 409,
+            Self::AlreadyCompleted(_) | Self::RevisionConflict(_) => 409,
             Self::StoreUnavailable(_) => 503,
         }
     }
@@ -722,9 +727,10 @@ fn keyed(
                 };
                 let updated =
                     collapsed_record(mol.clone(), request, cause, Some(receipt.clone()), now);
-                // The commit point.
+                // Fleet writers can change the target despite the dispatch lock.
+                // Compare under the writer lock through the synced rename.
                 store
-                    .save_molecule_durable(&updated.id.clone(), &updated)
+                    .save_molecule_durable_if_revision(id, &updated, &revision)
                     .map_err(store_err)?;
                 hook(CollapseStage::StateSaved).map_err(store_err)?;
                 store

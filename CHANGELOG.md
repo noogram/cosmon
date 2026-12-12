@@ -19,6 +19,10 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Keep gate and native failure tails within 500 bytes on UTF-8 character boundaries; render malformed Unicode patrol subjects and notarization keys without panicking.
+
+- fix: Keyed collapse now reports a conflict and preserves concurrent link updates when the target changes after reservation.
+
 - fix: bump serde_json to 1.0.157 to clear RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (cargo audit and cargo deny red on main).
 
 - fix: State missing worker exit codes explicitly in adapter conformance run-exit diagnostics while retaining event JSON.

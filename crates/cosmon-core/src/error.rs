@@ -89,6 +89,10 @@ pub enum CosmonError {
         reason: String,
     },
 
+    /// A conditional save found a different revision under the writer lock.
+    #[error("molecule {0} changed before conditional save")]
+    RevisionConflict(MoleculeId),
+
     /// The state store backend encountered an error.
     #[error("state store error: {reason}")]
     StateStore {
