@@ -84,10 +84,70 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Keep the final `max_bytes` bytes for diagnostics without adding a marker.
+pub fn tail_bytes(s: &str, max_bytes: usize) -> &str {
+    &s[s.len().saturating_sub(max_bytes)..]
+}
+
+/// Keep the first `max_bytes` bytes for compact diagnostic identifiers.
+pub fn prefix_bytes(s: &str, max_bytes: usize) -> &str {
+    &s[..s.len().min(max_bytes)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn diagnostic_tail_keeps_last_characters_within_byte_budget() {
+        let ending = "a".repeat(499);
+        for leading in ["é", "👻"] {
+            let input = format!("{leading}{ending}");
+            assert_eq!(tail_bytes(&input, 500), ending);
+        }
+        assert_eq!(tail_bytes(&"x".repeat(501), 500), "x".repeat(500));
+        assert_eq!(tail_bytes("short error", 500), "short error");
+        assert_eq!(tail_bytes("", 500), "");
+    }
+
+    #[test]
+    fn diagnostic_slices_respect_every_byte_budget() {
+        let input = "aé序👻z";
+        for budget in 0..=input.len() + 1 {
+            let tail = tail_bytes(input, budget);
+            let prefix = prefix_bytes(input, budget);
+            assert!(tail.len() <= budget);
+            assert!(prefix.len() <= budget);
+            assert!(input.ends_with(tail));
+            assert!(input.starts_with(prefix));
+            // Maximality: no additional whole character fits in the budget.
+            assert!(
+                input
+                    .chars()
+                    .rev()
+                    .take(tail.chars().count() + 1)
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+                    > budget
+                    || tail == input
+            );
+            assert!(
+                input
+                    .chars()
+                    .take(prefix.chars().count() + 1)
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+                    > budget
+                    || prefix == input
+            );
+        }
+        assert_eq!(tail_bytes(input, usize::MAX), input);
+        assert_eq!(prefix_bytes(input, usize::MAX), input);
+        assert_eq!(tail_bytes("é", 1), "");
+        assert_eq!(prefix_bytes("👻", 3), "");
+        assert_eq!(prefix_bytes("ascii identifier", 12), "ascii identi");
+    }
 
     /// The strings that used to panic, plus the wide characters the width
     /// unit exists for. `é` is 2 bytes / 1 column, `序` is 3 bytes / 2
