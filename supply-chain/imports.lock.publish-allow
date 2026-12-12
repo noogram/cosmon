@@ -19,4 +19,4 @@ To restate it after a legitimate refresh:
 
     git hash-object -- supply-chain/imports.lock
 
-publish-allow-blob: 839bf1af027f7efb252c6d6dbb364a229294331e
+publish-allow-blob: c3058c27dbbe83f485db56854c16bfe1c30e4924
