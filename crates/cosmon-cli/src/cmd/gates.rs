@@ -551,3 +551,28 @@ fn exit_code(status: ExitStatus) -> i32 {
     }
     status.code().unwrap_or(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formula_gate_timeout_accepts_term_exit_of_group_leader() -> Result<()> {
+        let work_dir = tempfile::tempdir()?;
+        // Reap the sleep on TERM, leaving only the exited, unreaped shell in
+        // the group when the supervisor escalates to KILL after its grace.
+        let (output, timed_out) = run_formula_gate(
+            "trap 'wait; exit 0' TERM; sleep 30 & wait",
+            work_dir.path(),
+            1,
+        )?;
+
+        assert!(timed_out, "the gate must retain its timeout verdict");
+        assert!(
+            output.status.success(),
+            "the group leader should exit cleanly on TERM: {:?}",
+            output.status
+        );
+        Ok(())
+    }
+}
