@@ -1852,18 +1852,21 @@ fn grant_train_trust(fx: &Fixture) {
     assert!(grant.status.success(), "{}", combined(&grant));
 }
 
-fn generated_train(fresh: bool) -> Train {
+fn generated_train(fresh: bool, build: &str) -> Train {
     let fx = Fixture::new(
         "[land_train]\nregenerate = ['sh generate.sh']\npaths = ['docs/gen/']\n",
         true,
     );
     let repo = &fx.repo;
+    let ignore = repo.join(".gitignore");
+    let rules = fs::read_to_string(&ignore).unwrap();
+    fs::write(ignore, format!("{rules}target/\n")).unwrap();
     fs::write(
         repo.join("generate.sh"),
-        "cat inputs/*.txt > docs/gen/index.txt\n",
+        format!("set -e\n{build}\ncat inputs/*.txt > docs/gen/index.txt\n"),
     )
     .unwrap();
-    git_ok(repo, &["add", "generate.sh"]);
+    git_ok(repo, &["add", "generate.sh", ".gitignore"]);
     git_ok(repo, &["commit", "-qm", "generator"]);
     let base = rev(repo, "main");
     let a = fx.completed_molecule("member a");
@@ -1926,7 +1929,7 @@ fn check_without_trace(t: &Train) -> Output {
 
 #[test]
 fn freshness_stale_merge_refuses_check_and_landing() {
-    let t = generated_train(false);
+    let t = generated_train(false, "");
     for out in [check_without_trace(&t), t.land()] {
         t.assert_refused_naming(&out, "docs/gen/index.txt", &t.base);
         assert!(
@@ -1938,8 +1941,8 @@ fn freshness_stale_merge_refuses_check_and_landing() {
 }
 
 #[test]
-fn freshness_regenerated_merge_checks_cleanly_and_lands() {
-    let t = generated_train(true);
+fn freshness_ignored_target_with_fresh_output_checks_and_lands() {
+    let t = generated_train(true, "mkdir -p target && echo built > target/build.log");
     let out = check_without_trace(&t);
     assert!(out.status.success(), "{}", combined(&out));
     let out = t.land();
@@ -1997,13 +2000,37 @@ paths = ['docs/']"#,
 }
 
 #[test]
-fn freshness_refuses_ignored_additions_and_deletions_outside_paths() {
+fn freshness_refuses_deletions_and_nonignored_additions_outside_paths() {
     // A literal a.txt in config would pin it as a delegated shell target.
     let t = happy_train(Fixture::new(
-        "[land_train]\nregenerate = ['mkdir .worktrees && touch .worktrees/new && rm a*.txt']\npaths = ['docs/']", true));
+        r#"[land_train]
+regenerate = ['mkdir .worktrees && touch .worktrees/new unexpected.txt && rm a*.txt']
+paths = ['docs/']"#,
+        true,
+    ));
     grant_train_trust(&t.fx);
     let out = check_without_trace(&t);
-    for needle in ["outside", ".worktrees/new", "a.txt"] {
+    for needle in ["outside", "unexpected.txt", "a.txt"] {
         t.assert_refused_naming(&out, needle, &t.base);
     }
+    assert!(
+        !combined(&out).contains(".worktrees/new"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn freshness_ignored_addition_inside_paths_is_stale() {
+    // The fixture ignores the entire .worktrees directory.
+    let t = happy_train(Fixture::new(
+        r#"[land_train]
+regenerate = ['mkdir -p .worktrees/gen && touch .worktrees/gen/new']
+paths = ['.worktrees/gen/']"#,
+        true,
+    ));
+    grant_train_trust(&t.fx);
+    let out = check_without_trace(&t);
+    t.assert_refused_naming(&out, "stale generated files", &t.base);
+    t.assert_refused_naming(&out, ".worktrees/gen/new", &t.base);
 }
