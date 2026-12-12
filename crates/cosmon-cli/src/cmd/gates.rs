@@ -23,11 +23,11 @@
 
 use std::fs::{self, File};
 use std::future::pending;
-use std::io::{self, Seek as _, Write};
+use std::io::{self, Read as _, Seek as _, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
@@ -193,7 +193,15 @@ fn run_slot(
         .build()
         .context("cannot start gate supervisor")?;
     let timeout = a.timeout.map(Duration::from_secs);
-    let result = runtime.block_on(supervise(command, program, timeout, observation));
+    let result = runtime
+        .block_on(supervise(command, program, timeout, observation, true))
+        .map(|result| {
+            if result.timed_out {
+                Verdict::TimedOut
+            } else {
+                Verdict::Ran(exit_code(result.status))
+            }
+        });
     if let Some(reason) = required_dir_error() {
         return Ok(Verdict::CouldNotRun(reason));
     }
@@ -255,12 +263,59 @@ impl Verdict {
     }
 }
 
+/// Capture a formula gate using the same deadline and group supervision as
+/// `cs gates slot`. Files avoid pipe backpressure and inherited-pipe EOF waits.
+/// Formula gates do not borrow the caller's terminal or consume stdin.
+pub(super) fn run_formula_gate(
+    command: &str,
+    work_dir: &Path,
+    timeout_secs: u64,
+) -> Result<(Output, bool)> {
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child_command = Command::new("sh");
+    child_command
+        .args(["-c", command])
+        .current_dir(work_dir)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start formula gate supervisor")?;
+    let result = runtime.block_on(supervise(
+        child_command,
+        "sh",
+        Some(Duration::from_secs(timeout_secs)),
+        None,
+        false,
+    ))?;
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let mut output = Output {
+        status: result.status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    stdout.read_to_end(&mut output.stdout)?;
+    stderr.read_to_end(&mut output.stderr)?;
+    Ok((output, result.timed_out))
+}
+
+struct Supervised {
+    status: ExitStatus,
+    timed_out: bool,
+}
+
 async fn supervise(
     mut command: Command,
     program: &str,
     timeout: Option<Duration>,
     mut observation: Option<(&GateSlotGuard, GateRunRecord)>,
-) -> Result<Verdict> {
+    lend_terminal: bool,
+) -> Result<Supervised> {
     // Subscribe before spawn so a signal received as the child starts is queued.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -272,7 +327,11 @@ async fn supervise(
             _ = hangup.recv() => Signal::SIGHUP,
         }
     };
-    let _terminal = ForegroundTerminal::lend_to(&mut command);
+    let _terminal = if lend_terminal {
+        ForegroundTerminal::lend_to(&mut command)
+    } else {
+        None
+    };
     let mut output = observation
         .as_ref()
         .and_then(|_| OutputOffsets::open().ok());
@@ -310,11 +369,14 @@ async fn supervise(
         }
         status = child.wait() => {
             sample_output(&mut output, &mut observation);
-            return Ok(Verdict::Ran(exit_code(status?)));
+            return Ok(Supervised { status: status?, timed_out: false });
         }
         never = observe_output(&mut output, &mut observation) => match never {},
     };
-    if !timed_out {
+    if timed_out {
+        signal_group(group, Signal::SIGTERM)?;
+        tokio::time::sleep(SIGNAL_GRACE).await;
+    } else {
         let grace = tokio::time::sleep(SIGNAL_GRACE);
         tokio::pin!(grace);
         timed_out = loop {
@@ -328,14 +390,25 @@ async fn supervise(
     }
     // Reap only after signalling the group. Even an exited leader pins its
     // PID until wait, and other members may still ignore the forwarded signal.
-    signal_group(group, Signal::SIGKILL)?;
+    let kill_result = signal_group(group, Signal::SIGKILL);
+    #[cfg(target_os = "macos")]
+    let kill_result = match kill_result {
+        Err(err) if timed_out && err.downcast_ref::<Errno>() == Some(&Errno::EPERM) => {
+            // macOS reports EPERM for a zombie-only group before its leader
+            // is reaped. Accept it only at timeout escalation, after checking
+            // our own child has exited; a live leader keeps the signal error.
+            if child.try_wait()?.is_some() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+        result => result,
+    };
+    kill_result?;
     let status = child.wait().await?;
     sample_output(&mut output, &mut observation);
-    if timed_out {
-        Ok(Verdict::TimedOut)
-    } else {
-        Ok(Verdict::Ran(exit_code(status)))
-    }
+    Ok(Supervised { status, timed_out })
 }
 
 /// Observe writes to the inherited open file descriptions. Borrowing their
@@ -492,4 +565,29 @@ fn exit_code(status: ExitStatus) -> i32 {
         return 128 + sig;
     }
     status.code().unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formula_gate_timeout_accepts_term_exit_of_group_leader() -> Result<()> {
+        let work_dir = tempfile::tempdir()?;
+        // Reap the sleep on TERM, leaving only the exited, unreaped shell in
+        // the group when the supervisor escalates to KILL after its grace.
+        let (output, timed_out) = run_formula_gate(
+            "trap 'wait; exit 0' TERM; sleep 30 & wait",
+            work_dir.path(),
+            1,
+        )?;
+
+        assert!(timed_out, "the gate must retain its timeout verdict");
+        assert!(
+            output.status.success(),
+            "the group leader should exit cleanly on TERM: {:?}",
+            output.status
+        );
+        Ok(())
+    }
 }
