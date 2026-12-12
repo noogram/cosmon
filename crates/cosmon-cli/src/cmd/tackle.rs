@@ -2917,11 +2917,7 @@ fn execute_native(
                 log: format!("FAILED: {err_msg}"),
             };
             native::write_log(&mol_dir, &step.id, native_key, &fake_out, duration_ms);
-            let tail = if err_msg.len() > 500 {
-                err_msg[err_msg.len() - 500..].to_owned()
-            } else {
-                err_msg.clone()
-            };
+            let tail = crate::text::tail_bytes(&err_msg, 500).to_owned();
             let _ = cosmon_state::event_log::emit_one(
                 &events_path,
                 cosmon_core::event_v2::EventV2::NativeFailed {
@@ -3546,14 +3542,7 @@ fn handle_gate_failure(
     duration: &std::time::Duration,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    let stderr_tail = {
-        let s = stderr.trim();
-        if s.len() > 500 {
-            s[s.len() - 500..].to_owned()
-        } else {
-            s.to_owned()
-        }
-    };
+    let stderr_tail = crate::text::tail_bytes(stderr.trim(), 500).to_owned();
     let reason = if timed_out {
         format!(
             "gate timed out after {}s (limit: {timeout_secs}s)",
@@ -11694,6 +11683,54 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn gate_failure_records_utf8_tail_and_persists_collapsed_state() -> anyhow::Result<()> {
+        for leading in ["é", "👻"] {
+            let (_tmp, state_dir) = make_store();
+            let store = FileStore::new(&state_dir);
+            let mut mol = sample_molecule("task-20261212-abcd", MoleculeStatus::Running);
+            store.save_molecule(&mol.id, &mol)?;
+            let events_path = state_dir.join("events.jsonl");
+            let ctx = Context {
+                verbose: false,
+                json: false,
+                config: Some(state_dir),
+            };
+            let formula = Formula::parse(
+                "formula = 'utf8-gate'\n[[steps]]\nid = 'check'\ntitle = 'Check'\ncommand = 'false'\n",
+            )?;
+            let ending = "a".repeat(499);
+            let stderr = format!("{leading}{ending}");
+            let id = mol.id.clone();
+            handle_gate_failure(
+                &ctx,
+                &store,
+                &events_path,
+                &id,
+                &mut mol,
+                &formula.steps[0],
+                7,
+                &stderr,
+                false,
+                &std::time::Duration::from_secs(1),
+                30,
+            )?;
+            assert_eq!(store.load_molecule(&id)?.status, MoleculeStatus::Collapsed);
+            let events = cosmon_state::event_log::read_all(&events_path)?;
+            let tail = events.iter().find_map(|envelope| match &envelope.event {
+                cosmon_core::event_v2::EventV2::GateFailed {
+                    stderr_tail,
+                    exit_code: 7,
+                    ..
+                } => Some(stderr_tail.as_str()),
+                _ => None,
+            });
+            assert_eq!(tail, Some(ending.as_str()));
+            assert!(tail.is_some_and(|s| s.len() <= 500 && stderr.ends_with(s)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn tackle_launch_recognises_codex_update_dialogue_before_briefing() {

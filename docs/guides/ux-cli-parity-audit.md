@@ -866,3 +866,13 @@ The operator surface is scripted: `scripts/bot-reader-transfer.py` provides
 Coordinator `transferred` means activation, not observed poll completion.
 Reconciliation preserves fencing and requires active ownership. Neither the
 scripts nor absent surfaces claim exclusivity against unmanaged consumers.
+
+## Unicode failure diagnostics
+
+`cs tackle` keeps shell-gate stderr and native-step error tails within 500
+bytes, advancing the cut to a UTF-8 character boundary. A failed gate can
+therefore emit its failure event and persist the collapsed state when the
+stderr contains multibyte characters. Gate JSON and terminal reasons use the
+same readable tail. `cs patrol --abandon` subject prefixes and `cs notarize
+verify` key prefixes also cut on character boundaries, including malformed
+input. No native or web rendering parity is established by this change.

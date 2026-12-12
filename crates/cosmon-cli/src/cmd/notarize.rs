@@ -420,7 +420,7 @@ fn emit_verify(ctx: &Context, path: &Path, seal: Option<&Seal>, status: &str, de
             println!("  molecule    : {}", seal.commitment.molecule_id);
             let pk = &seal.commitment.operator_pubkey.bytes_hex;
             let tail = pk.get(pk.len().saturating_sub(4)..).unwrap_or("");
-            let head = &pk[..pk.len().min(12)];
+            let head = crate::text::prefix_bytes(pk, 12);
             println!("  pubkey      : ed25519:{head}…{tail}");
             println!("  sealed at   : {}", seal.sealed_at.to_rfc3339());
         }
@@ -504,6 +504,21 @@ mod tests {
     use super::*;
     use cosmon_notary::commitment::{merkle_root_stub, Commitment, Nonce};
     use tempfile::TempDir;
+
+    #[test]
+    fn verify_diagnostic_accepts_unicode_in_invalid_public_key() {
+        let ctx = Context {
+            verbose: false,
+            json: false,
+            config: None,
+        };
+        for character in ["é", "👻"] {
+            let (_, mut seal) = sample_seal();
+            seal.commitment.operator_pubkey.bytes_hex = format!("abcdefghijk{character}suffix");
+            assert!(verify_seal(&seal).is_err());
+            emit_verify(&ctx, Path::new("mint.json"), Some(&seal), "fail", "invalid key");
+        }
+    }
 
     fn sample_seal() -> (Ed25519Scheme, Seal) {
         let op = Ed25519Scheme::generate_from_seed([42u8; 32]);

@@ -523,7 +523,7 @@ pub(crate) fn print_abandon_report(report: &AbandonReport, root: &Path) {
         };
         let who = f.sub_hash.as_deref().map_or_else(
             || "instance-wide".to_owned(),
-            |s| format!("sub {}", &s[..s.len().min(12)]),
+            |s| format!("sub {}", crate::text::prefix_bytes(s, 12)),
         );
         println!("    [{tag}] {} ({who}) — {}", f.motif.label(), f.evidence);
     }
@@ -532,6 +532,22 @@ pub(crate) fn print_abandon_report(report: &AbandonReport, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandon_report_accepts_unicode_subject_from_trace() {
+        for character in ["é", "👻"] {
+            let mut report = AbandonReport::default();
+            report.findings.push(AbandonFinding {
+                motif: AbandonMotif::NucleateSansTackle,
+                gravity: AbandonGravity::Watch,
+                sub_hash: Some(format!("abcdefghijk{character}suffix")),
+                noyau: None,
+                evidence: "trace subject is not validated as hex".to_owned(),
+            });
+            print_abandon_report(&report, Path::new("."));
+        }
+    }
+
     use chrono::TimeZone;
     use std::path::PathBuf;
 
