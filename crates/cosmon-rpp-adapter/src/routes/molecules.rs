@@ -1357,6 +1357,7 @@ fn collapse_execute_error(error: ExecuteError, request_id: &str) -> ApiError {
                     (StatusCode::BAD_REQUEST, "mismatched_account_kind")
                 }
                 CollapseError::AlreadyCompleted(_) => (StatusCode::CONFLICT, "already_completed"),
+                CollapseError::RevisionConflict(_) => (StatusCode::CONFLICT, "revision_conflict"),
                 CollapseError::StoreUnavailable(_) => {
                     (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable")
                 }
