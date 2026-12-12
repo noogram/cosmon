@@ -303,6 +303,63 @@ git merge -q --no-ff --no-edit \
     -m "Merge pull request #64 from owner/not-an-issue-branch" not-an-issue-branch
 pr_bad_branch=$(git rev-parse HEAD)
 
+# --- Scenario 14: PR opened from a molecule branch (2026-12). Since late
+#     November a PR to main starts from `feat/<mol_id>`, whose tip is the
+#     `cs done` fold `Merge branch 'feat/<mol_id>'` (here followed by one
+#     plain commit, as a tracked-state commit would be). The branch name
+#     is the mol_id of the fold the branch carries → accepted.
+mol_14="task-20261206-a014"
+git checkout -q -b "feat/$mol_14" main
+git checkout -q -b "work-$mol_14"
+echo w14 > w14.txt && git add w14.txt && git commit -q -m "evolve($mol_14): work"
+git checkout -q "feat/$mol_14"
+git merge -q --no-ff --no-edit -m "Merge branch 'feat/$mol_14'" "work-$mol_14"
+echo s14 > s14.txt && git add s14.txt && git commit -q -m "chore(state): track artifacts"
+git checkout -q main
+git merge -q --no-ff --no-edit -m "Merge pull request #140 from noogram/feat/$mol_14" "feat/$mol_14"
+pr_mol_clean=$(git rev-parse HEAD)
+
+# --- Scenario 15: same subject, but the branch carries no molecule fold at
+#     all — a direct commit under a molecule-shaped name. The name alone is
+#     not a provenance claim → rejected.
+mol_15="task-20261206-a015"
+git checkout -q -b "feat/$mol_15" main
+echo w15 > w15.txt && git add w15.txt && git commit -q -m "fix: direct commit, no molecule"
+git checkout -q main
+git merge -q --no-ff --no-edit -m "Merge pull request #150 from noogram/feat/$mol_15" "feat/$mol_15"
+pr_mol_nofold=$(git rev-parse HEAD)
+
+# --- Scenario 15c: the branch has its fold, and also a plain merge that is
+#     not provenance-clean → rejected, naming that inner commit.
+mol_15c="task-20261206-a01c"
+git checkout -q -b "feat/$mol_15c" main
+git checkout -q -b "work-$mol_15c"
+echo w15c > w15c.txt && git add w15c.txt && git commit -q -m "evolve($mol_15c): work"
+git checkout -q "feat/$mol_15c"
+git merge -q --no-ff --no-edit -m "Merge branch 'feat/$mol_15c'" "work-$mol_15c"
+git checkout -q -b rogue-15c main
+echo r15c > r15c.txt && git add r15c.txt && git commit -q -m "unreviewed material"
+git checkout -q "feat/$mol_15c"
+git merge -q --no-ff --no-edit -m "fix: sneak it in behind a molecule name" rogue-15c
+bad_inner_mol=$(git rev-parse HEAD)
+git checkout -q main
+git merge -q --no-ff --no-edit -m "Merge pull request #151 from noogram/feat/$mol_15c" "feat/$mol_15c"
+pr_mol_dirty=$(git rev-parse HEAD)
+
+# --- Scenario 16: the branch name disagrees with the fold it carries: the
+#     branch is feat/<mol_16a> but the only fold in its chain is for
+#     <mol_16b>. The name must be the carried mol_id → rejected.
+mol_16a="task-20261206-a16a"
+mol_16b="task-20261206-a16b"
+git checkout -q -b "feat/$mol_16a" main
+git checkout -q -b "work-$mol_16b"
+echo w16 > w16.txt && git add w16.txt && git commit -q -m "evolve($mol_16b): work"
+git checkout -q "feat/$mol_16a"
+git merge -q --no-ff --no-edit -m "Merge branch 'feat/$mol_16b'" "work-$mol_16b"
+git checkout -q main
+git merge -q --no-ff --no-edit -m "Merge pull request #160 from noogram/feat/$mol_16a" "feat/$mol_16a"
+pr_mol_wrongname=$(git rev-parse HEAD)
+
 out=$(run_gate)
 
 grep -q "^ok    $pr_clean" <<<"$out" && r=0 || r=1
@@ -357,6 +414,21 @@ grep -q "^FAIL  $pr_bad_branch" <<<"$out" && r=0 || r=1
 verdict "13a. PR-shaped subject with a non-issue branch still refused" 0 "$r"
 grep -A3 "^FAIL  $pr_bad_branch" <<<"$out" | grep -q "subject does not match" && r=0 || r=1
 verdict "13b. refused as an ordinary bad subject, not an integration shape" 0 "$r"
+
+grep -q "^ok    $pr_mol_clean" <<<"$out" && r=0 || r=1
+verdict "14a. PR from feat/<mol_id> carrying its own fold accepted" 0 "$r"
+grep -q "^ok    $pr_mol_clean  ($mol_14)" <<<"$out" && r=0 || r=1
+verdict "14b. verdict keys on the branch's mol_id" 0 "$r"
+
+grep -q "^FAIL  $pr_mol_nofold" <<<"$out" && r=0 || r=1
+verdict "15a. PR from feat/<mol_id> with no molecule fold rejected" 0 "$r"
+grep -q "^FAIL  $pr_mol_dirty" <<<"$out" && r=0 || r=1
+verdict "15b. PR from feat/<mol_id> with a non-clean merge rejected" 0 "$r"
+grep -A4 "^FAIL  $pr_mol_dirty" <<<"$out" | grep -q "$bad_inner_mol" && r=0 || r=1
+verdict "15c. rejection names the offending inner commit" 0 "$r"
+
+grep -q "^FAIL  $pr_mol_wrongname" <<<"$out" && r=0 || r=1
+verdict "16. PR whose branch name differs from the fold it carries rejected" 0 "$r"
 
 if [ "$failed" -ne 0 ]; then
     printf '%s\n' "$out" | sed 's/^/      /'

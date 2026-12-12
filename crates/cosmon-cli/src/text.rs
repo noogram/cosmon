@@ -23,7 +23,7 @@
 //!   for a stored or transmitted field with a byte cap (an event payload, a
 //!   log line), where the cap is genuinely about size and not about width.
 //!
-//! Both cut on a whole character, so the result is valid UTF-8 for every
+//! All helpers cut on a whole character, so the result is valid UTF-8 for every
 //! possible budget — which is the property the tests assert exhaustively.
 
 /// Take the longest prefix of `s` whose rendered width is at most `budget`
@@ -84,10 +84,83 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Keep the longest suffix within `max_bytes` for size-bounded diagnostics.
+///
+/// Advance the cut past any partial character and add no truncation marker,
+/// so even a budget smaller than one character remains a strict byte limit.
+pub fn tail_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut cut = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    &s[cut..]
+}
+
+/// Keep the longest prefix within `max_bytes` for compact identifiers.
+///
+/// Back up before any partial character without adding a truncation marker.
+pub fn prefix_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut cut = s.len().min(max_bytes);
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn diagnostic_tail_keeps_last_characters_within_byte_budget() {
+        let ending = "a".repeat(499);
+        for leading in ["é", "👻"] {
+            let input = format!("{leading}{ending}");
+            assert_eq!(tail_bytes(&input, 500), ending);
+        }
+        assert_eq!(tail_bytes(&"x".repeat(501), 500), "x".repeat(500));
+        assert_eq!(tail_bytes("short error", 500), "short error");
+        assert_eq!(tail_bytes("", 500), "");
+    }
+
+    #[test]
+    fn diagnostic_slices_respect_every_byte_budget() {
+        let input = "aé序👻z";
+        for budget in 0..=input.len() + 1 {
+            let tail = tail_bytes(input, budget);
+            let prefix = prefix_bytes(input, budget);
+            assert!(tail.len() <= budget);
+            assert!(prefix.len() <= budget);
+            assert!(input.ends_with(tail));
+            assert!(input.starts_with(prefix));
+            // Maximality: no additional whole character fits in the budget.
+            assert!(
+                input
+                    .chars()
+                    .rev()
+                    .take(tail.chars().count() + 1)
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+                    > budget
+                    || tail == input
+            );
+            assert!(
+                input
+                    .chars()
+                    .take(prefix.chars().count() + 1)
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+                    > budget
+                    || prefix == input
+            );
+        }
+        assert_eq!(tail_bytes(input, usize::MAX), input);
+        assert_eq!(prefix_bytes(input, usize::MAX), input);
+        assert_eq!(tail_bytes("é", 1), "");
+        assert_eq!(prefix_bytes("👻", 3), "");
+        assert_eq!(prefix_bytes("ascii identifier", 12), "ascii identi");
+    }
 
     /// The strings that used to panic, plus the wide characters the width
     /// unit exists for. `é` is 2 bytes / 1 column, `序` is 3 bytes / 2

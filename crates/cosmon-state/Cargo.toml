@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 description = "Hexagonal StateStore port for Cosmon persistence"
 
 [dependencies]
+blake3.workspace = true
 cosmon-core.workspace = true
 cosmon-hash.workspace = true
 cosmon-thin-cli = { path = "../cosmon-thin-cli" }

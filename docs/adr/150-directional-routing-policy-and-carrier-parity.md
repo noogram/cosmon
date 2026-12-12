@@ -112,6 +112,8 @@ but never embed API keys or mutate `base_url`.
 6. Absence selects the existing safe floors. It never installs a global
    provider preference.
 
+> **Rule 6 scoped by [ADR-193](193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets.md) (2026-12-11):** a quota tier between `$COSMON_DEFAULT_ADAPTER` and the galaxy default acts only for formulas that declared a seat set.
+
 ## Verification contract
 
 - precedence remains covered by the tackle resolver unit tests;

@@ -2,6 +2,32 @@
 
 # CLI and UI parity audit
 
+## Formula executor failures
+
+Gate and native failures reload state and conditionally collapse it, retaining
+concurrent metadata edits. A terminal state or changed lifecycle/progression is
+preserved; JSON `result` reports that retained status while the failure reason
+and event remain visible. A stale conditional write is retried once, then
+reported as a conflict. CLI flags, help and native UI controls are unchanged.
+
+## Private plan hook
+
+The internal `cs plan-observation-hook ROOT WORKER [ACCOUNT_KEY]` pipe accepts
+an optional opaque account key and writes through to the machine plan store,
+while retaining the attempt sample and forwarding stdin unchanged. Launch
+composition passes a keyed digest only when it resolved a Claude config
+directory. Account identity, machine secrets and readings remain private.
+This pre-parser worker hook has no public Clap command, generated help or
+native UI control; no generated surface requires regeneration.
+
+## Worker molecule environment
+
+`cs tackle` gives every external adapter worker `COSMON_MOL_DIR` and
+`COSMON_PARENT_MOL_ID`, including agy, dsh, opencode, and aider. This restores
+worker access to molecule artifacts and automatic child lineage through the
+existing environment contract; CLI flags, help, and UI controls are unchanged.
+The adapter conformance suite checks the values received by each harness.
+
 ## Wait help
 
 `cs wait --help`, `cs help` and root help give background waits an explicit
@@ -10,6 +36,11 @@ The default remains 600 seconds. This changes CLI help and its generated man
 page only; no native UI control changes.
 
 ## Gate slots
+
+On macOS, final timeout escalation accepts an EPERM from signalling the group
+only after confirming the command leader has exited. This preserves the timeout
+verdict for formula gates in `cs tackle` and `cs evolve` and for `cs gates slot`;
+Linux supervision, command flags, help and native UI controls are unchanged.
 
 `cs gates slot [--pool <name>] [--configured] [--ready-file <path>] -- <command…>`
 runs a command while holding one slot of a pool sized by `[gate_slots]` in
@@ -248,6 +279,7 @@ state schema and collapse receipt format are unchanged.
 |---|---|---|---|
 | Read the revision a conditional collapse compares | `cs --json observe <ID>` carries `revision` (`b3:<hex>`, BLAKE3 of the canonical state JSON, computed on read, never stored) | No revision display audited | Not yet: `GET /v1/molecules/{id}` gains the field and a strong ETag in the next increment |
 | Collapse only the state the caller confirmed, once, under a caller key | `cs collapse <ID> --reason R --key K --expect-status S --expect-revision REV [--approval-digest D] [--not-after T]`; `--json` prints `outcome`, `digest`, `receipt`; refusals exit 16, 20–25 by outcome | No equivalent control audited | Not yet: `PUT /v1/molecules/{id}/collapse-receipts/{key}` and `cosmon-remote` flags are the next increment; the existing POST is unchanged and unconditional |
+| Preserve a link saved between admission and commit | `cs collapse` reports a revision conflict. The key remains `reserved_not_applied` and the target retains the link. | No equivalent control audited | Keyed PUT returns HTTP 409 (`revision_conflict`). |
 | Read back a lost response | `cs collapse-receipt <ID> <KEY>` answers `committed` (with the receipt), `reserved_not_applied`, `inconsistent` (exit 26) or `unknown`; a key bound to another molecule answers `idempotency_key_reused` (exit 20) without disclosing it | No equivalent view audited | Not yet: `GET /v1/molecules/{id}/collapse-receipts/{key}` in the next increment |
 | One collapse operation and one lease guard | `cs collapse` and MCP `cosmon_collapse` (stdio and the RPP `/mcp` connector) call `cosmon_state::ops::collapse::execute`; the lease is read from the state dir being mutated | — | MCP over `/mcp` is a network caller: refused on a leased mission in v1. The V1 POST route still runs without the guard until its keyed replacement lands |
 
@@ -852,3 +884,21 @@ The operator surface is scripted: `scripts/bot-reader-transfer.py` provides
 Coordinator `transferred` means activation, not observed poll completion.
 Reconciliation preserves fencing and requires active ownership. Neither the
 scripts nor absent surfaces claim exclusivity against unmanaged consumers.
+
+## Unicode failure diagnostics
+
+`cs tackle` keeps shell-gate stderr and native-step error tails within 500
+bytes, advancing the cut to a UTF-8 character boundary. A failed gate can
+therefore emit its failure event and persist the collapsed state when the
+stderr contains multibyte characters. Gate JSON and terminal reasons use the
+same readable tail. `cs patrol --abandon` subject prefixes and `cs notarize
+verify` key prefixes also cut on character boundaries, including malformed
+input. No native or web rendering parity is established by this change.
+
+## Formula gate deadlines
+
+`cs tackle` and `cs evolve` supervise shell gate steps with the same deadline
+mechanism as `cs gates slot`: a separate process group receives TERM, then
+KILL after the grace period. A timeout collapses the molecule with a recorded
+timeout reason; captured stdout and stderr remain in `gate-output.log`.
+No native or web control changes in this increment.

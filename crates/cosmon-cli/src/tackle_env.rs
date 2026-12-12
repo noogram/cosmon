@@ -31,6 +31,8 @@
 //! `docs/architectural-invariants.md` §8m (multi-account adapter env)
 //! for the structural rule this helper enforces.
 
+use std::fmt::Write as _;
+
 use cosmon_core::pilot_env::PilotVar;
 use cosmon_core::root_spawn_policy::{demotion_command_prefix, RootSpawnDecision};
 
@@ -407,8 +409,12 @@ where
     // prefix. `shell_quote` returns a safe path verbatim, so an ordinary state
     // path keeps the command byte-identical; a path carrying a space or a
     // shell metacharacter stops being an injection surface.
-    push_pilot_var(&mut prefix, PilotVar::MolDir, mol_dir_str);
-    push_pilot_var(&mut prefix, PilotVar::ParentMolId, parent_id_str);
+    for (name, value) in cosmon_transport::spawn::molecule_environment(
+        Some(std::path::Path::new(mol_dir_str)),
+        Some(parent_id_str),
+    ) {
+        let _ = write!(prefix, "{name}={} ", shell_quote(&value));
+    }
     // ADR-080 §3.5 hand-off. `COSMON_API_REQUEST=1` means "this process IS
     // the network request"; a tmux worker is not — it is the tenant's own
     // machinery, and its entire job is `cs evolve` / `cs complete`, both on
@@ -441,8 +447,8 @@ where
 /// Append one `NAME=value ` pair to the env prefix, taking the name from the
 /// [`PilotVar`] manifest and shell-quoting the value.
 ///
-/// Every variable `cs tackle` injects goes through here, which is what makes
-/// the manifest a *producer* list rather than a copy of one: a new pilot
+/// These names and the shared molecule environment come from [`PilotVar`],
+/// which makes the manifest a *producer* list rather than a copy: a new pilot
 /// variable has to be declared in [`PilotVar`] to be emitted at all, and
 /// everything declared there is stripped by the gate boundary
 /// (`scripts/no-pilot-env.sh`). See `cosmon_core::pilot_env` for why that

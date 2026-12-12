@@ -837,6 +837,20 @@ the ordinary refusal, and a recognised landing whose second parent
 carries a non-clean merge is still rejected, naming that commit.
 Covered by scenarios 5, 10 and 11-13 of the same harness.
 
+**Amendment 2026-12-06 — pull requests from a molecule branch.** Main
+accepts only pull requests since 2026-12-05, and from late November a
+`cs done` harvest reaches it as `Merge pull request #<N> from
+<owner>/feat/<mol_id>`, which matched no shape and turned the provenance
+gate red on every push. The shape is now accepted iff the branch's
+second-parent walk is provenance-clean and contains the fold `Merge
+branch 'feat/<mol_id>'` for the same `<mol_id>` the branch is named
+after. The name is the anchor: a molecule-shaped branch with no fold, or
+carrying another molecule's fold, is refused. Rule for pilots: a pull
+request to main starts from `feat/issue-<N>` or `feat/<mol_id>`, never
+from a branch named by hand (`chore/…`, `docs/…`); the rare exception
+takes a per-commit line in `docs/provenance-waivers.tsv`. Covered by
+scenarios 14-16 of the integration-branch harness.
+
 ### D6. Cross-galaxy inscription — syzygie
 
 Per the syzygie protocol,

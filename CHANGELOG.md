@@ -23,6 +23,37 @@ this stage.
 
 - fix: A completed molecule reopened by a whisper no longer stays in the harvest queue. `cs complete` and the formula tails of `cs evolve` and `cs tackle` record the branch head in the molecule directory (`completion-head`); `cs status` and `cs peek --phase harvestable` leave a `Completed` molecule out while its pane reads as working or its branch has moved past that head, and name it with the reason (`harvestable.reopened` in `cs status --json`, `reopened` in `cs peek --json`). A second `cs complete` re-records the head and puts the molecule back. No lifecycle status is added. `docs/specs/HarvestReopen.tla` models the race, with a must-fail configuration without the guard and a must-pass one with it, both checked by the TLA+ workflow. Refs #266.
 
+- fix: Preserve concurrent molecule edits and transitions when formula gates or native steps fail; retry a conflicting conditional collapse once.
+
+- test: Order the evolve gate timeout fixture after prepare and assert the completed step.
+
+- fix: Preserve formula gate timeout verdicts on macOS when the process group leader has exited before final SIGKILL.
+
+- fix: Enforce formula gate deadlines in tackle and evolve, terminating the process group and preserving captured output.
+
+- fix: Keep gate and native failure tails within 500 bytes on UTF-8 character boundaries; render malformed Unicode patrol subjects and notarization keys without panicking.
+
+- fix: Keyed collapse now reports a conflict and preserves concurrent link updates when the target changes after reservation.
+
+- fix: bump serde_json to 1.0.157 to clear RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (cargo audit and cargo deny red on main).
+
+- fix: State missing worker exit codes explicitly in adapter conformance run-exit diagnostics while retaining event JSON.
+
+- fix: Use valid molecule IDs in the run-exit diagnostics conformance test so its assertions can run.
+
+- fix: Complete committee SOR test candidates with neutral plan-quota fields to preserve v1 admission and ordering.
+
+- Adapter conformance RunExit timeouts include molecule events and exit codes, private tmux pane state and hooks, and worker.exit contents.
+
+- feat: `sor` scores plan quota (`SCORE_VERSION = 2`, ADR-193): readings admit or reject a seat (`PlanWindowExhausted`, `WouldSpend`, `BelowClassFloor`, `BillingClassNotAdmitted`) and order admitted seats by earliest long-window reset, then headroom, with ordinal ranks only in the receipt; a future-dated observation is no longer `Fresh`.
+- fix: Claude plan hooks retain per-attempt samples and write private machine-wide samples keyed by the resolved account, using a machine-secret keyed digest.
+
+- fix: Handle the shared worker-gone wait error in MCP and cover exit attribution when another molecule has a later worker-exited event.
+- fix: `cs wait` returns when the awaited molecule's worker is gone instead of polling to `--timeout`. It exits 95 (distinct from 0 and 124) using the same liveness decision as the dead workers of `cs status`, post-tackle grace included, and prints the worker's exit code and reason or `unknown`; `--json` carries them in a typed `worker_gone` field.
+- Every external worker receives `COSMON_MOL_DIR` and `COSMON_PARENT_MOL_ID`; agy, dsh, opencode, and aider now carry the same molecule context as Claude and Codex, checked at the harness process boundary by the adapter conformance suite.
+
+- fix: the provenance gate (`scripts/check-provenance.sh`) accepts `Merge pull request #N from <owner>/feat/<mol_id>` when the branch carries the fold `Merge branch 'feat/<mol_id>'` of that same molecule over a provenance-clean history; a molecule-shaped branch with no fold, or another molecule's fold, is still refused. It had failed on main since 2026-11-28 because every PR now arrives in this shape. PRs #268 and #265 (hand-named `chore/` and `docs/` branches) get per-commit entries in `docs/provenance-waivers.tsv`. A PR to main starts from `feat/issue-<N>` or `feat/<mol_id>`.
+
 - docs: Give background `cs wait` help examples an explicit six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out). The default timeout remains 600 seconds.
 
 - fix: `pin-project-lite` 0.2.17 was yanked from crates.io, which failed `cargo deny` (`error[yanked]`) and `cargo audit`; `Cargo.lock` now pins 0.2.19 (no other crate changes) and the `cargo vet` exemption follows it.

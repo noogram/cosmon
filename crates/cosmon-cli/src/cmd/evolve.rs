@@ -947,15 +947,25 @@ impl CliEffects<'_> {
                     // Run the gate command outside the lock (shell execution),
                     // in the worker's own worktree — gates such as `cargo test`
                     // must observe the worker's WIP code, not the main repo.
-                    let gate_result = Command::new("sh")
-                        .arg("-c")
-                        .arg(gate_cmd)
-                        .current_dir(project_root_buf)
-                        .output();
+                    let gate_started = std::time::Instant::now();
+                    let gate_result =
+                        super::gates::run_formula_gate(gate_cmd, project_root_buf, timeout_secs)
+                            .map(|(output, timed_out)| {
+                                super::tackle::write_gate_log(
+                                    &store.molecule_dir(mol_id),
+                                    mol_id,
+                                    &next_step.id,
+                                    gate_cmd,
+                                    &output,
+                                    u64::try_from(gate_started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                );
+                                (output, timed_out)
+                            });
 
                     // Lock only for the state mutation after gate execution.
                     match gate_result {
-                        Ok(output) if output.status.success() => {
+                        Ok((output, false)) if output.status.success() => {
                             // Gate succeeded — advance past it under lock.
                             {
                                 let _g = store.lock_fleet()?;
@@ -1062,17 +1072,24 @@ impl CliEffects<'_> {
                                 "gate",
                             );
                         }
-                        Ok(output) => {
+                        Ok((output, timed_out)) => {
                             // Gate failed — collapse the molecule under lock.
                             let stderr = String::from_utf8_lossy(&output.stderr);
                             let stdout = String::from_utf8_lossy(&output.stdout);
-                            let reason = format!(
-                                "gate step \"{}\" failed (exit {}): {}{}",
-                                next_step.id,
-                                output.status.code().unwrap_or(-1),
-                                stdout.trim(),
-                                stderr.trim()
-                            );
+                            let reason = if timed_out {
+                                format!(
+                                    "gate step \"{}\" timed out (limit: {timeout_secs}s)",
+                                    next_step.id
+                                )
+                            } else {
+                                format!(
+                                    "gate step \"{}\" failed (exit {}): {}{}",
+                                    next_step.id,
+                                    output.status.code().unwrap_or(-1),
+                                    stdout.trim(),
+                                    stderr.trim()
+                                )
+                            };
                             {
                                 let _g = store.lock_fleet()?;
                                 updated.status = cosmon_core::molecule::MoleculeStatus::Collapsed;
@@ -1098,8 +1115,6 @@ impl CliEffects<'_> {
                             }
                         }
                     }
-
-                    let _ = timeout_secs; // used by tackle; informational here
                 }
             }
         }
