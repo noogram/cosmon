@@ -31,8 +31,8 @@ use cosmon_core::interaction::MoleculeLink;
 use cosmon_core::molecule::MoleculeStatus;
 use cosmon_filestore::FileStore;
 use cosmon_state::ops::collapse::{
-    current_revision, execute, execute_with_hook, lookup_receipt, CollapseOutcome, CollapseRequest,
-    CollapseStage, ExecuteError, KeyedCollapse, NoLeaseCheck,
+    current_revision, execute, execute_with_hook, lookup_receipt, CollapseError, CollapseOutcome,
+    CollapseRequest, CollapseStage, ExecuteError, KeyedCollapse, NoLeaseCheck,
 };
 use cosmon_state::ops::OpsError;
 use cosmon_state::{MoleculeData, StateStore};
@@ -227,6 +227,7 @@ fn keyed_commit_preserves_a_concurrent_link() -> Result<(), Box<dyn std::error::
         panic!("a changed revision must abort the commit");
     };
     assert_eq!(error.tag(), "revision-conflict");
+    assert!(matches!(error, CollapseError::RevisionConflict(target) if target == id));
     let (saved, revision) = store.load_molecule_revisioned(&id)?;
     assert_ne!(revision, confirmed.expect_revision);
     assert!(saved.typed_links.contains(&link));
@@ -707,12 +708,14 @@ impl StateStore for LockAttemptStore {
     > {
         self.inner.load_molecule_revisioned(id)
     }
-    fn save_molecule_durable(
+    fn save_molecule_durable_if_revision(
         &self,
         id: &MoleculeId,
         data: &MoleculeData,
+        expected: &cosmon_core::collapse_contract::MoleculeRevision,
     ) -> Result<(), CosmonError> {
-        self.inner.save_molecule_durable(id, data)
+        self.inner
+            .save_molecule_durable_if_revision(id, data, expected)
     }
     fn read_collapse_key(
         &self,

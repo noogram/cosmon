@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Keyed collapse now reports a conflict and preserves concurrent link updates when the target changes after reservation.
+
 - fix: State missing worker exit codes explicitly in adapter conformance run-exit diagnostics while retaining event JSON.
 
 - fix: Use valid molecule IDs in the run-exit diagnostics conformance test so its assertions can run.

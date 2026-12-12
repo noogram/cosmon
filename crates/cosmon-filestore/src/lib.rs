@@ -1195,6 +1195,15 @@ impl StateStore for FileStore {
         self.write_molecule(id, data, true)
     }
 
+    fn save_molecule_durable_if_revision(
+        &self,
+        id: &MoleculeId,
+        data: &MoleculeData,
+        expected: &MoleculeRevision,
+    ) -> Result<(), CosmonError> {
+        self.write_molecule_checked(id, data, true, Some(expected), || {})
+    }
+
     fn save_molecule_if_revision(
         &self,
         id: &MoleculeId,
@@ -1314,9 +1323,7 @@ impl FileStore {
                         }
                     })?;
                     if &revision != expected {
-                        return Err(CosmonError::StateStore {
-                            reason: format!("molecule {id} changed before conditional save"),
-                        });
+                        return Err(CosmonError::RevisionConflict(id.clone()));
                     }
                 }
             }
