@@ -286,10 +286,10 @@ struct BacklogInfo {
 /// The harvest queue, as `cs status` emits it — issue #95: a molecule
 /// that is `Completed` and un-archived is un-harvested work, and it must
 /// never be silent. The same predicate `cs peek --phase harvestable` uses
-/// ([`super::peek::PhaseFilter::is_harvestable`] over
-/// [`super::harvest_queue::effectively_archived`]): a molecule whose work is
-/// on the trunk leaves the queue only when nothing is left to tear down
-/// (issue #174).
+/// ([`super::harvest_queue::HarvestAssessment::is_harvestable`]): a molecule
+/// whose work is on the trunk leaves the queue only when nothing is left to
+/// tear down (issue #174), and a reopened one only while its correction is
+/// in progress (issue #266), named in [`HarvestableInfo::reopened`].
 #[derive(serde::Serialize)]
 struct HarvestableInfo {
     /// How many `Completed`, un-archived molecules are waiting.
@@ -299,6 +299,17 @@ struct HarvestableInfo {
     ids: Vec<String>,
     /// Full location and concrete harvest command for every waiting molecule.
     items: Vec<super::work_location::WorkLocation>,
+    /// `Completed` molecules out of the queue because they were reopened
+    /// since completion (issue #266), each with the reason. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reopened: Vec<ReopenedItem>,
+}
+
+/// A `Completed` molecule held out of the harvest queue, and why.
+#[derive(serde::Serialize)]
+struct ReopenedItem {
+    molecule: String,
+    reason: String,
 }
 
 /// A dependency the scheduler cannot clear because its source is not visible.
@@ -480,25 +491,29 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     );
     let mut harvestable_mols: Vec<_> = molecules
         .iter()
-        .filter(|m| {
-            super::peek::PhaseFilter::is_harvestable(
-                m.status,
-                super::harvest_queue::effectively_archived(
-                    m.archived,
-                    assessment.is_settled(m.id.as_str()),
-                ),
-            )
-        })
+        .filter(|m| assessment.is_harvestable(m.id.as_str(), m.status, m.archived))
         .collect();
     harvestable_mols.sort_by_key(|m| m.updated_at);
     let items = harvestable_mols
         .iter()
         .map(|m| assessment.location(m, &fleet, &repo_root))
         .collect();
+    let mut reopened_mols: Vec<_> = molecules
+        .iter()
+        .filter_map(|m| assessment.reopened(m.id.as_str()).map(|r| (m, r)))
+        .collect();
+    reopened_mols.sort_by_key(|(m, _)| m.updated_at);
     let harvestable = HarvestableInfo {
         count: harvestable_mols.len(),
         ids: harvestable_mols.iter().map(|m| m.id.to_string()).collect(),
         items,
+        reopened: reopened_mols
+            .into_iter()
+            .map(|(m, r)| ReopenedItem {
+                molecule: m.id.to_string(),
+                reason: super::harvest_queue::reopened_reason(m.id.as_str(), r),
+            })
+            .collect(),
     };
 
     let project_socket = super::tmux_socket_name(ctx);
@@ -884,22 +899,27 @@ fn render_surfaces_token(surfaces: &SurfaceStatus) -> String {
 ///
 /// Every item gets its own line: a count plus generic verbs is not a location.
 fn render_harvestable_lines(h: &HarvestableInfo) -> Vec<String> {
-    if h.count == 0 {
-        return Vec::new();
-    }
-    h.items
-        .iter()
-        .map(|item| {
-            format!(
-                "  {} {} — {}; or `cs collapse {} --reason \"…\"` to record abandonment \
-                 (branch retained for audit)",
-                "Harvest".bold(),
-                item.molecule,
-                item.render(),
-                item.molecule
-            )
-        })
-        .collect()
+    let queued = h.items.iter().map(|item| {
+        format!(
+            "  {} {} — {}; or `cs collapse {} --reason \"…\"` to record abandonment \
+             (branch retained for audit)",
+            "Harvest".bold(),
+            item.molecule,
+            item.render(),
+            item.molecule
+        )
+    });
+    // Issue #266: completed but reopened, so not harvestable yet. Named, never
+    // silent, for the same reason the queue itself is.
+    let reopened = h.reopened.iter().map(|item| {
+        format!(
+            "  {} {} — {}",
+            "Reopened".bold(),
+            item.molecule,
+            item.reason
+        )
+    });
+    queued.chain(reopened).collect()
 }
 
 /// The unmerged-branch token, level and movement.

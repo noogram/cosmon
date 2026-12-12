@@ -305,6 +305,14 @@ impl PhaseFilter {
         matches!(status, MoleculeStatus::Completed) && !archived
     }
 
+    /// Does this filter select the harvest queue (`--phase harvestable`)?
+    /// The queue is the one selection that consults the harvest assessment,
+    /// so only it reports what the assessment held out (issue #266).
+    #[must_use]
+    pub const fn selects_harvest_queue(self) -> bool {
+        self.mask & HARVESTABLE_BIT != 0
+    }
+
     /// One-line label for the TUI status bar: `"unfinished"`, `"all"`, or
     /// the phases themselves (`"live + waiting"`).
     #[must_use]
@@ -457,8 +465,10 @@ pub struct Args {
     /// perimeter. Defaults to `unfinished` — every molecule whose story is
     /// not over. `--phase unfinished,done,failed` is what `--past` used to
     /// mean; `--phase harvestable` is the harvest queue — finished work
-    /// still owed a `cs done`. In TUI mode the `A` key cycles this at
-    /// runtime.
+    /// still owed a `cs done`, minus any completed molecule reopened since
+    /// (its pane working, or its branch past the head `cs complete`
+    /// recorded); `--json` lists those under `reopened` with the reason.
+    /// In TUI mode the `A` key cycles this at runtime.
     #[arg(long, value_enum, value_delimiter = ',')]
     pub phase: Vec<PhaseSelector>,
 
@@ -841,6 +851,20 @@ struct PeekJson {
     /// array means no worker reported a rate limit, never an account at
     /// zero. `cs pulse --json` publishes the same objects.
     accounts: Vec<AccountWindow>,
+    /// `Completed` molecules of this project that `--phase harvestable` left
+    /// out because they were reopened since completion (issue #266), sorted
+    /// by `id`, each with the reason. Present only when the filter selects
+    /// the harvest queue and something was left out, so an absent key is
+    /// never read as "the queue is complete" by accident of filter.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reopened: Vec<PeekReopenedJson>,
+}
+
+/// One molecule `--phase harvestable` held out of the queue, and why.
+#[derive(Debug, serde::Serialize)]
+struct PeekReopenedJson {
+    id: String,
+    reason: String,
 }
 
 /// Every fleet worker's usage record in `snap`, projected into provider
@@ -965,15 +989,28 @@ fn run_json(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     )?;
 
     let phase_filter = args.phase_filter();
+    let mut reopened = Vec::new();
     if phase_filter != PhaseFilter::all() {
-        super::peek_tui::filter_snapshot_by_phase(
-            &mut snap,
-            phase_filter,
-            &harvest_assessment(ctx, &state_dir, &socket),
-        );
+        let assessment = harvest_assessment(ctx, &state_dir, &socket);
+        if phase_filter.selects_harvest_queue() {
+            reopened = snap
+                .molecules()
+                .filter_map(|m| {
+                    let id = m.id.to_string();
+                    let reason = assessment.reopened(&id)?;
+                    Some(PeekReopenedJson {
+                        reason: super::harvest_queue::reopened_reason(&id, reason),
+                        id,
+                    })
+                })
+                .collect();
+            reopened.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        super::peek_tui::filter_snapshot_by_phase(&mut snap, phase_filter, &assessment);
     }
 
-    let output = snapshot_to_json(&snap, phase_filter);
+    let mut output = snapshot_to_json(&snap, phase_filter);
+    output.reopened = reopened;
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
@@ -1041,6 +1078,7 @@ fn snapshot_to_json(
         filter: phase_filter.label(),
         molecules,
         accounts: snapshot_accounts(snap, Utc::now()),
+        reopened: Vec::new(),
     }
 }
 

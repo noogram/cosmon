@@ -14,14 +14,27 @@
 //! [`effectively_archived`], so the two surfaces answer alike. The git and tmux
 //! calls are made once per invocation, and any failure keeps the molecule
 //! listed, the safe direction for a queue whose job is to be noisy.
+//!
+//! A molecule can also be *reopened* (issue #266): a whisper sends its worker
+//! back to work while the status stays `Completed` (ADR-038). Such a molecule
+//! leaves the queue while its pane is working or while its branch sits past
+//! the head recorded at completion ([`record_completion_head`]), and both
+//! surfaces name it with the reason
+//! ([`cosmon_core::harvest_hold::reopened`]). A second `cs complete`
+//! re-records the head and re-admits it. Here an unreadable pane counts as
+//! idle, as in `cs wait`: holding every molecule whose pane cannot be
+//! classified would empty the queue.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use cosmon_core::id::MoleculeId;
+use cosmon_core::harvest_hold::Reopened;
+use cosmon_core::id::{MoleculeId, WorkerId};
 use cosmon_core::molecule::MoleculeStatus;
 use cosmon_core::transport::TransportBackend;
-use cosmon_state::{Fleet, MoleculeData};
+use cosmon_filestore::FileStore;
+use cosmon_state::work_location::molecule_branch;
+use cosmon_state::{Fleet, MoleculeData, StateStore};
 
 use super::work_location::WorkLocation;
 
@@ -32,6 +45,9 @@ pub(crate) struct HarvestAssessment {
     landed: HashSet<String>,
     /// Landed molecules with nothing left to tear down: not in the queue.
     settled: HashSet<String>,
+    /// Unsettled molecules reopened since their completion: not in the queue
+    /// until the correction is finished, listed with the reason instead.
+    reopened: HashMap<String, Reopened>,
 }
 
 impl HarvestAssessment {
@@ -45,6 +61,29 @@ impl HarvestAssessment {
     #[must_use]
     pub(crate) fn is_landed(&self, id: &str) -> bool {
         self.landed.contains(id)
+    }
+
+    /// Why this molecule is out of the queue although `Completed` and
+    /// unsettled, if it was reopened since its completion.
+    #[must_use]
+    pub(crate) fn reopened(&self, id: &str) -> Option<&Reopened> {
+        self.reopened.get(id)
+    }
+
+    /// Is this molecule in the harvest queue? The predicate `cs status` and
+    /// `cs peek --phase harvestable` share: `Completed`, neither archived nor
+    /// settled, and not reopened.
+    #[must_use]
+    pub(crate) fn is_harvestable(
+        &self,
+        molecule_id: &str,
+        status: MoleculeStatus,
+        archived: bool,
+    ) -> bool {
+        super::peek::PhaseFilter::is_harvestable(
+            status,
+            effectively_archived(archived, self.is_settled(molecule_id)),
+        ) && self.reopened(molecule_id).is_none()
     }
 
     /// Where a queued molecule's work sits and the gesture that finishes it:
@@ -91,19 +130,53 @@ pub(crate) fn assess(
         return HarvestAssessment::default();
     }
     let merged_and_gone = merged_and_deleted_molecules(repo_root);
-    let live = live_sessions(state_dir, tmux_socket);
+    let live = LiveSessions::discover(state_dir, tmux_socket);
+    let heads = branch_heads(repo_root);
+    let store = FileStore::new(state_dir);
     let mut out = HarvestAssessment::default();
     for m in candidates {
         let id = m.id.as_str();
-        if !(m.merged_at.is_some() || merged_and_gone.contains(id)) {
-            continue;
+        let landed = m.merged_at.is_some() || merged_and_gone.contains(id);
+        if landed {
+            out.landed.insert(id.to_owned());
+            if !holds_residue(m, fleet, repo_root, live.as_ref()) {
+                out.settled.insert(id.to_owned());
+                continue;
+            }
         }
-        out.landed.insert(id.to_owned());
-        if !holds_residue(m, fleet, repo_root, live.as_ref()) {
-            out.settled.insert(id.to_owned());
+        let recorded = read_completion_head(&store.molecule_dir(&m.id));
+        let current = heads.get(&molecule_branch(m)).map(String::as_str);
+        let working = live.as_ref().is_some_and(|l| l.worker_working(m));
+        if let Some(reason) =
+            cosmon_core::harvest_hold::reopened(recorded.as_deref(), current, working)
+        {
+            out.reopened.insert(id.to_owned(), reason);
         }
     }
     out
+}
+
+/// One line naming why a reopened molecule is out of the harvest queue and
+/// the gesture that brings it back, for `cs status` and `cs peek`.
+#[must_use]
+pub(crate) fn reopened_reason(id: &str, reason: &Reopened) -> String {
+    match reason {
+        Reopened::WorkerWorking => format!(
+            "reopened: the worker pane is working; it returns once the worker is idle \
+             and its branch is at the head `cs complete {id}` recorded"
+        ),
+        Reopened::BranchMoved { recorded, current } => format!(
+            "reopened: branch moved since completion ({} -> {}); run `cs complete {id}` \
+             once the correction is finished to harvest the new head",
+            short_sha(recorded),
+            short_sha(current),
+        ),
+    }
+}
+
+/// The first 12 characters of a commit id, for a readable reason line.
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
 }
 
 /// Something is left to tear down: the worktree is on disk, the tmux session
@@ -113,7 +186,7 @@ fn holds_residue(
     molecule: &MoleculeData,
     fleet: &Fleet,
     repo_root: &Path,
-    live: Option<&HashSet<String>>,
+    live: Option<&LiveSessions>,
 ) -> bool {
     let worktree = WorkLocation::from_state(molecule, fleet, repo_root).worktree;
     Path::new(&worktree).exists()
@@ -123,17 +196,129 @@ fn holds_residue(
             .is_some_and(|w| fleet.workers.contains_key(w))
 }
 
-/// Names of the live tmux sessions on every fleet socket, or `None` when any
-/// socket could not be listed.
-fn live_sessions(state_dir: &Path, tmux_socket: &str) -> Option<HashSet<String>> {
-    let mut names = HashSet::new();
-    for backend in crate::energy_probe::discover_fleet_backends(state_dir, tmux_socket) {
-        for info in backend.list_sessions().ok()? {
-            names.insert(info.worker_id.as_str().to_owned());
-            names.insert(info.session_name);
+/// The live tmux sessions on every fleet socket, with the backend that owns
+/// each, so a molecule's pane can be classified on the right socket.
+struct LiveSessions {
+    backends: Vec<cosmon_transport::TmuxBackend>,
+    /// Session (and worker) name to its index in `backends`.
+    owner: HashMap<String, usize>,
+}
+
+impl LiveSessions {
+    /// List every fleet socket, or `None` when any socket could not be listed.
+    fn discover(state_dir: &Path, tmux_socket: &str) -> Option<Self> {
+        let backends = crate::energy_probe::discover_fleet_backends(state_dir, tmux_socket);
+        let mut owner = HashMap::new();
+        for (index, backend) in backends.iter().enumerate() {
+            for info in backend.list_sessions().ok()? {
+                owner.insert(info.worker_id.as_str().to_owned(), index);
+                owner.insert(info.session_name, index);
+            }
+        }
+        Some(Self { backends, owner })
+    }
+
+    fn contains(&self, session: &str) -> bool {
+        self.owner.contains_key(session)
+    }
+
+    /// The molecule's pane reads as working (mid-turn, or loading), by the
+    /// classifier `cs wait` uses for the same question. No live session, or
+    /// a pane that cannot be read, is not working.
+    fn worker_working(&self, molecule: &MoleculeData) -> bool {
+        let session = molecule.teardown_session();
+        let Some(&index) = self.owner.get(&session) else {
+            return false;
+        };
+        let Ok(worker) = WorkerId::new(&session) else {
+            return false;
+        };
+        cosmon_transport::readiness::detect_status(&self.backends[index], &worker)
+            .is_ok_and(|status| super::wait::pane_is_working(&status))
+    }
+}
+
+/// Name of the file, in the molecule directory, that holds the branch head
+/// recorded at completion. A sidecar like `whispers.jsonl` rather than a
+/// `state.json` field: it is an observation the harvest queue compares
+/// against, read by nothing else, and its absence (molecules completed before
+/// it existed) simply skips the comparison.
+pub(crate) const COMPLETION_HEAD_FILE: &str = "completion-head";
+
+/// Record the molecule's branch head as the head its completion vouches for.
+///
+/// Called by every CLI path that sets `Completed` (`cs complete`, including a
+/// repeat on an already-completed molecule, and the formula tails of
+/// `cs evolve` and `cs tackle`), before the status is visible where possible.
+/// A branch that does not exist removes any earlier record, so a stale head
+/// never outlives its branch. Best-effort: a git or filesystem failure leaves
+/// the molecule judged on its pane alone, never blocks the completion.
+pub(crate) fn record_completion_head(state_dir: &Path, mol_id: &MoleculeId) {
+    let store = FileStore::new(state_dir);
+    let Ok(molecule) = store.load_molecule(mol_id) else {
+        return;
+    };
+    let config = cosmon_filestore::resolve_config_path_for_state_dir(state_dir);
+    let Ok(repo) = cosmon_cli::target_repo::resolve_from_config(&config) else {
+        return;
+    };
+    let path = store.molecule_dir(mol_id).join(COMPLETION_HEAD_FILE);
+    match branch_head(&repo.root, &molecule_branch(&molecule)) {
+        Some(head) => {
+            let _ = std::fs::write(&path, format!("{head}\n"));
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
         }
     }
-    Some(names)
+}
+
+/// The head recorded by the last completion, if any.
+fn read_completion_head(mol_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(mol_dir.join(COMPLETION_HEAD_FILE)).ok()?;
+    let head = text.trim();
+    (!head.is_empty()).then(|| head.to_owned())
+}
+
+/// Commit id of `refs/heads/<branch>` in `repo`, if the branch exists.
+fn branch_head(repo: &Path, branch: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}^{{commit}}"))
+        .output()
+        .ok()?;
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !head.is_empty()).then_some(head)
+}
+
+/// Every local branch and its head, from one `git for-each-ref`. Any git
+/// failure yields an empty map: no head comparison, the molecule judged on
+/// its pane alone.
+fn branch_heads(repo_root: &Path) -> HashMap<String, String> {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads/",
+        ])
+        .output()
+    else {
+        return HashMap::new();
+    };
+    if !out.status.success() {
+        return HashMap::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (branch, head) = line.rsplit_once(' ')?;
+            Some((branch.to_owned(), head.to_owned()))
+        })
+        .collect()
 }
 
 /// Molecule ids whose `feat/<id>` branch was merged into `main` and no

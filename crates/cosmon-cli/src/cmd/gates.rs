@@ -67,7 +67,7 @@ struct SlotArgs {
     pool: String,
 
     /// Print the configured slot count of the pool and exit 0, or exit 3 when
-    /// the pool is unbounded; runs no command
+    /// the pool is unbounded or config unreadable (reason and path on stderr); runs no command
     #[arg(long)]
     configured: bool,
 
@@ -104,18 +104,20 @@ pub fn run(ctx: &Context, args: &Args) -> Result<()> {
 }
 
 fn slot(ctx: &Context, a: &SlotArgs) -> Result<()> {
-    let config = cosmon_filestore::load_project_config(&ctx.config_path()).unwrap_or_default();
-    let count = config.gate_slots.count_for(&a.pool);
-
     if a.configured {
-        return match count {
-            Some(n) => {
+        return match configured_slot_count(&ctx.config_path(), &a.pool) {
+            Ok(n) => {
                 println!("{n}");
                 Ok(())
             }
-            None => std::process::exit(3),
+            Err(reason) => {
+                eprintln!("cs gates slot --configured: {reason}");
+                std::process::exit(3)
+            }
         };
     }
+    let config = cosmon_filestore::load_project_config(&ctx.config_path()).unwrap_or_default();
+    let count = config.gate_slots.count_for(&a.pool);
     let Some((program, rest)) = a.command.split_first() else {
         bail!("no command given: usage `cs gates slot [--pool NAME] -- <command…>`");
     };
@@ -172,6 +174,32 @@ fn slot(ctx: &Context, a: &SlotArgs) -> Result<()> {
     let code = verdict.report();
     drop(guard);
     std::process::exit(code);
+}
+
+// Probe separately from command execution so a read/parse failure cannot be
+// mistaken for an intentionally unbounded pool by a train conductor.
+fn configured_slot_count(path: &Path, pool: &str) -> Result<usize, String> {
+    let unreadable = |err: String| format!("config unreadable at {}: {err}", path.display());
+    let content = fs::read_to_string(path).map_err(|err| unreadable(err.to_string()))?;
+    let document: toml::Value =
+        toml::from_str(&content).map_err(|err: toml::de::Error| unreadable(err.to_string()))?;
+    let has_section = document.get("gate_slots").is_some();
+    let config: cosmon_core::config::ProjectConfig = document
+        .try_into()
+        .map_err(|err: toml::de::Error| unreadable(err.to_string()))?;
+    if let Some(n) = config.gate_slots.count_for(pool) {
+        return Ok(n);
+    }
+    let reason = if !has_section {
+        "[gate_slots] section absent".to_owned()
+    } else if (pool == FULL_GATE_POOL && config.gate_slots.full_gate.is_some())
+        || config.gate_slots.pools.contains_key(pool)
+    {
+        format!("pool '{pool}' has zero slots (unbounded)")
+    } else {
+        format!("pool '{pool}' absent from [gate_slots] (unbounded)")
+    };
+    Err(format!("{reason} in {}", path.display()))
 }
 
 fn run_slot(

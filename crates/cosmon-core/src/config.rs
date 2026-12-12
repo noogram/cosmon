@@ -26,6 +26,17 @@ use std::str::FromStr;
 
 use crate::id::ProjectId;
 
+/// Commands for checking generated files on the assembled train.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LandTrainConfig {
+    /// Ordered shell commands to run only in a disposable checkout.
+    #[serde(default)]
+    pub regenerate: Vec<String>,
+    /// Repository-relative files or directories expected to contain outputs.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
 /// The full project configuration, loaded from `.cosmon/config.toml`.
 ///
 /// The `[project]` section (specifically `project_id`) is **required** — all
@@ -55,6 +66,10 @@ pub struct ProjectConfig {
     /// or any particular toolchain.
     #[serde(default)]
     pub gates: GatesConfig,
+
+    /// Opt in to checking generated files before a train can land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_train: Option<LandTrainConfig>,
 
     /// Gate slots — how many full gates and heavy commands may run at once
     /// (ADR-190 D1). Unset keeps the behaviour from before the section existed.
