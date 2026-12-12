@@ -15,7 +15,8 @@
 //!
 //! # The two phases, and why the lock covers only the first
 //!
-//! [`land`] takes the trunk lock once, runs every landing check, moves the
+//! [`land`] verifies configured outputs on the pinned tip before taking
+//! trunk. It takes the lock once, checks the landing conditions, moves the
 //! base by a compare-and-swap fast-forward, and releases the lock before it
 //! returns. Closing each member — `cs done <id> --expect-head <head>`, which
 //! stays the only writer of `merged_at` for train members (ADR-190 §3
@@ -31,9 +32,8 @@
 //! galaxy that tracks harvest state commits that state to the base, and the
 //! released lock lets another pilot land in between. A rerun with the same
 //! arguments finds the tip on the base's first-parent chain, re-checks the
-//! train's shape, skips the move
-//! and the shell-surface predicate (the base already moved, so refusing it
-//! protects nothing), and hands back only the members whose `merged_at` is
+//! train's shape and any configured generators, skips the move and its
+//! trust check, and hands back only the members whose `merged_at` is
 //! still empty. A member is therefore never closed twice by this verb.
 //!
 //! # The decision is pure
@@ -313,7 +313,8 @@ fn indent(text: &str) -> String {
         .join("\n")
 }
 
-/// Run every landing check under the trunk lock and, when they all pass, move
+/// Verify configured generators before taking the trunk lock, then recheck
+/// the base and members under the lock and, when all checks pass, move
 /// the base branch to the train tip by a compare-and-swap fast-forward. The
 /// lock is released before this returns; closing the members is the caller's.
 ///
@@ -425,6 +426,12 @@ fn land_or_check(
             head,
             message,
         });
+    }
+
+    // Resolve the tip once. A slow generator must neither hold trunk nor
+    // allow a moving revision to substitute another tree after verification.
+    if let Some(config) = &project_cfg.land_train {
+        check_freshness(&repo_root, &base_branch, &train_base, &train_tip, config)?;
     }
 
     let _guard = if check_only {
@@ -821,6 +828,145 @@ fn check_shell_surface(
         paths.join(", "),
         paths.join(" ")
     )
+}
+
+/// A private clone borrows objects only. Its refs, index and worktree are
+/// disposable, and checkout includes files marked export-ignore.
+fn check_freshness(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    tip: &str,
+    config: &cosmon_core::config::LandTrainConfig,
+) -> anyhow::Result<()> {
+    use std::path::Component;
+
+    anyhow::ensure!(
+        !config.regenerate.is_empty()
+            && config.regenerate.iter().all(|cmd| !cmd.trim().is_empty())
+            && !config.paths.is_empty(),
+        "cs land-train refused: [land_train] requires non-empty regenerate and paths lists"
+    );
+    let mut paths = Vec::new();
+    for path in &config.paths {
+        let components = Path::new(path).components();
+        let relative = components
+            .clone()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        anyhow::ensure!(
+            !path.trim().is_empty() && relative,
+            "cs land-train refused: [land_train] paths must be repository-relative without '..': {path:?}"
+        );
+        paths.push(
+            components
+                .filter(|part| *part != Component::CurDir)
+                .collect::<PathBuf>(),
+        );
+    }
+
+    // A trusted checkout can still name a script replaced by the train.
+    // Apply the landing predicate before executing it, too.
+    crate::trust::ensure_trusted(repo)?;
+    check_shell_surface(repo, branch, base, tip)?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let run_git = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        let mut cmd = git(root);
+        isolate_checkout(&mut cmd);
+        let out = cmd.args(args).output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "cs land-train freshness check: git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(out.stdout)
+    };
+    let source = repo.to_str().context("non-UTF-8 repository path")?;
+    run_git(&[
+        "clone",
+        "--local",
+        "--shared",
+        "--no-checkout",
+        "--",
+        source,
+        ".",
+    ])?;
+    run_git(&["checkout", "--detach", tip])?;
+
+    for (i, command) in config.regenerate.iter().enumerate() {
+        crate::trust::ensure_trusted(repo)?;
+        let mut shell = Command::new("sh");
+        isolate_checkout(&mut shell);
+        let out = shell
+            .current_dir(root)
+            .args(["-c", command])
+            .output()
+            .context("starting [land_train] generator")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "cs land-train refused: [land_train] command {} failed ({}): {}",
+            i + 1,
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    // Compare against the pinned tree even if a command staged changes.
+    // Without --exclude-standard, ls-files includes ignored additions too.
+    let mut changes = run_git(&["diff", "--no-renames", "--name-only", "-z", tip, "--"])?;
+    changes.extend(run_git(&["ls-files", "--others", "-z"])?);
+    let mut stale = Vec::new();
+    let mut outside = Vec::new();
+    for raw in changes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let name = String::from_utf8_lossy(raw);
+        if paths
+            .iter()
+            .any(|path| Path::new(name.as_ref()).starts_with(path))
+        {
+            stale.push(name);
+        } else {
+            outside.push(name);
+        }
+    }
+    dir.close().context("removing train freshness checkout")?;
+    if !stale.is_empty() || !outside.is_empty() {
+        let mut reasons = Vec::new();
+        for (label, files) in [
+            ("stale generated files", stale),
+            ("writes outside [land_train].paths", outside),
+        ] {
+            if !files.is_empty() {
+                let shown = files.len().min(4);
+                let mut reason = format!("{label}: {}", files[..shown].join(", "));
+                if files.len() > shown {
+                    reason.push_str(&format!(" (+{} more)", files.len() - shown));
+                }
+                reasons.push(reason);
+            }
+        }
+        anyhow::bail!(
+            "cs land-train refused: {}. Regenerate on the assembled train before the gate.",
+            reasons.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Keep Git and Cosmon children from following the caller's checkout overrides.
+fn isolate_checkout(cmd: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "COSMON_CONFIG",
+        "COSMON_STATE_DIR",
+        "COSMON_MOL_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
 }
 
 /// `git archive <rev> | tar -x` into a fresh scratch directory: the tree as a

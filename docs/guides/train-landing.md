@@ -46,6 +46,39 @@ refs, the index, the checkout, or Cosmon state. Pass the same members and
 `--exclude` pins when landing. Landing rechecks the current state under the
 trunk lock. The gate runs separately on the exact train tip.
 
+## Checking generated files
+
+Two members can each update a generated index correctly and still lose an
+entry when their changes merge. To check the assembled tip, add both lists
+to `.cosmon/config.toml`:
+
+```toml
+[land_train]
+regenerate = ["sh scripts/build-index.sh", "sh scripts/build-api.sh"]
+paths = ["docs/gen/index.txt", "docs/api/"]
+```
+
+Both lists must be nonempty. Use repository-relative file or directory
+names without `..`. Omit the section to skip this check.
+
+Both `cs land-train --check` and landing run the commands in order with
+`sh -c` from the root of a disposable local clone at the resolved tip,
+before taking any trunk lock. This includes retries. Commands must be
+idempotent and work without local files from the operator's checkout.
+The first command failure stops the check. Any difference left under
+`paths` means the output is stale. Changes elsewhere also block landing,
+including new ignored files. Put build caches and temporary output outside
+the clone or clean them up before the commands finish.
+
+Review the commands and their scripts before granting trust with `cs trust`.
+Trusted shell runs with your permissions and can write outside the clone.
+The temporary checkout is not a sandbox.
+
+Cosmon only verifies freshness. It discards the copy and never repairs or
+amends the train. Regenerate on the assembled train before the gate, include
+the corrected files in the member merge, and check the new tip. A successful
+check gives no evidence that the separate gate passed.
+
 ## Supervising the gate
 
 Run the gate in a checkout of the train tip. For a Cargo gate, set
