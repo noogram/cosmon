@@ -1846,3 +1846,163 @@ fn a_member_worker_cannot_land_the_train() {
     let out = cmd.output().unwrap();
     t.assert_refused_naming(&out, "harvest belongs to the pilot", &t.base);
 }
+
+fn grant_train_trust(fx: &Fixture) {
+    let grant = fx.cs().arg("trust").output().unwrap();
+    assert!(grant.status.success(), "{}", combined(&grant));
+}
+
+fn generated_train(fresh: bool) -> Train {
+    let fx = Fixture::new(
+        "[land_train]\nregenerate = ['sh generate.sh']\npaths = ['docs/gen/']\n",
+        true,
+    );
+    let repo = &fx.repo;
+    fs::write(
+        repo.join("generate.sh"),
+        "cat inputs/*.txt > docs/gen/index.txt\n",
+    )
+    .unwrap();
+    git_ok(repo, &["add", "generate.sh"]);
+    git_ok(repo, &["commit", "-qm", "generator"]);
+    let base = rev(repo, "main");
+    let a = fx.completed_molecule("member a");
+    let b = fx.completed_molecule("member b");
+    let index = "docs/gen/index.txt";
+    fx.commit_on_branch(&a, "main", "inputs/a.txt", "a\n");
+    let ha = fx.commit_on_branch(&a, "main", index, "a\n");
+    fx.commit_on_branch(&b, "main", "inputs/b.txt", "b\n");
+    let hb = fx.commit_on_branch(&b, "main", index, "b\n");
+    fx.merge_member_into_train(&a);
+    // Resolve the add/add conflict by keeping A's output, then optionally
+    // regenerate on the assembled tree before committing the second merge.
+    fx.checkout_train();
+    let message = fx.merge_message(&b);
+    git_ok(
+        repo,
+        &[
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "-Xours",
+            &format!("feat/{b}"),
+        ],
+    );
+    if fresh {
+        fs::write(repo.join(index), "a\nb\n").unwrap();
+        git_ok(repo, &["add", index]);
+    }
+    git_ok(repo, &["commit", "-qm", message.trim_end()]);
+    let tip = rev(repo, "HEAD");
+    git_ok(repo, &["checkout", "-q", "main"]);
+    grant_train_trust(&fx);
+    Train {
+        fx,
+        a,
+        b,
+        ha,
+        hb,
+        base,
+        tip,
+    }
+}
+
+fn check_without_trace(t: &Train) -> Output {
+    let repo = &t.fx.repo;
+    let snapshot = || {
+        (
+            git_ok(repo, &["show-ref"]),
+            git_ok(repo, &["worktree", "list", "--porcelain"]),
+            git_ok(repo, &["--no-optional-locks", "status", "--porcelain"]),
+            file_contents(repo),
+            file_contents(&t.fx.trust),
+        )
+    };
+    let before = snapshot();
+    let out = t.check();
+    assert_eq!(snapshot(), before);
+    out
+}
+
+#[test]
+fn freshness_stale_merge_refuses_check_and_landing() {
+    let t = generated_train(false);
+    for out in [check_without_trace(&t), t.land()] {
+        t.assert_refused_naming(&out, "docs/gen/index.txt", &t.base);
+        assert!(
+            combined(&out).contains("before the gate"),
+            "{}",
+            combined(&out)
+        );
+    }
+}
+
+#[test]
+fn freshness_regenerated_merge_checks_cleanly_and_lands() {
+    let t = generated_train(true);
+    let out = check_without_trace(&t);
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = t.land();
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(rev(&t.fx.repo, "main"), t.tip);
+    assert!(t.fx.is_closed(&t.a) && t.fx.is_closed(&t.b));
+}
+
+const MARKER_COMMAND: &str = r#"regenerate = ['touch "$COSMON_TRUST_DIR/ran"']"#;
+
+#[test]
+fn freshness_requires_current_trust_before_shell() {
+    let t = happy_train(Fixture::new(
+        &format!("[land_train]\n{MARKER_COMMAND}\npaths = ['docs/']"),
+        true,
+    ));
+    t.assert_refused_naming(&t.check(), "trust", &t.base);
+    assert!(!t.fx.trust.join("ran").exists());
+    grant_train_trust(&t.fx);
+    let config = t.fx.repo.join(".cosmon/config.toml");
+    let old = fs::read_to_string(&config).unwrap();
+    fs::write(config, format!("{old}\n# changed\n")).unwrap();
+    t.assert_refused_naming(&t.land(), "stale", &t.base);
+    assert!(!t.fx.trust.join("ran").exists());
+}
+
+#[test]
+fn freshness_invalid_config_refuses_before_shell() {
+    for keys in [
+        MARKER_COMMAND.to_owned(),
+        "paths = ['docs/']".to_owned(),
+        "regenerate = []\npaths = ['docs/']".to_owned(),
+        format!("{MARKER_COMMAND}\npaths = []"),
+        format!("{MARKER_COMMAND}\npaths = ['/docs']"),
+        format!("{MARKER_COMMAND}\npaths = ['docs/../other']"),
+    ] {
+        let t = happy_train(Fixture::new(&format!("[land_train]\n{keys}"), true));
+        grant_train_trust(&t.fx);
+        t.assert_refused_naming(&t.check(), "land_train", &t.base);
+        assert!(!t.fx.trust.join("ran").exists());
+    }
+}
+
+#[test]
+fn freshness_stops_at_first_failed_command_in_order() {
+    let t = happy_train(Fixture::new(
+        r#"[land_train]
+regenerate = ['touch first', 'test -f first && exit 37', 'touch "$COSMON_TRUST_DIR/ran"']
+paths = ['docs/']"#,
+        true,
+    ));
+    grant_train_trust(&t.fx);
+    t.assert_refused_naming(&check_without_trace(&t), "37", &t.base);
+    assert!(!t.fx.trust.join("ran").exists());
+}
+
+#[test]
+fn freshness_refuses_ignored_additions_and_deletions_outside_paths() {
+    let t = happy_train(Fixture::new(
+        "[land_train]\nregenerate = ['mkdir .worktrees && touch .worktrees/new && rm a.txt']\npaths = ['docs/']", true));
+    grant_train_trust(&t.fx);
+    let out = check_without_trace(&t);
+    for needle in ["outside", ".worktrees/new", "a.txt"] {
+        t.assert_refused_naming(&out, needle, &t.base);
+    }
+}
