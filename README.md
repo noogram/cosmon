@@ -83,10 +83,11 @@ Rust and installs as a single binary.
   confined. Cosmon does not sandbox what an adapter can read or send.
 - **Every claim points to its source, and you can refuse it.** Outputs retain
   their source links, mark unknowns, and require human sign-off before adoption:
-  they are drafts that require verification before they can be trusted. Each recorded step is
-  BLAKE3-sealed on disk as a **tamper-evident** trace; `cs verify` flags silent
-  edits. It detects accidental changes. Anyone who can rewrite both the files
-  and their fingerprints can make them match again.
+  they are drafts that require verification before they can be trusted.
+  Each recorded step is BLAKE3-sealed on disk, and `cs verify` flags a file
+  edited without its seal. This detects accidental changes only: anyone who can
+  rewrite both the files and their seals, including an agent running as your
+  user, can make them match again.
 - **Crash-recovery by construction.** State and history live in `.cosmon/` JSON
   files and git. Worker processes hold no authoritative state. Kill a worker, reboot the machine, or
   return later: a fresh worker resumes from the last recorded step.
