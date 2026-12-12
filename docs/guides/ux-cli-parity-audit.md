@@ -2,6 +2,14 @@
 
 # CLI and UI parity audit
 
+## Formula executor failures
+
+Gate and native failures reload state and conditionally collapse it, retaining
+concurrent metadata edits. A terminal state or changed lifecycle/progression is
+preserved; JSON `result` reports that retained status while the failure reason
+and event remain visible. A stale conditional write is retried once, then
+reported as a conflict. CLI flags, help and native UI controls are unchanged.
+
 ## Private plan hook
 
 The internal `cs plan-observation-hook ROOT WORKER [ACCOUNT_KEY]` pipe accepts
