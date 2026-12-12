@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-12
+
 - feat: With `[land_train]` configured, `cs land-train --check` and landing refuse stale generated files or unexpected writes on the assembled tip. Refs #266.
 
 - fix: `cs gates slot --configured` reports a missing `[gate_slots]` section, missing pool, zero bound, or unreadable configuration with its path on stderr, retaining exit 0 with the configured count and exit 3 otherwise. Refs #266.
@@ -4975,7 +4977,8 @@ release **is**, not how it was built.
   `#![deny(missing_docs)]` on the core, and CI gates on build, test, clippy,
   and fmt.
 
-[Unreleased]: https://github.com/noogram/cosmon/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/noogram/cosmon/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/noogram/cosmon/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/noogram/cosmon/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/noogram/cosmon/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/noogram/cosmon/compare/v0.9.0...v0.10.0
