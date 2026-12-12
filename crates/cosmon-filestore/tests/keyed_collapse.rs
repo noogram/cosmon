@@ -27,12 +27,14 @@ use cosmon_core::collapse_contract::{
 };
 use cosmon_core::error::CosmonError;
 use cosmon_core::id::{FleetId, FormulaId, MoleculeId};
+use cosmon_core::interaction::MoleculeLink;
 use cosmon_core::molecule::MoleculeStatus;
 use cosmon_filestore::FileStore;
 use cosmon_state::ops::collapse::{
     current_revision, execute, execute_with_hook, lookup_receipt, CollapseOutcome, CollapseRequest,
-    CollapseStage, KeyedCollapse, NoLeaseCheck,
+    CollapseStage, ExecuteError, KeyedCollapse, NoLeaseCheck,
 };
+use cosmon_state::ops::OpsError;
 use cosmon_state::{MoleculeData, StateStore};
 
 const KEY: &str = "broker-req-0001-abcdefgh";
@@ -187,6 +189,102 @@ fn lookup(state: &Path, id: &str) -> ReceiptLookup {
         &IdempotencyKey::parse(KEY).unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn keyed_commit_preserves_a_concurrent_link() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "task-20261016-beef";
+    let (_tmp, state) = seeded(&[MOL, source]);
+    let store = FileStore::new(&state);
+    let id = MoleculeId::new(MOL)?;
+    let link = MoleculeLink::BlockedBy {
+        source: MoleculeId::new(source)?,
+    };
+    let confirmed = condition(&state, MOL);
+    let result = execute_with_hook(
+        &store,
+        &state,
+        &NoLeaseCheck,
+        &caller(),
+        &id,
+        CollapseRequest::for_reason(REASON),
+        Some(confirmed.clone()),
+        Utc::now(),
+        &|stage| {
+            if stage == CollapseStage::Reserved {
+                // Nucleate adds the reverse edge under the fleet lock alone.
+                let _fleet = store.lock_fleet()?;
+                let (mut current, revision) = store.load_molecule_revisioned(&id)?;
+                assert_eq!(revision, confirmed.expect_revision);
+                current.typed_links.push(link.clone());
+                store.save_molecule(&id, &current)?;
+            }
+            Ok(())
+        },
+    );
+
+    let Err(ExecuteError::Collapse(error)) = result else {
+        panic!("a changed revision must abort the commit");
+    };
+    assert_eq!(error.tag(), "revision-conflict");
+    let (saved, revision) = store.load_molecule_revisioned(&id)?;
+    assert_ne!(revision, confirmed.expect_revision);
+    assert!(saved.typed_links.contains(&link));
+    assert_eq!(saved.status, MoleculeStatus::Running);
+    assert!(saved.collapse_receipt.is_none());
+    assert!(matches!(
+        lookup(&state, MOL),
+        ReceiptLookup::ReservedNotApplied { .. }
+    ));
+    assert_eq!(transition_events(&state, MOL), 0);
+    Ok(())
+}
+
+#[test]
+fn keyed_commit_on_unchanged_state_records_the_admitted_revision() {
+    let (_tmp, state) = seeded(&[MOL]);
+    let confirmed = condition(&state, MOL);
+    let result = keyed(&state, MOL, REASON, confirmed.clone(), &|_| Ok(()));
+    assert_eq!(result.outcome, CollapseOutcomeKind::Transitioned);
+    let ReceiptLookup::Committed(receipt) = lookup(&state, MOL) else {
+        panic!("missing committed receipt");
+    };
+    assert_eq!(receipt.previous_revision, confirmed.expect_revision);
+    assert_eq!(result.receipt, Some(receipt));
+}
+
+#[test]
+fn keyed_commit_replays_after_state_rename() -> Result<(), Box<dyn std::error::Error>> {
+    let (_tmp, state) = seeded(&[MOL]);
+    let confirmed = condition(&state, MOL);
+    let result = execute_with_hook(
+        &FileStore::new(&state),
+        &state,
+        &NoLeaseCheck,
+        &caller(),
+        &MoleculeId::new(MOL)?,
+        CollapseRequest::for_reason(REASON),
+        Some(confirmed.clone()),
+        Utc::now(),
+        &|stage| {
+            if stage == CollapseStage::StateSaved {
+                return Err(CosmonError::StateStore {
+                    reason: "stop before key commit".into(),
+                });
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    let ReceiptLookup::Committed(receipt) = lookup(&state, MOL) else {
+        panic!("the state rename must commit the receipt");
+    };
+    assert_eq!(transition_events(&state, MOL), 0);
+    let retry = keyed(&state, MOL, REASON, confirmed, &|_| Ok(()));
+    assert_eq!(retry.outcome, CollapseOutcomeKind::Replayed);
+    assert_eq!(retry.receipt, Some(receipt));
+    assert_eq!(transition_events(&state, MOL), 1);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
