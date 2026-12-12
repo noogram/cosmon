@@ -19,7 +19,7 @@ this stage.
 
 ## [Unreleased]
 
-## [0.12.0] — 2026-12-12
+## [0.12.0] — 2026-12-13
 
 - feat: With `[land_train]` configured, `cs land-train --check` and landing refuse stale generated files or unexpected writes on the assembled tip. Refs #266.
 
