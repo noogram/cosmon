@@ -172,3 +172,18 @@ regexes = ['''^AKIAABCDEFGHIJKLMNOP$''']
 paths = [
   '''crates/cosmon-core/src/presence\.rs$''',
 ]
+
+# W8 acceptance test: the scan tests plant a fake secret to prove the evidence
+# scanner refuses it, so the value has to look like one. Two values have been
+# planted over the file's history: one ending in `-planted-proof` and the
+# literal `w8-planted-opaque-secret-7f3a`. Residual width: generic-api-key
+# only, those two captured shapes, in this one file, in any commit. Any other
+# value in that file, or these values anywhere else, still reds.
+[[allowlists]]
+description = "W8 acceptance test: planted fake secret, not a credential."
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexes = ['''-planted-proof$''', '''^w8-planted-opaque-secret-7f3a$''']
+paths = [
+  '''tests/e2e/test_w8_acceptance\.py$''',
+]
