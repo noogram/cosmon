@@ -23,7 +23,7 @@
 //!   for a stored or transmitted field with a byte cap (an event payload, a
 //!   log line), where the cap is genuinely about size and not about width.
 //!
-//! Both cut on a whole character, so the result is valid UTF-8 for every
+//! All helpers cut on a whole character, so the result is valid UTF-8 for every
 //! possible budget — which is the property the tests assert exhaustively.
 
 /// Take the longest prefix of `s` whose rendered width is at most `budget`
@@ -84,14 +84,27 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
-/// Keep the final `max_bytes` bytes for diagnostics without adding a marker.
+/// Keep the longest suffix within `max_bytes` for size-bounded diagnostics.
+///
+/// Advance the cut past any partial character and add no truncation marker,
+/// so even a budget smaller than one character remains a strict byte limit.
 pub fn tail_bytes(s: &str, max_bytes: usize) -> &str {
-    &s[s.len().saturating_sub(max_bytes)..]
+    let mut cut = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    &s[cut..]
 }
 
-/// Keep the first `max_bytes` bytes for compact diagnostic identifiers.
+/// Keep the longest prefix within `max_bytes` for compact identifiers.
+///
+/// Back up before any partial character without adding a truncation marker.
 pub fn prefix_bytes(s: &str, max_bytes: usize) -> &str {
-    &s[..s.len().min(max_bytes)]
+    let mut cut = s.len().min(max_bytes);
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Keep gate and native failure tails within 500 bytes on UTF-8 character boundaries; render malformed Unicode patrol subjects and notarization keys without panicking.
+
 - fix: State missing worker exit codes explicitly in adapter conformance run-exit diagnostics while retaining event JSON.
 
 - fix: Use valid molecule IDs in the run-exit diagnostics conformance test so its assertions can run.
