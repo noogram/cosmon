@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Preserve concurrent molecule edits and transitions when formula gates or native steps fail; retry a conflicting conditional collapse once.
+
 - test: Order the evolve gate timeout fixture after prepare and assert the completed step.
 
 - fix: Preserve formula gate timeout verdicts on macOS when the process group leader has exited before final SIGKILL.
