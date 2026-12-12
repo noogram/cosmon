@@ -912,9 +912,28 @@ fn check_freshness(
     }
 
     // Compare against the pinned tree even if a command staged changes.
-    // Without --exclude-standard, ls-files includes ignored additions too.
     let mut changes = run_git(&["diff", "--no-renames", "--name-only", "-z", tip, "--"])?;
-    changes.extend(run_git(&["ls-files", "--others", "-z"])?);
+    changes.extend(run_git(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ])?);
+
+    // Ignored build products elsewhere are disposable. Only enumerate
+    // ignored additions under declared outputs, treating names literally.
+    let mut ignored = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+        "--",
+    ];
+    ignored.extend(config.paths.iter().map(String::as_str));
+    changes.extend(run_git(&ignored)?);
+
     let mut stale = Vec::new();
     let mut outside = Vec::new();
     for raw in changes.split(|b| *b == 0).filter(|p| !p.is_empty()) {

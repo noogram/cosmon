@@ -65,10 +65,12 @@ Both `cs land-train --check` and landing run the commands in order with
 `sh -c` from the root of a disposable local clone at the resolved tip,
 before taking any trunk lock. This includes retries. Commands must be
 idempotent and work without local files from the operator's checkout.
-The first command failure stops the check. Any difference left under
-`paths` means the output is stale. Changes elsewhere also block landing,
-including new ignored files. Put build caches and temporary output outside
-the clone or clean them up before the commands finish.
+The first command failure stops the check. Under `paths`, any change,
+deletion or addition (even an ignored file) means the output is stale.
+Elsewhere, tracked changes and non-ignored additions block landing, while
+ignored build products such as `target/` are allowed. For Cargo generators,
+set a shared `CARGO_TARGET_DIR` outside the clone to avoid a cold build on
+every check.
 
 Review the commands and their scripts before granting trust with `cs trust`.
 Trusted shell runs with your permissions and can write outside the clone.
