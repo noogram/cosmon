@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- feat: With `[land_train]` configured, `cs land-train --check` and landing refuse stale generated files or unexpected writes on the assembled tip. Refs #266.
+
 - fix: `cs gates slot --configured` reports a missing `[gate_slots]` section, missing pool, zero bound, or unreadable configuration with its path on stderr, retaining exit 0 with the configured count and exit 3 otherwise. Refs #266.
 
 - fix: A completed molecule reopened by a whisper no longer stays in the harvest queue. `cs complete` and the formula tails of `cs evolve` and `cs tackle` record the branch head in the molecule directory (`completion-head`); `cs status` and `cs peek --phase harvestable` leave a `Completed` molecule out while its pane reads as working or its branch has moved past that head, and name it with the reason (`harvestable.reopened` in `cs status --json`, `reopened` in `cs peek --json`). A second `cs complete` re-records the head and puts the molecule back. No lifecycle status is added. `docs/specs/HarvestReopen.tla` models the race, with a must-fail configuration without the guard and a must-pass one with it, both checked by the TLA+ workflow. Refs #266.
