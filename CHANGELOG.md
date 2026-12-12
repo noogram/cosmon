@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- test: Order the evolve gate timeout fixture after prepare and assert the completed step.
+
 - fix: Preserve formula gate timeout verdicts on macOS when the process group leader has exited before final SIGKILL.
 
 - fix: Enforce formula gate deadlines in tackle and evolve, terminating the process group and preserving captured output.

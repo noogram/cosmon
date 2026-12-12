@@ -55,6 +55,7 @@ fn timeout_fixture(root: &Path, evolve: bool, tree: bool) -> (String, std::path:
     } else {
         ""
     };
+    let needs = if evolve { "needs = ['prepare']\n" } else { "" };
     // The tree case lets the shell reap its child on TERM. The exec case
     // ignores TERM and requires the supervisor's KILL escalation.
     let command = if tree {
@@ -66,7 +67,7 @@ fn timeout_fixture(root: &Path, evolve: bool, tree: bool) -> (String, std::path:
         &formula,
         format!(
             "formula = 'deadline'\nversion = 1\nid_prefix = 'task'\n\n{first}\
-             [[steps]]\nid = 'check'\ntitle = 'Bounded gate'\n\
+             [[steps]]\nid = 'check'\n{needs}title = 'Bounded gate'\n\
              description = 'Stop at the deadline.'\ntimeout = 2\ncommand = \"{command}\"\n"
         ),
     )
@@ -98,7 +99,7 @@ fn assert_deadline(evolve: bool) {
         let (id, formula) = timeout_fixture(root, evolve, tree);
         let started = std::time::Instant::now();
         if evolve {
-            cs(
+            let response = cs(
                 root,
                 &[
                     "--json",
@@ -110,6 +111,8 @@ fn assert_deadline(evolve: bool) {
                     formula.to_str().unwrap(),
                 ],
             );
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["completed_step"], "prepare");
         } else {
             let response: serde_json::Value =
                 serde_json::from_str(&cs(root, &["--json", "tackle", &id])).unwrap();
