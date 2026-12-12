@@ -29,6 +29,11 @@ page only; no native UI control changes.
 
 ## Gate slots
 
+On macOS, final timeout escalation accepts an EPERM from signalling the group
+only after confirming the command leader has exited. This preserves the timeout
+verdict for formula gates in `cs tackle` and `cs evolve` and for `cs gates slot`;
+Linux supervision, command flags, help and native UI controls are unchanged.
+
 `cs gates slot [--pool <name>] [--configured] [--ready-file <path>] -- <command…>`
 runs a command while holding one slot of a pool sized by `[gate_slots]` in
 `.cosmon/config.toml` (`full_gate = N`, named pools under `[gate_slots.pools]`).
@@ -877,3 +882,11 @@ stderr contains multibyte characters. Gate JSON and terminal reasons use the
 same readable tail. `cs patrol --abandon` subject prefixes and `cs notarize
 verify` key prefixes also cut on character boundaries, including malformed
 input. No native or web rendering parity is established by this change.
+
+## Formula gate deadlines
+
+`cs tackle` and `cs evolve` supervise shell gate steps with the same deadline
+mechanism as `cs gates slot`: a separate process group receives TERM, then
+KILL after the grace period. A timeout collapses the molecule with a recorded
+timeout reason; captured stdout and stderr remain in `gate-output.log`.
+No native or web control changes in this increment.

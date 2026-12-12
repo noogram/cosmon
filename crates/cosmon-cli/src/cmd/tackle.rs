@@ -2751,16 +2751,12 @@ fn execute_gate(
     // clone until the operator vouches for the repository (`cs trust`).
     cosmon_cli::trust::ensure_trusted(&work_dir)?;
     let start = std::time::Instant::now();
-    let child_result = std::process::Command::new("sh")
-        .args(["-c", command])
-        .current_dir(&work_dir)
-        .output();
+    let child_result = super::gates::run_formula_gate(command, &work_dir, timeout_secs);
     let duration = start.elapsed();
     let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-    let timed_out = duration.as_secs() > timeout_secs;
 
     match child_result {
-        Ok(output) => {
+        Ok((output, timed_out)) => {
             write_gate_log(&mol_dir, &mol_id, &step.id, command, &output, duration_ms);
             let exit_code = output.status.code().unwrap_or(-1);
 
@@ -3457,7 +3453,7 @@ fn root_spawn_refusal_error(
 }
 
 /// Write captured gate output to `MOLECULE_DIR/gate-output.log`.
-fn write_gate_log(
+pub(super) fn write_gate_log(
     mol_dir: &Path,
     mol_id: &MoleculeId,
     step_id: &str,
@@ -3564,6 +3560,7 @@ fn handle_gate_failure(
     );
 
     mol.status = MoleculeStatus::Collapsed;
+    mol.collapse_reason = Some(reason.clone());
     mol.updated_at = Utc::now();
     store.save_molecule(mol_id, mol)?;
 
