@@ -877,3 +877,11 @@ stderr contains multibyte characters. Gate JSON and terminal reasons use the
 same readable tail. `cs patrol --abandon` subject prefixes and `cs notarize
 verify` key prefixes also cut on character boundaries, including malformed
 input. No native or web rendering parity is established by this change.
+
+## Formula gate deadlines
+
+`cs tackle` and `cs evolve` supervise shell gate steps with the same deadline
+mechanism as `cs gates slot`: a separate process group receives TERM, then
+KILL after the grace period. A timeout collapses the molecule with a recorded
+timeout reason; captured stdout and stderr remain in `gate-output.log`.
+No native or web control changes in this increment.

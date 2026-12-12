@@ -19,6 +19,8 @@ this stage.
 
 ## [Unreleased]
 
+- fix: Enforce formula gate deadlines in tackle and evolve, terminating the process group and preserving captured output.
+
 - fix: Keep gate and native failure tails within 500 bytes on UTF-8 character boundaries; render malformed Unicode patrol subjects and notarization keys without panicking.
 
 - fix: Keyed collapse now reports a conflict and preserves concurrent link updates when the target changes after reservation.
