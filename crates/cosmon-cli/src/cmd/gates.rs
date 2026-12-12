@@ -390,7 +390,22 @@ async fn supervise(
     }
     // Reap only after signalling the group. Even an exited leader pins its
     // PID until wait, and other members may still ignore the forwarded signal.
-    signal_group(group, Signal::SIGKILL)?;
+    let kill_result = signal_group(group, Signal::SIGKILL);
+    #[cfg(target_os = "macos")]
+    let kill_result = match kill_result {
+        Err(err) if timed_out && err.downcast_ref::<Errno>() == Some(&Errno::EPERM) => {
+            // macOS reports EPERM for a zombie-only group before its leader
+            // is reaped. Accept it only at timeout escalation, after checking
+            // our own child has exited; a live leader keeps the signal error.
+            if child.try_wait()?.is_some() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+        result => result,
+    };
+    kill_result?;
     let status = child.wait().await?;
     sample_output(&mut output, &mut observation);
     Ok(Supervised { status, timed_out })

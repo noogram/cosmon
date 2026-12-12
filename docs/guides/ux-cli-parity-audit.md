@@ -29,6 +29,11 @@ page only; no native UI control changes.
 
 ## Gate slots
 
+On macOS, final timeout escalation accepts an EPERM from signalling the group
+only after confirming the command leader has exited. This preserves the timeout
+verdict for formula gates in `cs tackle` and `cs evolve` and for `cs gates slot`;
+Linux supervision, command flags, help and native UI controls are unchanged.
+
 `cs gates slot [--pool <name>] [--configured] [--ready-file <path>] -- <command…>`
 runs a command while holding one slot of a pool sized by `[gate_slots]` in
 `.cosmon/config.toml` (`full_gate = N`, named pools under `[gate_slots.pools]`).
