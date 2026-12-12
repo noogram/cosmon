@@ -2779,7 +2779,7 @@ fn execute_gate(
                     store,
                     &events_path,
                     &mol_id,
-                    &mut updated,
+                    &updated,
                     step,
                     exit_code,
                     &stderr,
@@ -2792,9 +2792,7 @@ fn execute_gate(
         Err(e) => {
             let reason = format!("gate command failed to spawn: {e}");
             emit_gate_failed(&events_path, &mol_id, &step.id, -1, &reason);
-            updated.status = MoleculeStatus::Collapsed;
-            updated.updated_at = Utc::now();
-            store.save_molecule(&mol_id, &updated)?;
+            collapse_failed_step(store, &mol_id, &updated, &reason)?;
             return Err(anyhow::anyhow!(reason));
         }
     }
@@ -2848,10 +2846,7 @@ fn execute_native(
             },
             None,
         );
-        let mut updated = mol;
-        updated.status = MoleculeStatus::Collapsed;
-        updated.updated_at = Utc::now();
-        store.save_molecule(&mol_id, &updated)?;
+        collapse_failed_step(store, &mol_id, &mol, &reason)?;
         return Err(anyhow::anyhow!(reason));
     };
 
@@ -2923,9 +2918,7 @@ fn execute_native(
                 },
                 None,
             );
-            updated.status = MoleculeStatus::Collapsed;
-            updated.updated_at = Utc::now();
-            store.save_molecule(&mol_id, &updated)?;
+            let final_status = collapse_failed_step(store, &mol_id, &updated, &err_msg)?;
             if ctx.json {
                 let out_json = serde_json::json!({
                     "command": "tackle",
@@ -2934,7 +2927,7 @@ fn execute_native(
                     "step": step.id,
                     "native_fn": native_key,
                     "duration_ms": duration_ms,
-                    "result": "collapsed",
+                    "result": final_status,
                     "error": tail,
                 });
                 println!("{out_json}");
@@ -3530,7 +3523,7 @@ fn handle_gate_failure(
     store: &FileStore,
     events_path: &Path,
     mol_id: &MoleculeId,
-    mol: &mut MoleculeData,
+    mol: &MoleculeData,
     step: &cosmon_core::formula::Step,
     exit_code: i32,
     stderr: &str,
@@ -3559,10 +3552,7 @@ fn handle_gate_failure(
         &stderr_tail,
     );
 
-    mol.status = MoleculeStatus::Collapsed;
-    mol.collapse_reason = Some(reason.clone());
-    mol.updated_at = Utc::now();
-    store.save_molecule(mol_id, mol)?;
+    let final_status = collapse_failed_step(store, mol_id, mol, &reason)?;
 
     if ctx.json {
         let out = serde_json::json!({
@@ -3571,7 +3561,7 @@ fn handle_gate_failure(
             "mode": "gate",
             "step": step.id,
             "exit_code": exit_code,
-            "result": "collapsed",
+            "result": final_status,
             "reason": reason,
         });
         println!("{out}");
@@ -3579,6 +3569,40 @@ fn handle_gate_failure(
         eprintln!("💥 Gate failed: {mol_id} — {reason}");
     }
     Ok(())
+}
+
+/// Collapse a failed executor against fresh state, preserving concurrent edits.
+///
+/// A terminal state or a changed lifecycle/progression belongs to the actor
+/// that wrote it. Metadata-only edits are retained when collapsing. A writer
+/// racing the conditional save gets one reload before a conflict is returned.
+fn collapse_failed_step(
+    store: &dyn StateStore,
+    mol_id: &MoleculeId,
+    started: &MoleculeData,
+    reason: &str,
+) -> anyhow::Result<MoleculeStatus> {
+    for attempt in 0..2 {
+        let (mut current, revision) = store.load_molecule_revisioned(mol_id)?;
+        if matches!(
+            current.status,
+            MoleculeStatus::Completed | MoleculeStatus::Collapsed
+        ) || current.status != started.status
+            || current.current_step != started.current_step
+            || current.completed_steps != started.completed_steps
+        {
+            return Ok(current.status);
+        }
+        current.status = MoleculeStatus::Collapsed;
+        current.collapse_reason = Some(reason.to_owned());
+        current.updated_at = Utc::now();
+        match store.save_molecule_if_revision(mol_id, &current, &revision) {
+            Ok(()) => return Ok(current.status),
+            Err(cosmon_core::error::CosmonError::RevisionConflict(_)) if attempt == 0 => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("executor failure raced with another transition for {mol_id}")
 }
 
 /// Advance a molecule past a completed gate step.
@@ -11663,6 +11687,7 @@ mod issue61_pressure_check {
 
 #[cfg(test)]
 mod tests {
+    mod failure_revision;
     mod terminal_writers;
     mod worker_transport;
 
