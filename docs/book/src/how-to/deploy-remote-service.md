@@ -66,29 +66,48 @@ You need three binaries on the host: `cosmon-rpp-adapter`, `cs-oidc-mock`, and a
 compatible `cs`. Get them the signed-release way (no toolchain) or build them
 from source.
 
-First, make the target directory on the host. This guide calls it `$COSMON_HOME`.
+Replace `<remote>` with your SSH destination throughout. Set `COSMON_HOME` to
+the same absolute path in your local shell and the remote account's
+non-interactive shell. SSH does not normally forward this variable.
+Check both values before copying files.
 
 ```sh
-ssh <remote> "mkdir -p '$COSMON_HOME/bin' '$COSMON_HOME/state/security' '$COSMON_HOME/galaxies'"
+echo "${COSMON_HOME:?Set COSMON_HOME locally}"
+ssh <remote> '
+  set -eu
+  echo "${COSMON_HOME:?Set COSMON_HOME on the host}"
+  mkdir -p "$COSMON_HOME/bin" "$COSMON_HOME/state/security" "$COSMON_HOME/galaxies"
+'
 ```
 
 ### Route A: download the signed release bundle (recommended)
 
-Each release ships a `cosmon-service-<version>-<target>.tar.gz` (the fente + demo
-IdP) next to the `cs` CLI tarball. Pick the target matching the host. A static
-Linux box uses `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Both
-tarballs are cosign-signed and Rekor-anchored; verify them as in
-[Verify the binary's provenance](./verify-the-binary.md).
+Choose a [release](https://github.com/noogram/cosmon/releases/tag/v0.12.0)
+that includes both archives for the host. For Linux on ARM64, change the target
+to `aarch64-unknown-linux-musl`. Run this in a fresh directory with Cosign
+installed. Both archives must verify before extraction.
 
 ```sh
-ver=0.1.0
-target=x86_64-unknown-linux-musl
-base="https://github.com/noogram/cosmon/releases/download/v${ver}"
-curl -fsSLO "${base}/cosmon-service-${ver}-${target}.tar.gz"   # cosmon-rpp-adapter + cs-oidc-mock
-curl -fsSLO "${base}/cosmon-${ver}-${target}.tar.gz"           # cs
-tar xzf "cosmon-service-${ver}-${target}.tar.gz"
-tar xzf "cosmon-${ver}-${target}.tar.gz"
-scp cosmon-rpp-adapter cs-oidc-mock cs <remote>:$COSMON_HOME/bin/
+(
+  set -e
+  ver=0.12.0
+  target=x86_64-unknown-linux-musl
+  base="https://github.com/noogram/cosmon/releases/download/v${ver}"
+  service="cosmon-service-${ver}-${target}.tar.gz"
+  client="cosmon-${ver}-${target}.tar.gz"
+  for archive in "$service" "$client"; do
+    curl -fsSLO "${base}/${archive}"
+    curl -fsSLO "${base}/${archive}.sig"
+    curl -fsSLO "${base}/${archive}.pem"
+    cosign verify-blob \
+      --certificate-identity "https://github.com/noogram/cosmon/.github/workflows/release.yml@refs/tags/v${ver}" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --signature "${archive}.sig" --certificate "${archive}.pem" "$archive"
+  done
+  tar xzf "$service" cosmon-rpp-adapter cs-oidc-mock
+  tar xzf "$client" cs
+  scp cosmon-rpp-adapter cs-oidc-mock cs <remote>:"$COSMON_HOME/bin/"
+)
 ```
 
 ### Route B: build from source
@@ -113,13 +132,22 @@ scp target/x86_64-unknown-linux-musl/release/cosmon-rpp-adapter \
     /path/to/compatible/cs <remote>:$COSMON_HOME/bin/
 ```
 
-Install or configure Ollama on the remote host and make a model that fits its
-VRAM available. Initialise the `demo` galaxy and select the local adapter so
-`cs tackle` selects Ollama rather than an external coding-agent adapter:
+### Prepare a new demo galaxy after either route
+
+The host needs Git with a working commit identity and Ollama serving the model
+you substitute for `<your-model>`. A worker needs a Git commit to branch from.
+This example creates a new directory and an empty first commit on `main`.
+For an existing repository, check its history and configuration before adapting
+these steps. Do not append a second adapters table.
 
 ```sh
 ssh <remote> '
-  "$COSMON_HOME/bin/cs" init "$COSMON_HOME/galaxies/demo" --tenant demo
+  set -eu
+  root="${COSMON_HOME:?}/galaxies/demo"
+  mkdir "$root"
+  git -C "$root" init -b main
+  git -C "$root" commit --allow-empty -m "Initialize demo galaxy"
+  "$COSMON_HOME/bin/cs" init "$root" --tenant demo
   cat >> "$COSMON_HOME/galaxies/demo/.cosmon/config.toml" <<'"'"'EOF'"'"'
 
 [adapters]

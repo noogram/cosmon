@@ -107,14 +107,15 @@ machine-readable output.
 Background a wait on each molecule so you are notified as they finish:
 
 ```sh
-cs wait <A> &
-cs wait <B> &
-cs wait <C> &
+cs wait <A> --for completed &
+cs wait <B> --for completed &
+cs wait <C> --for completed &
 ```
 
 The `&` sends each wait to the background, so your shell stays responsive and all
-three notify you independently. As each molecule completes, close its loop with
-`cs done`:
+three report independently. For each ID, confirm `completed` with `cs observe`
+and review the branch before running the corresponding command below.
+A background job ending does not guarantee completion.
 
 ```sh
 cs done <A>

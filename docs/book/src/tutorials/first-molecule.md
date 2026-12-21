@@ -84,25 +84,21 @@ worker runs in the background tmux session while your shell stays free.
 
 ## Step 3: Wait for it
 
-You do not poll by hand. Ask cosmon to notify you:
+Wait for the molecule to reach the state required for review.
 
 ```sh
-cs wait task-20260711-a1b2
+cs wait task-20260711-a1b2 --for completed
 ```
 
-`cs wait` blocks until the molecule reaches a terminal state (completed or
-collapsed), then returns. While it blocks, the worker is stepping through the
-formula: implementing, then verifying, committing its work to the molecule's
-branch at each step.
+By default, `cs wait` succeeds on either `completed` or `collapsed`. The
+explicit target here allows only `completed`. On success, review the work
+on the worker's branch before moving to step 4.
 
-When `cs wait` returns, the molecule has finished its steps and marked itself
-**completed**, but its work remains on its own branch and has not reached your
-`main` yet.
-
-> **Tip.** In real use you background the wait (`cs wait <id> &`) so you can do
-> other things while the worker runs, and get notified on completion. For this
-> first run, a foreground wait is fine; it just sits there until the worker is
-> done.
+If the command fails, **stop before `cs done`**. Check
+`cs observe task-20260711-a1b2`. Exit 95 means the worker disappeared before
+reaching the target. See [Recover a crashed agent](../how-to/recover-crashed-agent.md).
+Exit 124 means the wait timed out. If the worker is still progressing, wait
+again. A collapsed molecule needs a review of the reason and any partial work.
 
 If you want to watch it work while you wait, open a second terminal and run
 `cs peek`, the fleet portal shown in the next tutorial.

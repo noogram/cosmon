@@ -62,8 +62,7 @@ ones, and writes a report:
 ```sh
 cs nucleate temp-review
 cs tackle <id>
-cs wait <id>
-cs done <id>
+cs wait <id> --for completed && cs done <id>
 ```
 
 The worker sweeps the backlog and produces a triage report: what it collapsed,
