@@ -287,10 +287,15 @@ This is the full loop a pilot runs by hand for a single unit of work:
 ```bash
 cs nucleate task-work --var topic="Write the intro section"   # create the molecule
 cs tackle <mol-id>                                            # put a worker on it
-cs wait <mol-id> &                                            # background: notified on completion
-# ...once the wait returns (or `cs peek` shows the molecule completed), then:
-cs done <mol-id>                                              # merge to main + tear down
+cs wait <mol-id> --for completed &                            # wait in the background
+# Confirm completed with cs observe <mol-id> and review the branch, then run:
+# cs done <mol-id>                                            # merge to main + tear down
 ```
+
+A default wait accepts both `completed` and `collapsed`. If the worker disappears
+before completion (exit 95) or the wait times out (124), inspect the molecule
+before proceeding. With `--for completed`, a collapsed molecule also ends in 124,
+only once the timeout expires.
 
 For a fleet, one script fans several workers out in parallel. The Wikipedia
 example turns a folder of PDFs into a cited, reviewed article: five agents write

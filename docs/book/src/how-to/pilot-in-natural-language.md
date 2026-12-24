@@ -124,7 +124,7 @@ and it resolves that into the cycle:
 ```sh
 cs nucleate task-work --var topic="fix the flaky parser test"
 cs tackle task-20260716-1a2b --adapter claude
-cs wait   task-20260716-1a2b
+cs wait   task-20260716-1a2b --for completed
 ```
 
 A statement that runs to more than a sentence belongs in a file instead, so it
@@ -135,9 +135,11 @@ being squeezed through shell quoting:
 cs nucleate task-work --var-file topic=enonce.md
 ```
 
-**Reread, correct, accept** is the loop measured against a real worker: `cs
-wait` returns as soon as the worker reaches `completed`, but its tmux pane,
-worktree, and branch all survive that state, so you can still act on it.
+If the wait fails, inspect the molecule before proceeding. After a successful
+wait for `completed`, a tmux worker's pane, branch and worktree remain available
+while its process stays alive. If the process exits, cosmon runs `cs done` by
+default; set [`[harvest] on_pane_died = "mark"`](../explanation/adapter.md) to
+prevent that.
 Reread with `cs peek` or `git diff main...feat/<id>`; if something is off, send
 a correction with `cs whisper <id> --file correction.md`. The fix lands as a
 new commit on the same branch. Only `cs done <id>` merges it, so use `cs
