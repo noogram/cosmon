@@ -19,11 +19,7 @@ this stage.
 
 ## [Unreleased]
 
-### Fixed
-
-- A nucleation could silently replace a molecule created the same day. Cosmon
-  now retries with a fresh ID when a draw is taken in any fleet or the legacy
-  store. If all 16 draws are taken, creation stops and reports the last ID.
+- fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 
 ## [0.12.0] — 2026-12-13
 
