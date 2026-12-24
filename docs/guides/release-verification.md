@@ -54,16 +54,16 @@ of the download against the formula, not provenance.
 Prove the binary on your PATH was signed by the cosmon release workflow:
 
 ```bash
-v=0.1.0
+v=0.12.0
 target=aarch64-apple-darwin          # match your platform
 base="https://github.com/noogram/cosmon/releases/download/v${v}"
 
-curl -sSLO "${base}/cosmon-${v}-${target}"        # raw binary we signed
-curl -sSLO "${base}/cosmon-${v}-${target}.sig"
-curl -sSLO "${base}/cosmon-${v}-${target}.pem"
+curl -fsSLO "${base}/cosmon-${v}-${target}"        # raw binary we signed
+curl -fsSLO "${base}/cosmon-${v}-${target}.sig"
+curl -fsSLO "${base}/cosmon-${v}-${target}.pem"
 
 cosign verify-blob \
-  --certificate-identity-regexp 'https://github.com/noogram/cosmon/.github/workflows/release.yml@.*' \
+  --certificate-identity "https://github.com/noogram/cosmon/.github/workflows/release.yml@refs/tags/v${v}" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --signature  "cosmon-${v}-${target}.sig" \
   --certificate "cosmon-${v}-${target}.pem" \
@@ -71,10 +71,9 @@ cosign verify-blob \
 # Verified OK
 ```
 
-`--certificate-identity-regexp` is the load-bearing pin: it asserts the
-certificate's subject is the cosmon `release.yml` workflow, not some other
-repo's workflow that happened to sign a blob. `--certificate-oidc-issuer` pins
-the token issuer to GitHub Actions. Swap the org if you forked.
+The certificate must name the Noogram release workflow at the selected tag.
+The issuer must be GitHub Actions. Use the version and platform of the binary
+you want to verify.
 
 To verify the binary already installed by brew (instead of the raw download),
 point the last argument at it — it is byte-identical to the signed binary
@@ -82,7 +81,7 @@ inside the tarball:
 
 ```bash
 cosign verify-blob \
-  --certificate-identity-regexp 'https://github.com/noogram/cosmon/.github/workflows/release.yml@.*' \
+  --certificate-identity "https://github.com/noogram/cosmon/.github/workflows/release.yml@refs/tags/v${v}" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --signature  "cosmon-${v}-${target}.sig" \
   --certificate "cosmon-${v}-${target}.pem" \

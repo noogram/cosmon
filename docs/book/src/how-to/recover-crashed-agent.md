@@ -1,93 +1,56 @@
 # Recover a crashed agent
 
-**Goal:** a worker died (the laptop rebooted, a tmux server was killed, a model
-call timed out) and a molecule is now stranded. This guide gets it moving again
-(or retires it) without losing any work.
+Start in the project that owns the molecule. Its state is on disk in
+`.cosmon/state/`, so a crash does not lose it. Replace the example ID with
+your own. Check the recorded state and the worker before starting a replacement.
 
-> The key fact that makes recovery cheap: cosmon keeps its truth on disk in
-> `.cosmon/state/`. Worker memory is not authoritative. A crash preserves every molecule;
-> it only *strands* the live worker that was driving it. Recovery is noticing the
-> strand and re-attaching a fresh worker. See
-> [Crash recovery](../explanation/crash-recovery.md) for the mechanism.
-
-There is no single `recover` verb. Recovery is a short sequence of one-decision
-commands: **scan, then decide one molecule at a time.**
-
-## When you need this
-
-- After a host reboot or an editor/IDE crash.
-- After a `SIGKILL` or OOM of a tmux server.
-- When `cs ensemble` shows molecules that say `running` but you cannot reach.
-- As the first move in any "something is wrong, I don't know what" triage.
-
-## Step 1: Scan for strands
-
-```sh
-cs patrol
-```
-
-`cs patrol` runs the fleet's health checks and surfaces molecules whose lifecycle
-says `running` but whose worker process is gone. For a read-only look that
-mutates nothing, use the anomaly catalog instead:
+## 1. Diagnose the interruption
 
 ```sh
 cs health
-```
-
-Both tell you the same thing: which molecules are stranded. `cs patrol` never
-silently re-tackles anything; it detects and reports; you pick the fix.
-
-## Step 2: Decide, one molecule at a time
-
-For each stranded molecule, choose exactly one verb:
-
-| Situation | Verb | What it does |
-|-----------|------|--------------|
-| The worker is alive but sitting idle mid-step | `cs resume <id>` | Re-propels the existing worker (a nudge to continue). |
-| The worker is genuinely dead, but the work is worth continuing | `cs resurrect <id>` | Revives the molecule with a **fresh** worker: the re-tackle after a crash. |
-| You want to park it and record why | `cs stuck <id> --reason "..."` | Freezes the molecule and notes the blocker. |
-| It is not worth recovering | `cs collapse <id> --reason "..."` | Terminates it permanently, with a reason on the record. |
-
-Example: a worker died on a molecule you still want:
-
-```sh
-cs resurrect task-20260711-a1b2
-```
-
-A fresh worker starts in a new tmux session, reads the molecule's on-disk trace,
-and picks up from where the state file says it was.
-
-## Step 3: Confirm it is moving
-
-```sh
+cs observe task-20260711-a1b2
 cs peek
 ```
 
-Select the recovered molecule (`j`/`k`) and press `p` to see its new worker's
-live pane. Or, for a one-shot check:
+`cs health` reports anomalies without changing state. A dead worker can leave
+a molecule `Running`. A plain `cs patrol` scan reports stalled workers and
+orphaned molecules but does not freeze or collapse a molecule.
+Check the recorded worktree for uncommitted changes and inspect the last step
+for effects that might already have happened.
 
-```sh
-cs observe task-20260711-a1b2
-```
+## 2. Choose a recovery path
 
-If a frozen molecule's blocker later clears, bring it back with:
+- **Live but idle.** Check the pane for a pending question. To nudge one worker,
+  use `cs resume --agent <worker-id>`. Use the worker ID from the fleet.
+- **Running with a dead tmux worker.** Confirm the session is dead. Check the
+  adapter and model you intend to use before starting another paid turn.
+  For example, to restart a Codex worker using the same model,
+  set `model` to its original model ID and run the command below.
+  `--force` can replace a live session, so do not use it to diagnose a slow worker.
 
-```sh
-cs thaw task-20260711-a1b2
-```
+  ```sh
+  cs tackle task-20260711-a1b2 --force --adapter codex --model "${model:?Set the original model ID}"
+  ```
 
-## Scope
+- **Frozen with a dead session.** `cs resurrect <id>` starts a **Claude**
+  worker. Use it only if you intend to launch Claude, the molecule has both
+  `prompt.md` and `briefing.md` in its state directory, and the transport
+  is not pinned to Exec. A frozen status alone does not guarantee these
+  prerequisites. To resume a worker parked with `cs freeze`, see
+  [`cs thaw`](../reference/lifecycle.md#cs-thaw), which takes a worker ID.
+- **Blocked or abandoned.** To record a blocker on active work and
+  freeze the molecule, use `cs stuck <id> --reason "..."`. To abandon it, use
+  `cs collapse <id> --reason "..."` and record what happened to any partial work.
 
-Recovery is **project-local**: these verbs act on molecules in the current
-project's `.cosmon/state/`, discovered by walking up from your working directory.
-For another project, run the same verbs from that project's directory. `Pending`,
-`Completed`, and `Collapsed` molecules are never "stranded"; only `running`
-molecules with a dead worker are.
+## 3. Check progress
+
+Run `cs observe task-20260711-a1b2` again and check the current step.
+For a tmux worker, select the molecule in `cs peek` and press `p` to inspect
+the live pane. If the restart failed, read the diagnostic before retrying.
 
 ## See also
 
-- [Crash recovery](../explanation/crash-recovery.md): why a crash loses nothing.
+- [Crash recovery](../explanation/crash-recovery.md): what survives a restart.
 - [The three regimes](../explanation/regimes.md): who is entitled to move a
   molecule forward.
-- [Molecule lifecycle reference](../reference/lifecycle.md): every recovery verb
-  in full.
+- [Fleet commands](../reference/fleet.md) and [execution commands](../reference/execution.md).

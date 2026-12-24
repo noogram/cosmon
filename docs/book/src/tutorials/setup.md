@@ -136,8 +136,8 @@ user-manager, and power-boundary steps in
 
 ## Step 4: Initialise a project
 
-Pick any repository you want cosmon to track (a Rust crate, a research repo, a
-plain folder of notes) and, from its root, run:
+Choose a Git repository with at least one commit. A worker needs that commit
+to create its branch and worktree. Run these commands from the repository root.
 
 ```sh
 cd ~/path/to/your/project
@@ -162,7 +162,7 @@ them up front is what makes cosmon removable:
 | `<project>/.cosmon/` | all project state: molecules, event logs, formulas, config | `rm -rf .cosmon` |
 | `<project>/.gitleaks.toml` | the secret-scan baseline `cs done` uses before it merges; scaffolded only if you do not already have one, and never overwritten | `rm .gitleaks.toml` |
 | `<config>/cosmon/consent.toml` | your answer to the one-time telemetry-sharing question. It is deliberately kept *out* of the project so a sharing toggle never shows up in `git log`. Deny-by-default: when the question cannot be asked (no terminal), a decline is recorded without asking. Revisit it with `cs opt-in-share --status`. | `rm` that file |
-| `<data>/neurion/auto-register.jsonl` | an append-only hint file for [neurion](https://github.com/noogram/neurion), if you use it; harmless and unread otherwise | `rm` that file |
+| `<data>/neurion/auto-register.jsonl` | an append-only hint file for Neurion, if you use it; harmless and unread otherwise | `rm` that file |
 
 `<config>` and `<data>` are your platform's standard directories:
 `~/Library/Application Support` for both on macOS; `~/.config` and

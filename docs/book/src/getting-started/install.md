@@ -80,40 +80,34 @@ If you installed elsewhere (`--dir`, `COSMON_INSTALL_DIR`, or the
 
 ### The same route, verifying the installer first
 
-The installer **is** signed. Every release publishes it as
-`cosmon-install-<version>.sh` with a `.sig` and a `.pem` beside it, keyless and
-Rekor-anchored like the binaries. But piping it into `sh` consumes it before
-anything could check that signature, so on the one-liner above the signature
-does no work. Reported by an external reader on issue #32, and correct: the
-bytes served at that URL are byte-identical to the signed asset today, which is
-exactly the property an attacker at the CDN or in the TLS path would change.
-
-The convenience route stays. If you would rather check before you run on a
-shared machine, in CI, or the first time you install cosmon anywhere, download
-the versioned asset, verify it, then run it:
+The one-line command above does not verify any signature. To verify the
+installer before running it, use a fresh directory and install
+Cosign first. Choose a release that publishes the script, signature and
+certificate together. This example verifies the script and requests the same
+version of Cosmon.
 
 ```sh
-ver=0.12.0                                  # the release you want
-base="https://github.com/noogram/cosmon/releases/download/v${ver}"
-curl -fsSLO "${base}/cosmon-install-${ver}.sh"
-curl -fsSLO "${base}/cosmon-install-${ver}.sh.sig"
-curl -fsSLO "${base}/cosmon-install-${ver}.sh.pem"
-
-cosign verify-blob \
-  --certificate-identity-regexp 'https://github.com/.*/cosmon/.github/workflows/release.yml@.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --signature  "cosmon-install-${ver}.sh.sig" \
-  --certificate "cosmon-install-${ver}.sh.pem" \
-  "cosmon-install-${ver}.sh" \
-  && sh "cosmon-install-${ver}.sh"
+(
+  set -e
+  ver=0.12.0
+  base="https://github.com/noogram/cosmon/releases/download/v${ver}"
+  script="cosmon-install-${ver}.sh"
+  curl -fsSLO "${base}/${script}"
+  curl -fsSLO "${base}/${script}.sig"
+  curl -fsSLO "${base}/${script}.pem"
+  cosign verify-blob \
+    --certificate-identity "https://github.com/noogram/cosmon/.github/workflows/release.yml@refs/tags/v${ver}" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --signature "${script}.sig" --certificate "${script}.pem" "${script}"
+  sh "${script}" --version "v${ver}"
+)
 ```
 
-`cosign verify-blob` exits non-zero on anything it cannot tie back to
-`release.yml` at a cosmon tag, and the `&&` is what makes that exit status
-refuse to run the script. Everything after that is the same installer doing the
-same sha256 check on the same tarballs. You have only moved the trust boundary
-from *the endpoint served me these bytes* to *this workflow, at this tag,
-produced them*.
+A failed download or signature check stops the subshell before installation.
+The certificate identity names the repository, workflow and exact tag. The
+installer defaults to the latest release unless you pass `--version`. It checks
+the archive against `SHA256SUMS`. To verify the binary's signature separately,
+follow [Verify the binary's provenance](../how-to/verify-the-binary.md).
 
 ### What that one line actually does
 

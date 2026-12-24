@@ -37,20 +37,24 @@ left off; nothing is lost between fires.
 
 ## Pattern B: a hand-rolled tackle/done loop
 
-For full control, script the Transactional Core verbs directly. This walks a
-linear chain sequentially, one molecule per scheduler tick or all at once:
+If the scheduler may merge completed work automatically, pass the molecule
+IDs as arguments to this shell script in dependency order. A failure at any
+step stops the chain and preserves that command's exit code.
 
 ```sh
-for mol in <A> <B> <C>; do
-    cs tackle "$mol"     # spawn one worker on this node
-    cs wait "$mol"       # block until it reaches a terminal state
-    cs done "$mol"       # merge its branch, tear down, unblock the next
+for mol in "$@"; do
+    cs tackle "$mol" || exit "$?"
+    cs wait "$mol" --for completed || exit "$?"
+    cs done "$mol" || exit "$?"
 done
 ```
 
-`cs tackle` puts a molecule into motion; `cs wait` blocks until it finishes;
-`cs done` merges and cleans up. Your scheduler decides *when* to run the loop;
-cosmon decides *what* each step means.
+The default wait also accepts `collapsed`. Here only `completed` permits
+the merge. Exit 95 means the worker disappeared before the target was reached.
+Exit 124 means the wait timed out (600 seconds by default), which is also how
+a collapsed molecule ends this wait. Inspect the
+molecule with `cs observe <id>` before deciding whether to wait longer,
+[recover the worker](./recover-crashed-agent.md), or abandon the chain.
 
 ## Pattern C: the built-in patrol scheduler
 

@@ -134,11 +134,18 @@ cs peek
 right. Press `p` to drop into the live pane of the selected worker, `q` to come
 back up. Never use `tmux attach`; it breaks the agent's rendering.
 
-To block until the work is finished instead of watching it:
+To wait for completion, run the following command.
 
 ```sh
-cs wait task-20260711-a1b2
+cs wait task-20260711-a1b2 --for completed
 ```
+
+Proceed only after a successful wait and a review of the work. The default
+wait also accepts `collapsed`. If this command fails, inspect the molecule
+with `cs observe task-20260711-a1b2`. Exit 95 means the worker disappeared
+before completion and 124 means the wait timed out. A molecule that collapses
+does not end this wait early: it also returns 124 at the timeout. See
+[Your first molecule](../tutorials/first-molecule.md#step-3-wait-for-it).
 
 ## 6. Close the loop
 
