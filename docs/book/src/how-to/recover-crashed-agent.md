@@ -1,6 +1,7 @@
 # Recover a crashed agent
 
-Start in the project that owns the molecule. Replace the example ID with
+Start in the project that owns the molecule. Its state is on disk in
+`.cosmon/state/`, so a crash does not lose it. Replace the example ID with
 your own. Check the recorded state and the worker before starting a replacement.
 
 ## 1. Diagnose the interruption
@@ -12,7 +13,8 @@ cs peek
 ```
 
 `cs health` reports anomalies without changing state. A dead worker can leave
-a molecule `Running`. A plain `cs patrol` scan does not automatically freeze it.
+a molecule `Running`. A plain `cs patrol` scan reports stalled workers and
+orphaned molecules but does not freeze or collapse a molecule.
 Check the recorded worktree for uncommitted changes and inspect the last step
 for effects that might already have happened.
 
@@ -36,8 +38,8 @@ for effects that might already have happened.
   is not pinned to Exec. A frozen status alone does not guarantee these
   prerequisites. To resume a worker parked with `cs freeze`, see
   [`cs thaw`](../reference/lifecycle.md#cs-thaw), which takes a worker ID.
-- **Blocked or abandoned.** To record a blocker on active work, use
-  `cs stuck <id> --reason "..."`. To abandon it, use
+- **Blocked or abandoned.** To record a blocker on active work and
+  freeze the molecule, use `cs stuck <id> --reason "..."`. To abandon it, use
   `cs collapse <id> --reason "..."` and record what happened to any partial work.
 
 ## 3. Check progress

@@ -136,7 +136,10 @@ cs nucleate task-work --var-file topic=enonce.md
 ```
 
 If the wait fails, inspect the molecule before proceeding. After a successful
-wait for `completed`, the branch and worktree remain available for review.
+wait for `completed`, a tmux worker's pane, branch and worktree remain available
+while its process stays alive. If the process exits, cosmon runs `cs done` by
+default; set [`[harvest] on_pane_died = "mark"`](../explanation/adapter.md) to
+prevent that.
 Reread with `cs peek` or `git diff main...feat/<id>`; if something is off, send
 a correction with `cs whisper <id> --file correction.md`. The fix lands as a
 new commit on the same branch. Only `cs done <id>` merges it, so use `cs

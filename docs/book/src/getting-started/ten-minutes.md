@@ -143,7 +143,8 @@ cs wait task-20260711-a1b2 --for completed
 Proceed only after a successful wait and a review of the work. The default
 wait also accepts `collapsed`. If this command fails, inspect the molecule
 with `cs observe task-20260711-a1b2`. Exit 95 means the worker disappeared
-before completion and 124 means the wait timed out. See
+before completion and 124 means the wait timed out. A molecule that collapses
+does not end this wait early: it also returns 124 at the timeout. See
 [Your first molecule](../tutorials/first-molecule.md#step-3-wait-for-it).
 
 ## 6. Close the loop

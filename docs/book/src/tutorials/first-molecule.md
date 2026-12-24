@@ -98,7 +98,12 @@ If the command fails, **stop before `cs done`**. Check
 `cs observe task-20260711-a1b2`. Exit 95 means the worker disappeared before
 reaching the target. See [Recover a crashed agent](../how-to/recover-crashed-agent.md).
 Exit 124 means the wait timed out. If the worker is still progressing, wait
-again. A collapsed molecule needs a review of the reason and any partial work.
+again. A collapsed molecule does not end this wait early (it returns 124 at the
+timeout); review the reason and any partial work.
+
+To keep your shell free, you can background the wait
+(`cs wait <id> --for completed &`); confirm `completed` with `cs observe`
+before `cs done`.
 
 If you want to watch it work while you wait, open a second terminal and run
 `cs peek`, the fleet portal shown in the next tutorial.

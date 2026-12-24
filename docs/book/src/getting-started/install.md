@@ -80,7 +80,8 @@ If you installed elsewhere (`--dir`, `COSMON_INSTALL_DIR`, or the
 
 ### The same route, verifying the installer first
 
-To verify the installer before running it, use a fresh directory and install
+The one-line command above does not verify any signature. To verify the
+installer before running it, use a fresh directory and install
 Cosign first. Choose a release that publishes the script, signature and
 certificate together. This example verifies the script and requests the same
 version of Cosmon.

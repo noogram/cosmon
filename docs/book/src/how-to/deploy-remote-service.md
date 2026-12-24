@@ -106,7 +106,7 @@ installed. Both archives must verify before extraction.
   done
   tar xzf "$service" cosmon-rpp-adapter cs-oidc-mock
   tar xzf "$client" cs
-  scp cosmon-rpp-adapter cs-oidc-mock cs <remote>:"$COSMON_HOME/bin/"
+  scp cosmon-rpp-adapter cs-oidc-mock cs <remote>:"${COSMON_HOME:?}/bin/"
 )
 ```
 
