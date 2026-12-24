@@ -11,13 +11,12 @@
 //! bytes an operator did not write:
 //!
 //! - **Nothing outside the destination is written.** Every copied path is a
-//!   relative path validated by
-//!   [`check_bundle_path`](cosmon_core::spore::check_bundle_path) and joined
-//!   onto the destination, and every entry is copied only if
-//!   `symlink_metadata` says it is a regular file or a directory. A symlink in
-//!   a fetched bundle is refused, not followed: following one would let
-//!   `spore.toml -> /etc/passwd` place arbitrary bytes under a name the
-//!   operator trusts, and `docs -> /` make the copy unbounded.
+//!   relative path validated by [`check_bundle_path`] and joined onto the
+//!   destination, and every entry is copied only if `symlink_metadata` says it
+//!   is a regular file or a directory. A symlink in a fetched bundle is
+//!   refused, not followed: following one would let `spore.toml -> /etc/passwd`
+//!   place arbitrary bytes under a name the operator trusts, and `docs -> /`
+//!   make the copy unbounded.
 //! - **The temporary checkout outlives nothing.** The `TempDir` is owned by
 //!   the returned `FetchedBundle`, so the clone is removed when the caller
 //!   drops it, whether the install succeeded or refused.
