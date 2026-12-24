@@ -499,6 +499,24 @@ pub fn decay(
     request: &DecayRequest<'_>,
     effects: &dyn InteractionEffects,
 ) -> Result<DecayView, DecayError> {
+    decay_with_rng(
+        store,
+        state_dir,
+        formulas_dir,
+        request,
+        effects,
+        &mut rand::thread_rng(),
+    )
+}
+
+pub(super) fn decay_with_rng(
+    store: &dyn StateStore,
+    state_dir: &Path,
+    formulas_dir: &Path,
+    request: &DecayRequest<'_>,
+    effects: &dyn InteractionEffects,
+    rng: &mut impl rand::Rng,
+) -> Result<DecayView, DecayError> {
     ensure_decay_count_is_heterogeneous(request.source, request.count)?;
 
     let mut source = load(store, request.source).map_err(|e| match e {
@@ -526,7 +544,7 @@ pub fn decay(
 
     let store_err = |e: CosmonError| DecayError::StoreUnavailable(e.to_string());
     let mut product_ids = Vec::new();
-    let mut rng = rand::thread_rng();
+
     for _ in 0..request.count {
         let nuc = core_nucleate(
             NucleateRequest {
@@ -534,7 +552,7 @@ pub fn decay(
                 variables: source.variables.clone(),
                 assign: source.assigned_worker.clone(),
             },
-            &mut rng,
+            rng,
         )
         .map_err(|e| DecayError::NucleateFailed(e.to_string()))?;
         let product = product_molecule(
@@ -680,6 +698,24 @@ pub fn merge(
     request: &MergeRequest<'_>,
     effects: &dyn InteractionEffects,
 ) -> Result<MergeView, MergeError> {
+    merge_with_rng(
+        store,
+        state_dir,
+        formulas_dir,
+        request,
+        effects,
+        &mut rand::thread_rng(),
+    )
+}
+
+pub(super) fn merge_with_rng(
+    store: &dyn StateStore,
+    state_dir: &Path,
+    formulas_dir: &Path,
+    request: &MergeRequest<'_>,
+    effects: &dyn InteractionEffects,
+    rng: &mut impl rand::Rng,
+) -> Result<MergeView, MergeError> {
     if request.sources.len() < 2 {
         return Err(MergeError::TooFewSources);
     }
@@ -718,7 +754,7 @@ pub fn merge(
             variables: merged_vars,
             assign: sources[0].assigned_worker.clone(),
         },
-        &mut rand::thread_rng(),
+        rng,
     )
     .map_err(|e| MergeError::NucleateFailed(e.to_string()))?;
 

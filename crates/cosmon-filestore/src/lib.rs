@@ -1478,6 +1478,10 @@ pub(crate) fn trunk_lock_env_serial() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/harness/molecule_snapshot.rs"
+    ));
     mod terminal_writes;
 
     use std::collections::HashMap;
@@ -1498,6 +1502,82 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = FileStore::new(tmp.path());
         (tmp, store)
+    }
+
+    #[test]
+    fn collision_refuses_any_live_directory() {
+        for layout in [
+            "fleets/default/molecules",
+            "fleets/other/molecules",
+            "ops/molecules",
+        ] {
+            for has_state in [true, false] {
+                let (tmp, store) = make_store();
+                let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+                let dir = tmp.path().join(layout).join(data.id.as_str());
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("prompt.md"), b"original").unwrap();
+                if has_state {
+                    // Even an unreadable record reserves its id.
+                    fs::write(dir.join("state.json"), b"damaged").unwrap();
+                }
+                let before = snapshot(&dir);
+                assert!(matches!(store.create_molecule(&data),
+                    Err(CosmonError::MoleculeAlreadyExists(id)) if id == data.id));
+                assert_eq!(snapshot(&dir), before);
+                if layout != "fleets/default/molecules" {
+                    assert!(!tmp
+                        .path()
+                        .join("fleets/default/molecules")
+                        .join(data.id.as_str())
+                        .exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collision_concurrent_creators_publish_only_the_winner() {
+        let (tmp, store) = make_store();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let jobs = ["alpha", "beta"].map(|fleet| {
+                let start = &start;
+                let writer = FileStore::new(tmp.path());
+                scope.spawn(move || {
+                    let mut data = sample_molecule("cafe", MoleculeStatus::Pending, Some(fleet));
+                    data.fleet_id = FleetId::new(fleet).unwrap();
+                    start.wait();
+                    let outcome = writer.create_molecule(&data);
+                    (data, outcome)
+                })
+            });
+            jobs.map(|job| job.join().unwrap())
+        });
+        let mut winners = 0;
+        for (data, outcome) in results {
+            match outcome {
+                Ok(()) => {
+                    winners += 1;
+                    assert_eq!(
+                        serde_json::to_value(store.load_molecule(&data.id).unwrap()).unwrap(),
+                        serde_json::to_value(&data).unwrap()
+                    );
+                }
+                Err(CosmonError::MoleculeAlreadyExists(id)) => {
+                    assert_eq!(id, data.id);
+                    assert!(!tmp
+                        .path()
+                        .join("fleets")
+                        .join(data.fleet_id.as_str())
+                        .join("molecules")
+                        .join(id.as_str())
+                        .exists());
+                }
+                Err(e) => panic!("unexpected creation error: {e}"),
+            }
+        }
+        assert_eq!(winners, 1);
     }
 
     fn sample_fleet() -> Fleet {

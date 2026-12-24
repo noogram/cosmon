@@ -1043,6 +1043,7 @@ fn run_single(
 ) -> anyhow::Result<()> {
     let formula = load_formula(formulas_dir, formula_name)?;
     let (result, _path) = nucleate_and_persist(
+        &mut rand::thread_rng(),
         &formula,
         variables,
         assign,
@@ -1124,6 +1125,7 @@ fn run_from_declarations(
         }
 
         let (result, _mol_path) = nucleate_and_persist(
+            &mut rand::thread_rng(),
             &formula,
             declaration.variables.clone(),
             declaration.assign.as_deref(),
@@ -1263,6 +1265,7 @@ pub(crate) struct SporeNucleation<'a> {
 /// shell can map the node alias to the freshly-minted [`MoleculeId`].
 pub(crate) fn nucleate_for_spore(req: SporeNucleation<'_>) -> anyhow::Result<NucleateResult> {
     let (result, _dir) = nucleate_and_persist(
+        &mut rand::thread_rng(),
         req.formula,
         req.variables,
         None,
@@ -1337,6 +1340,7 @@ fn validate_adapter_pin_grammar(name: &str) -> anyhow::Result<String> {
 /// with a descriptive error.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn nucleate_and_persist(
+    rng: &mut impl rand::Rng,
     formula: &Formula,
     variables: HashMap<String, String>,
     assign: Option<&str>,
@@ -1383,7 +1387,7 @@ fn nucleate_and_persist(
             variables,
             assign: assign_id,
         },
-        &mut rand::thread_rng(),
+        rng,
     )
     .map_err(|e| anyhow::anyhow!("nucleation failed: {e}"))?;
 
@@ -1995,8 +1999,115 @@ fn emit_event(
 
 #[cfg(test)]
 mod tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/harness/molecule_snapshot.rs"
+    ));
     use super::*;
     use cosmon_filestore::StateDirOrigin;
+
+    fn draw(
+        state: &Path,
+        rng: &mut impl rand::Rng,
+        blocks: &[MoleculeId],
+    ) -> anyhow::Result<(NucleateResult, PathBuf)> {
+        let formula = Formula::parse(
+            r#"
+formula = "task-work"
+version = 1
+description = "collision test"
+id_prefix = "task"
+[[steps]]
+id = "first"
+title = "First"
+description = "do it"
+"#,
+        )?;
+        nucleate_and_persist(
+            rng,
+            &formula,
+            HashMap::new(),
+            None,
+            None,
+            Default::default(),
+            None,
+            &FleetId::new("default")?,
+            state,
+            &[],
+            blocks,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            None,
+            100,
+            None,
+            None,
+            vec![],
+        )
+    }
+
+    #[test]
+    fn collision_cli_preserves_first_directory() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let (first, dir) = draw(&state, &mut StdRng::seed_from_u64(42), &[]).unwrap();
+        let before = snapshot(&dir);
+        let (second, next) = draw(&state, &mut StdRng::seed_from_u64(42), &[]).unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(second.id.prefix(), "task");
+        assert_eq!(snapshot(&dir), before);
+        assert_eq!(
+            FileStore::new(&state).load_molecule(&second.id).unwrap().id,
+            second.id
+        );
+        for file in ["briefing.md", "prompt.md", "log.md"] {
+            assert!(fs::read_to_string(next.join(file))
+                .unwrap()
+                .contains(second.id.as_str()));
+        }
+    }
+
+    #[test]
+    fn collision_cli_exhaustion_leaves_state_unchanged() {
+        use rand::rngs::mock::StepRng;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let (target, _) = draw(&state, &mut StepRng::new(1, 0), &[]).unwrap();
+        let (taken, _) = draw(&state, &mut StepRng::new(2, 0), &[]).unwrap();
+        // Reserve both sides of midnight, including the per-id lock file.
+        let tomorrow = chrono::NaiveDate::parse_from_str(taken.id.date(), "%Y%m%d")
+            .unwrap()
+            .succ_opt()
+            .unwrap();
+        let next = MoleculeId::new(format!(
+            "task-{}-{}",
+            tomorrow.format("%Y%m%d"),
+            taken.id.suffix()
+        ))
+        .unwrap();
+        let store = FileStore::new(&state);
+        let mut reserved = store.load_molecule(&taken.id).unwrap();
+        reserved.id = next.clone();
+        store.save_molecule(&next, &reserved).unwrap();
+        assert!(state.join("events.jsonl").is_file());
+        let before = snapshot(&state);
+        let error = draw(&state, &mut StepRng::new(2, 0), &[target.id])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("16")
+                && (error.contains(taken.id.as_str()) || error.contains(next.as_str())),
+            "{error}"
+        );
+        assert_eq!(snapshot(&state), before);
+    }
 
     #[test]
     fn adapter_pin_grammar_accepts_valid_names_and_trims() {
