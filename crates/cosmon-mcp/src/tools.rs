@@ -638,7 +638,6 @@ impl CosmonService {
     #[tool(
         description = "Create a molecule (work unit) from a formula template. IMPORTANT: A molecule does nothing on its own — it must be assigned to a running worker via the 'assign' parameter. If assigned_worker is null in the response, the molecule is PENDING and no agent will process it. PREREQUISITES: Check cosmon_ensemble first to verify workers exist. WORKFLOW: cosmon_ensemble (check fleet) → cosmon_nucleate (create + assign) → cosmon_evolve (advance steps). Returns molecule ID, status, and next steps. MOLECULE KINDS (passed via 'kind' param): idea, task, decision, issue, signal, deliberation — the cognitive nature of the molecule, orthogonal to the formula. Use 'deliberation' with the 'deep-think' formula to run a structured multi-perspective panel. SURFACE SYNC: Surfaces (STATUS.md, ISSUES.md, IDEAS.md, DELIBERATIONS.md, GitHub Issues) are auto-generated from state — after this call (or a batch of mutations), run `cs reconcile` to refresh them. DO NOT edit those files directly; edits are overwritten. BLOCKING DEPENDENCIES (ADR-016): Use 'blocks' to declare molecules this one blocks (they cannot progress until this completes), or 'blocked_by' for the reverse direction. Symmetry is maintained automatically — every referenced target gains the reciprocal link. Targets must already exist. Use cosmon_observe to inspect the full DAG after creation. CHILDREN OF A DELIBERATION (deep-think path 1): when nucleating children from a deliberation outcomes step, you MUST pass 'blocked_by=[delib_id]' to establish the typed MoleculeLink::BlockedBy edge — textual references inside the child topic are NOT sufficient. `cs deps --transitive` and the DagPolicy walker follow only typed edges; a parent id mentioned in free text is invisible to the graph. Regression: delib-20260409-b22c produced three orphaned children that did not appear in `cs deps --transitive` because this flag was missed."
     )]
-    #[allow(clippy::too_many_lines)]
     fn cosmon_nucleate(
         &self,
         Parameters(params): Parameters<NucleateParams>,
@@ -1723,18 +1722,17 @@ impl CosmonService {
     #[tool(
         description = "HOMOGENEOUS decay only — split one molecule into N children that all share the parent's variables (same topic/scope verbatim). The source must be an 'idea' or 'issue' kind and completes; products are nucleated with the given formula and each gets a typed DecayedFrom link. Use for genuinely uniform splits (e.g. 3 identical review slots). DO NOT use for heterogeneous decomposition — if the children have distinct topics, scopes, or dependencies (e.g. a deliberation synthesis enumerating N different follow-up tasks), call cosmon_nucleate per child instead and wire dependencies manually via blocks/blocked-by. SURFACE SYNC: Mutates state — run `cs reconcile` after to refresh STATUS.md / ISSUES.md / IDEAS.md / GitHub. DO NOT hand-edit those files."
     )]
-    #[allow(clippy::too_many_lines)] // ADR-062 added the `collapse_cause: None` field which pushed this past the 100-line limit; refactoring is out of scope for the K3 minimum hook.
     fn cosmon_decay(
         &self,
         Parameters(params): Parameters<DecayParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.decay_with_rng(params, &mut rand::thread_rng())
+        self.decay_with_rng(&params, &mut rand::thread_rng())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)] // ADR-062 added the `collapse_cause: None` field which pushed this past the 100-line limit; refactoring is out of scope for the K3 minimum hook.
     fn decay_with_rng(
         &self,
-        params: DecayParams,
+        params: &DecayParams,
         rng: &mut impl rand::Rng,
     ) -> Result<CallToolResult, McpError> {
         let source_id = MoleculeId::new(&params.source)
@@ -1872,18 +1870,17 @@ impl CosmonService {
     #[tool(
         description = "Merge multiple molecules into one synthesis (N → 1). Sources must be 'task', 'idea', or 'issue' kind. All sources complete; a new product molecule is nucleated with the given formula. Use this when research converges into a decision or tasks consolidate. SURFACE SYNC: Mutates state — run `cs reconcile` after to refresh STATUS.md / ISSUES.md / GitHub. DO NOT hand-edit those files."
     )]
-    #[allow(clippy::too_many_lines)]
     fn cosmon_merge(
         &self,
         Parameters(params): Parameters<MergeParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.merge_with_rng(params, &mut rand::thread_rng())
+        self.merge_with_rng(&params, &mut rand::thread_rng())
     }
 
     #[allow(clippy::too_many_lines)]
     fn merge_with_rng(
         &self,
-        params: MergeParams,
+        params: &MergeParams,
         rng: &mut impl rand::Rng,
     ) -> Result<CallToolResult, McpError> {
         if params.sources.len() < 2 {
@@ -3422,7 +3419,7 @@ description = "do it"
                     cwd: None,
                 };
                 let id = response_id(
-                    service.decay_with_rng(params, &mut rng).unwrap(),
+                    service.decay_with_rng(&params, &mut rng).unwrap(),
                     "/products/0",
                 );
                 assert_eq!(
@@ -3441,7 +3438,7 @@ description = "do it"
                     cwd: None,
                 };
                 let id = response_id(
-                    service.merge_with_rng(params, &mut rng).unwrap(),
+                    service.merge_with_rng(&params, &mut rng).unwrap(),
                     "/product",
                 );
                 for src in sources {
