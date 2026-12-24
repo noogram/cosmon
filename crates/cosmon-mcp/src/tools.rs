@@ -643,6 +643,15 @@ impl CosmonService {
         &self,
         Parameters(params): Parameters<NucleateParams>,
     ) -> Result<CallToolResult, McpError> {
+        self.nucleate_with_rng(params, &mut rand::thread_rng())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn nucleate_with_rng(
+        &self,
+        params: NucleateParams,
+        rng: &mut impl rand::Rng,
+    ) -> Result<CallToolResult, McpError> {
         // Per-call formulas dir: if the caller supplied their cwd, walk up
         // from there to find the right project's `.cosmon/formulas/`.
         // Otherwise fall through to the server's startup-time default.
@@ -684,13 +693,13 @@ impl CosmonService {
         validate_targets_exist_mcp(&store, &blocks_ids, "blocks")?;
         validate_targets_exist_mcp(&store, &blocked_by_ids, "blocked_by")?;
 
-        let result = nucleate::nucleate(
+        let mut result = nucleate::nucleate(
             nucleate::NucleateRequest {
                 formula: &formula,
                 variables,
                 assign,
             },
-            &mut rand::thread_rng(),
+            rng,
         )
         .map_err(|e| McpError::internal_error(format!("nucleation failed: {e}"), None))?;
 
@@ -726,7 +735,7 @@ impl CosmonService {
             .transpose()
             .map_err(|e| McpError::invalid_params(format!("invalid role: {e}"), None))?;
 
-        let mol_data = MoleculeData {
+        let mut mol_data = MoleculeData {
             harvest_reason: None,
             id: result.id.clone(),
             fleet_id: fleet_id.clone(),
@@ -780,8 +789,7 @@ impl CosmonService {
             adapter: None,
         };
 
-        store
-            .save_molecule(&result.id, &mol_data)
+        cosmon_state::ops::nucleate::persist_new(&store, &formula, &mut result, &mut mol_data, rng)
             .map_err(|e| McpError::internal_error(format!("failed to persist: {e}"), None))?;
 
         // Symmetry maintenance: every target gains the reverse link.
@@ -1720,6 +1728,15 @@ impl CosmonService {
         &self,
         Parameters(params): Parameters<DecayParams>,
     ) -> Result<CallToolResult, McpError> {
+        self.decay_with_rng(params, &mut rand::thread_rng())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decay_with_rng(
+        &self,
+        params: DecayParams,
+        rng: &mut impl rand::Rng,
+    ) -> Result<CallToolResult, McpError> {
         let source_id = MoleculeId::new(&params.source)
             .map_err(|e| McpError::invalid_params(format!("invalid source id: {e}"), None))?;
 
@@ -1752,19 +1769,19 @@ impl CosmonService {
             .map_err(|e| McpError::invalid_params(format!("invalid formula: {e}"), None))?;
 
         let mut product_ids = Vec::new();
-        let mut rng = rand::thread_rng();
+
         for _ in 0..count {
-            let nuc = nucleate::nucleate(
+            let mut nuc = nucleate::nucleate(
                 nucleate::NucleateRequest {
                     formula: &formula,
                     variables: source.variables.clone(),
                     assign: source.assigned_worker.clone(),
                 },
-                &mut rng,
+                rng,
             )
             .map_err(|e| McpError::internal_error(format!("nucleation failed: {e}"), None))?;
 
-            let product = MoleculeData {
+            let mut product = MoleculeData {
                 harvest_reason: None,
                 id: nuc.id.clone(),
                 fleet_id: source.fleet_id.clone(),
@@ -1819,8 +1836,7 @@ impl CosmonService {
                 tackled_at: None,
                 adapter: None,
             };
-            store
-                .save_molecule(&nuc.id, &product)
+            cosmon_state::ops::nucleate::persist_new(&store, &formula, &mut nuc, &mut product, rng)
                 .map_err(|e| McpError::internal_error(format!("failed to save: {e}"), None))?;
             product_ids.push(nuc.id);
         }
@@ -1860,6 +1876,15 @@ impl CosmonService {
     fn cosmon_merge(
         &self,
         Parameters(params): Parameters<MergeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.merge_with_rng(params, &mut rand::thread_rng())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn merge_with_rng(
+        &self,
+        params: MergeParams,
+        rng: &mut impl rand::Rng,
     ) -> Result<CallToolResult, McpError> {
         if params.sources.len() < 2 {
             return Err(McpError::invalid_params(
@@ -1912,17 +1937,17 @@ impl CosmonService {
         let formula = Formula::parse(&toml_text)
             .map_err(|e| McpError::invalid_params(format!("invalid formula: {e}"), None))?;
 
-        let nuc = nucleate::nucleate(
+        let mut nuc = nucleate::nucleate(
             nucleate::NucleateRequest {
                 formula: &formula,
                 variables: merged_vars,
                 assign: sources[0].assigned_worker.clone(),
             },
-            &mut rand::thread_rng(),
+            rng,
         )
         .map_err(|e| McpError::internal_error(format!("nucleation failed: {e}"), None))?;
 
-        let product = MoleculeData {
+        let mut product = MoleculeData {
             harvest_reason: None,
             id: nuc.id.clone(),
             fleet_id: sources[0].fleet_id.clone(),
@@ -1977,8 +2002,7 @@ impl CosmonService {
             tackled_at: None,
             adapter: None,
         };
-        store
-            .save_molecule(&nuc.id, &product)
+        cosmon_state::ops::nucleate::persist_new(&store, &formula, &mut nuc, &mut product, rng)
             .map_err(|e| McpError::internal_error(format!("failed to save: {e}"), None))?;
 
         for (sid, mut src) in source_ids.iter().zip(sources) {
@@ -3305,6 +3329,10 @@ always in the invariants document — read it before patching symptoms.";
 
 #[cfg(test)]
 mod tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/harness/molecule_snapshot.rs"
+    ));
     use super::*;
     use cosmon_core::event_v2::EventV2;
     use cosmon_core::id::{FleetId, FormulaId};
@@ -3317,6 +3345,119 @@ mod tests {
         let store = FileStore::new(tmp.path());
         store.save_fleet(&cosmon_state::Fleet::default()).unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn collision_mcp_nucleate() {
+        check_collision("nucleate");
+    }
+    #[test]
+    fn collision_mcp_decay() {
+        check_collision("decay");
+    }
+    #[test]
+    fn collision_mcp_merge() {
+        check_collision("merge");
+    }
+
+    fn response_id(result: CallToolResult, pointer: &str) -> MoleculeId {
+        let wire = serde_json::to_value(result).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+        MoleculeId::new(body.pointer(pointer).unwrap().as_str().unwrap()).unwrap()
+    }
+
+    fn check_collision(verb: &str) {
+        use rand::{rngs::StdRng, SeedableRng};
+        let (tmp, store) = make_store();
+        std::fs::write(
+            tmp.path().join("task-work.formula.toml"),
+            r#"
+formula = "task-work"
+version = 1
+description = "collision test"
+id_prefix = "task"
+[[steps]]
+id = "first"
+title = "First"
+description = "do it"
+"#,
+        )
+        .unwrap();
+        let service = CosmonService {
+            store_dir: Arc::new(tmp.path().to_path_buf()),
+            formulas_dir: Arc::new(tmp.path().to_path_buf()),
+            tool_router: CosmonService::tool_router(),
+        };
+        let create = || {
+            let params =
+                serde_json::from_value(serde_json::json!({"formula":"task-work"})).unwrap();
+            response_id(
+                service
+                    .nucleate_with_rng(params, &mut StdRng::seed_from_u64(42))
+                    .unwrap(),
+                "/id",
+            )
+        };
+        let first = create();
+        let dir = store.molecule_dir(&first);
+        let before = snapshot(&dir);
+        let source = |id| {
+            let mut data = sample_mol(id);
+            data.kind = Some(cosmon_core::kind::MoleculeKind::Idea);
+            store.save_molecule(&data.id, &data).unwrap();
+            data.id
+        };
+        let mut rng = StdRng::seed_from_u64(42);
+        let product = match verb {
+            "nucleate" => create(),
+            "decay" => {
+                let parent = source("src-20260401-0001");
+                let params = DecayParams {
+                    source: parent.to_string(),
+                    formula: "task-work".into(),
+                    count: None,
+                    product_kind: None,
+                    reason: "split".into(),
+                    cwd: None,
+                };
+                let id = response_id(
+                    service.decay_with_rng(params, &mut rng).unwrap(),
+                    "/products/0",
+                );
+                assert_eq!(
+                    store.load_molecule(&parent).unwrap().typed_links,
+                    vec![MoleculeLink::DecayProduct { id: id.clone() }]
+                );
+                id
+            }
+            "merge" => {
+                let sources = [source("src-20260401-0001"), source("src-20260401-0002")];
+                let params = MergeParams {
+                    sources: sources.iter().map(ToString::to_string).collect(),
+                    formula: "task-work".into(),
+                    product_kind: None,
+                    reason: "combine".into(),
+                    cwd: None,
+                };
+                let id = response_id(
+                    service.merge_with_rng(params, &mut rng).unwrap(),
+                    "/product",
+                );
+                for src in sources {
+                    assert_eq!(
+                        store.load_molecule(&src).unwrap().typed_links,
+                        vec![MoleculeLink::MergedInto { id: id.clone() }]
+                    );
+                }
+                id
+            }
+            _ => unreachable!(),
+        };
+        assert_ne!(first, product);
+        assert_eq!(product.prefix(), "task");
+        assert_eq!(store.load_molecule(&product).unwrap().id, product);
+        assert_eq!(snapshot(&dir), before);
     }
 
     #[test]

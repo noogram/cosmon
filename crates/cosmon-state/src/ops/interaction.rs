@@ -499,6 +499,24 @@ pub fn decay(
     request: &DecayRequest<'_>,
     effects: &dyn InteractionEffects,
 ) -> Result<DecayView, DecayError> {
+    decay_with_rng(
+        store,
+        state_dir,
+        formulas_dir,
+        request,
+        effects,
+        &mut rand::thread_rng(),
+    )
+}
+
+pub(super) fn decay_with_rng(
+    store: &dyn StateStore,
+    state_dir: &Path,
+    formulas_dir: &Path,
+    request: &DecayRequest<'_>,
+    effects: &dyn InteractionEffects,
+    rng: &mut impl rand::Rng,
+) -> Result<DecayView, DecayError> {
     ensure_decay_count_is_heterogeneous(request.source, request.count)?;
 
     let mut source = load(store, request.source).map_err(|e| match e {
@@ -526,18 +544,18 @@ pub fn decay(
 
     let store_err = |e: CosmonError| DecayError::StoreUnavailable(e.to_string());
     let mut product_ids = Vec::new();
-    let mut rng = rand::thread_rng();
+
     for _ in 0..request.count {
-        let nuc = core_nucleate(
+        let mut nuc = core_nucleate(
             NucleateRequest {
                 formula: &formula,
                 variables: source.variables.clone(),
                 assign: source.assigned_worker.clone(),
             },
-            &mut rng,
+            rng,
         )
         .map_err(|e| DecayError::NucleateFailed(e.to_string()))?;
-        let product = product_molecule(
+        let mut product = product_molecule(
             &nuc,
             source.fleet_id.clone(),
             product_kind,
@@ -545,7 +563,8 @@ pub fn decay(
                 id: request.source.clone(),
             },
         );
-        store.save_molecule(&nuc.id, &product).map_err(store_err)?;
+        super::nucleate::persist_new(store, &formula, &mut nuc, &mut product, rng)
+            .map_err(store_err)?;
         product_ids.push(nuc.id);
     }
 
@@ -680,6 +699,24 @@ pub fn merge(
     request: &MergeRequest<'_>,
     effects: &dyn InteractionEffects,
 ) -> Result<MergeView, MergeError> {
+    merge_with_rng(
+        store,
+        state_dir,
+        formulas_dir,
+        request,
+        effects,
+        &mut rand::thread_rng(),
+    )
+}
+
+pub(super) fn merge_with_rng(
+    store: &dyn StateStore,
+    state_dir: &Path,
+    formulas_dir: &Path,
+    request: &MergeRequest<'_>,
+    effects: &dyn InteractionEffects,
+    rng: &mut impl rand::Rng,
+) -> Result<MergeView, MergeError> {
     if request.sources.len() < 2 {
         return Err(MergeError::TooFewSources);
     }
@@ -712,19 +749,19 @@ pub fn merge(
     for src in &sources {
         merged_vars.extend(src.variables.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    let nuc = core_nucleate(
+    let mut nuc = core_nucleate(
         NucleateRequest {
             formula: &formula,
             variables: merged_vars,
             assign: sources[0].assigned_worker.clone(),
         },
-        &mut rand::thread_rng(),
+        rng,
     )
     .map_err(|e| MergeError::NucleateFailed(e.to_string()))?;
 
     // Phase two: write.
     let store_err = |e: CosmonError| MergeError::StoreUnavailable(e.to_string());
-    let product = product_molecule(
+    let mut product = product_molecule(
         &nuc,
         sources[0].fleet_id.clone(),
         product_kind,
@@ -732,7 +769,8 @@ pub fn merge(
             ids: request.sources.to_vec(),
         },
     );
-    store.save_molecule(&nuc.id, &product).map_err(store_err)?;
+    super::nucleate::persist_new(store, &formula, &mut nuc, &mut product, rng)
+        .map_err(store_err)?;
     for (sid, mut src) in request.sources.iter().zip(sources) {
         src.status = MoleculeStatus::Completed;
         src.updated_at = Utc::now();

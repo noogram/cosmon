@@ -286,6 +286,24 @@ pub fn nucleate(
     subject: &Subject,
     request: NucleateRequest,
 ) -> Result<NucleateView, NucleateError> {
+    nucleate_with_rng(
+        store,
+        state_dir,
+        formulas_dir,
+        subject,
+        request,
+        &mut rand::thread_rng(),
+    )
+}
+
+fn nucleate_with_rng(
+    store: &dyn StateStore,
+    state_dir: &Path,
+    formulas_dir: &Path,
+    subject: &Subject,
+    request: NucleateRequest,
+    rng: &mut impl rand::Rng,
+) -> Result<NucleateView, NucleateError> {
     use std::time::Instant;
     let started = Instant::now();
 
@@ -349,18 +367,15 @@ pub fn nucleate(
         variables,
         assign: None,
     };
-    let result =
-        core_nucleate::nucleate(core_request, &mut rand::thread_rng()).map_err(|e| match e {
-            cosmon_core::nucleate::NucleateError::MissingVariable(k) => {
-                NucleateError::MissingVariable(k)
-            }
-            cosmon_core::nucleate::NucleateError::EmptyVariable(k) => {
-                NucleateError::EmptyVariable(k)
-            }
-            cosmon_core::nucleate::NucleateError::IdGeneration(err) => {
-                NucleateError::Domain(err.to_string())
-            }
-        })?;
+    let mut result = core_nucleate::nucleate(core_request, rng).map_err(|e| match e {
+        cosmon_core::nucleate::NucleateError::MissingVariable(k) => {
+            NucleateError::MissingVariable(k)
+        }
+        cosmon_core::nucleate::NucleateError::EmptyVariable(k) => NucleateError::EmptyVariable(k),
+        cosmon_core::nucleate::NucleateError::IdGeneration(err) => {
+            NucleateError::Domain(err.to_string())
+        }
+    })?;
 
     // --- 5. Persist + write artefacts. Any I/O failure here is a
     //        StoreUnavailable: the request was valid, the substrate
@@ -370,7 +385,8 @@ pub fn nucleate(
         state_dir,
         &fleet,
         &formula,
-        &result,
+        &mut result,
+        rng,
         mol_kind,
         &parsed_tags,
         &blockers,
@@ -420,13 +436,54 @@ fn load_formula(formulas_dir: &Path, name: &str) -> Result<Formula, NucleateErro
     Formula::parse(&text).map_err(|e| NucleateError::FormulaParse(e.to_string()))
 }
 
+/// Claim the initial draw or redraw before publishing links, events or files.
+/// On success both records carry the id accepted by the store.
+///
+/// # Errors
+/// Returns the first storage or generation error, or reports the last id
+/// when all 16 draws were occupied.
+pub fn persist_new(
+    store: &dyn StateStore,
+    formula: &Formula,
+    result: &mut NucleateResult,
+    data: &mut MoleculeData,
+    rng: &mut impl rand::Rng,
+) -> Result<(), CosmonError> {
+    const MAX_DRAWS: usize = 16;
+    let prefix = core_nucleate::id_prefix(formula);
+    let mut draws = 1;
+    loop {
+        data.id.clone_from(&result.id);
+        match store.create_molecule(data) {
+            Err(CosmonError::MoleculeAlreadyExists(_)) => {
+                if draws == MAX_DRAWS {
+                    return Err(CosmonError::StateStore {
+                        reason: format!(
+                            "all {draws} molecule id draws were taken, last id {}",
+                            result.id
+                        ),
+                    });
+                }
+                result.id = cosmon_core::id::MoleculeId::generate(prefix, rng).map_err(|e| {
+                    CosmonError::StateStore {
+                        reason: e.to_string(),
+                    }
+                })?;
+                draws += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn persist_and_record(
     store: &dyn StateStore,
     state_dir: &Path,
     fleet_id: &FleetId,
     formula: &Formula,
-    result: &NucleateResult,
+    result: &mut NucleateResult,
+    rng: &mut impl rand::Rng,
     kind: Option<MoleculeKind>,
     tags: &[Tag],
     blockers: &[cosmon_core::id::MoleculeId],
@@ -491,9 +548,8 @@ fn persist_and_record(
         adapter: adapter.map(str::to_owned),
     };
 
-    store
-        .save_molecule(&result.id, &data)
-        .map_err(|e| NucleateError::StoreUnavailable(format!("save_molecule: {e}")))?;
+    persist_new(store, formula, result, &mut data, rng)
+        .map_err(|e| NucleateError::StoreUnavailable(format!("create_molecule: {e}")))?;
 
     // Symmetry maintenance (same semantics as `cs nucleate
     // --blocked-by`): every referenced blocker gets the reverse
@@ -672,11 +728,12 @@ fn write_log(mol_dir: &Path, result: &NucleateResult) -> Result<(), NucleateErro
         .map_err(|e| NucleateError::StoreUnavailable(format!("write log.md: {e}")))
 }
 
-#[allow(dead_code)]
-fn _unused(_: CosmonError) {} // keeps the import linked for the doc-paths
-
 #[cfg(test)]
 mod tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/harness/molecule_snapshot.rs"
+    ));
     use std::collections::{BTreeSet, HashMap};
     use std::sync::Mutex;
 
@@ -693,6 +750,8 @@ mod tests {
     /// `observe.rs`, kept local so each verb test stays self-contained.
     #[derive(Default)]
     struct FakeStore {
+        reject: Option<fn(MoleculeId) -> CosmonError>,
+        attempts: std::sync::atomic::AtomicUsize,
         molecules: Mutex<HashMap<MoleculeId, MoleculeData>>,
     }
 
@@ -711,6 +770,20 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| CosmonError::MoleculeNotFound(id.clone()))
         }
+        fn create_molecule(&self, data: &MoleculeData) -> Result<(), CosmonError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(reject) = self.reject {
+                return Err(reject(data.id.clone()));
+            }
+            let mut rows = self.molecules.lock().unwrap();
+            if rows.contains_key(&data.id) {
+                return Err(CosmonError::MoleculeAlreadyExists(data.id.clone()));
+            }
+            rows.insert(data.id.clone(), data.clone());
+            Ok(())
+        }
+
         fn save_molecule(&self, id: &MoleculeId, data: &MoleculeData) -> Result<(), CosmonError> {
             self.molecules
                 .lock()
@@ -742,6 +815,148 @@ description = "do it"
 "#
         );
         fs::write(formulas_dir.join(format!("{name}.formula.toml")), body).unwrap();
+    }
+
+    #[test]
+    fn collision_other_error_is_returned_once() {
+        let tmp = TempDir::new().unwrap();
+        write_minimal_formula(tmp.path(), "task-work");
+        let store = FakeStore {
+            reject: Some(|_| CosmonError::StateStore {
+                reason: "disk full".into(),
+            }),
+            ..Default::default()
+        };
+        let error = nucleate(
+            &store,
+            tmp.path(),
+            tmp.path(),
+            &Subject::operator(),
+            NucleateRequest::for_formula("task-work"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("disk full"));
+        assert_eq!(store.attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn collision_counts_initial_draw_in_limit() {
+        let tmp = TempDir::new().unwrap();
+        write_minimal_formula(tmp.path(), "task-work");
+        let store = FakeStore {
+            reject: Some(CosmonError::MoleculeAlreadyExists),
+            ..Default::default()
+        };
+        let error = nucleate_with_rng(
+            &store,
+            tmp.path(),
+            tmp.path(),
+            &Subject::operator(),
+            NucleateRequest::for_formula("task-work"),
+            &mut rand::rngs::mock::StepRng::new(1, 1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            store.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            16
+        );
+        assert!(error.to_string().contains("-0010"), "{error}");
+    }
+
+    struct NoEvents;
+    impl crate::ops::interaction::InteractionEffects for NoEvents {
+        fn append_legacy_event(&self, _: &Path, _: &cosmon_core::event::Envelope) {}
+    }
+
+    #[test]
+    fn collision_ops_nucleate() {
+        check_collision("nucleate");
+    }
+    #[test]
+    fn collision_ops_decay() {
+        check_collision("decay");
+    }
+    #[test]
+    fn collision_ops_merge() {
+        check_collision("merge");
+    }
+
+    fn check_collision(verb: &str) {
+        use crate::ops::interaction::{decay_with_rng, merge_with_rng, DecayRequest, MergeRequest};
+        use cosmon_core::interaction::MoleculeLink;
+        use rand::{rngs::StdRng, SeedableRng};
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let formulas = tmp.path();
+        write_minimal_formula(formulas, "task-work");
+        let store = FakeStore::default();
+        let create = |seed| {
+            let mut request = NucleateRequest::for_formula("task-work");
+            request.kind = Some("idea".into());
+            nucleate_with_rng(
+                &store,
+                &state,
+                formulas,
+                &Subject::operator(),
+                request,
+                &mut StdRng::seed_from_u64(seed),
+            )
+            .unwrap()
+        };
+        let first = create(42);
+        let before = snapshot(&first.molecule_dir);
+        let row = || serde_json::to_vec(&store.load_molecule(&first.data.id).unwrap()).unwrap();
+        let bytes = row();
+        let mut rng = StdRng::seed_from_u64(42);
+        let product = match verb {
+            "nucleate" => create(42).data.id,
+            "decay" => {
+                let source = create(7).data.id;
+                let request = DecayRequest {
+                    source: &source,
+                    formula: "task-work",
+                    count: 1,
+                    product_kind: "task",
+                    reason: "split",
+                    chain: false,
+                    blocks: &[],
+                };
+                let id = decay_with_rng(&store, &state, formulas, &request, &NoEvents, &mut rng)
+                    .unwrap()
+                    .products
+                    .remove(0);
+                assert_eq!(
+                    store.load_molecule(&source).unwrap().typed_links,
+                    vec![MoleculeLink::DecayProduct { id: id.clone() }]
+                );
+                id
+            }
+            "merge" => {
+                let sources = [create(7).data.id, create(8).data.id];
+                let request = MergeRequest {
+                    sources: &sources,
+                    formula: "task-work",
+                    product_kind: "decision",
+                    reason: "combine",
+                };
+                let id = merge_with_rng(&store, &state, formulas, &request, &NoEvents, &mut rng)
+                    .unwrap()
+                    .product;
+                for source in sources {
+                    assert_eq!(
+                        store.load_molecule(&source).unwrap().typed_links,
+                        vec![MoleculeLink::MergedInto { id: id.clone() }]
+                    );
+                }
+                id
+            }
+            _ => unreachable!(),
+        };
+        assert_ne!(first.data.id, product);
+        assert_eq!(product.prefix(), "task");
+        assert_eq!(store.load_molecule(&product).unwrap().id, product);
+        assert_eq!(snapshot(&first.molecule_dir), before);
+        assert_eq!(row(), bytes);
     }
 
     #[test]
