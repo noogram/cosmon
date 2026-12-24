@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Worker-attempt plan samples: atomic replacement under a per-source lock.
-//! Reads never create directories or configure providers. Launch composition
+//! Worker-attempt and private account plan samples, atomically replaced under
+//! a per-source lock. Loads never create directories or configure providers. Launch composition
 //! requires explicitly resolved settings; this adapter never discovers or
 //! rewrites global configuration.
 
@@ -17,6 +17,105 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Opaque machine-local account identity; never a config path or an email.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountKey(String);
+
+impl AccountKey {
+    /// Accept only the canonical keyed-digest representation, safe as a path component.
+    ///
+    /// # Errors
+    /// Returns invalid input for anything other than 64 lowercase hex characters.
+    pub fn parse(value: &str) -> io::Result<Self> {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid account key",
+            ));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Derive an identity from an explicitly resolved Claude config directory.
+    /// The secret is generated once under the cosmon home, under an exclusive
+    /// lock. Neither the directory nor a plain digest is persisted.
+    ///
+    /// # Errors
+    /// Returns filesystem, entropy or corrupt-secret errors without disclosing identity.
+    pub fn for_claude_config(home: &Path, config_dir: &str) -> io::Result<Self> {
+        use rand::RngCore as _;
+        use std::io::Read as _;
+
+        let root = home.join("plan-observations");
+        private_dir(&root)?;
+        let lock = private_file(&root.join("account-key.lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let path = root.join("account-key.secret");
+        let mut secret = [0_u8; 32];
+        match OpenOptions::new().read(true).open(&path) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                }
+                if file.metadata()?.len() != 32 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid account secret",
+                    ));
+                }
+                file.read_exact(&mut secret)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                rand::rngs::OsRng
+                    .try_fill_bytes(&mut secret)
+                    .map_err(io::Error::other)?;
+                let pending = root.join("account-key.pending");
+                let mut file = private_file(&pending)?;
+                file.set_len(0)?;
+                file.write_all(&secret)?;
+                file.sync_all()?;
+                fs::rename(pending, path)?;
+                fs::File::open(&root)?.sync_all()?;
+            }
+            Err(error) => return Err(error),
+        }
+        let mut hasher = blake3::Hasher::new_keyed(&secret);
+        hasher.update(b"cosmon.account-key.claude.v1\0");
+        hasher.update(config_dir.as_bytes());
+        secret.fill(0);
+        Ok(Self(hasher.finalize().to_hex().to_string()))
+    }
+
+    /// Canonical digest for the private hook carrier and machine-store lookup.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Filesystem adapter rooted in a durable worker-attempt observation directory.
 ///
 /// The caller owns its lifecycle: remove the directory when retiring the
@@ -30,6 +129,23 @@ impl FilePlanObservationStore {
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Bind a Claude account to its private machine-wide sample directory.
+    /// Use the stable worker name `account` when saving or loading, so captures
+    /// from different workers compete only within this account and source.
+    /// Directories require owner traversal (0700); files are owner-only (0600).
+    ///
+    /// # Errors
+    /// Returns an error if private directories cannot be established.
+    pub fn for_claude_account(home: &Path, key: &AccountKey) -> io::Result<Self> {
+        let root = home.join("plan-observations");
+        private_dir(&root)?;
+        let provider = root.join("claude");
+        private_dir(&provider)?;
+        let account = provider.join(key.as_str());
+        private_dir(&account)?;
+        Ok(Self::new(account))
     }
 
     fn path(&self, worker: &WorkerId, source: PlanSource) -> PathBuf {
@@ -101,7 +217,13 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// Compose a worker-only status-line overlay from explicitly resolved settings.

@@ -167,6 +167,19 @@ pub enum WaitError {
         /// The molecule's status at the final poll.
         last_status: MoleculeStatus,
     },
+
+    /// The molecule is outside the target set and its worker is gone, so no
+    /// further transition will come from it. Raised only when the caller
+    /// supplied a liveness verdict (see
+    /// [`wait_for_status_with_metrics_watched`]); the kernel itself has no
+    /// notion of a worker.
+    #[error("worker gone after {elapsed:?} — molecule is still `{last_status}`")]
+    WorkerGone {
+        /// How long the caller waited before the worker was found gone.
+        elapsed: Duration,
+        /// The molecule's status at that poll.
+        last_status: MoleculeStatus,
+    },
 }
 
 /// Block until `id` reaches one of the statuses in `target`, or fail after
@@ -299,7 +312,42 @@ pub fn wait_for_status_with_metrics_probed<F: FnMut()>(
     poll_interval: Duration,
     on_poll: F,
 ) -> Result<WaitOutcome, WaitError> {
-    let mut outcome = wait_for_status_with_sleep(
+    wait_for_status_with_metrics_watched(
+        store,
+        state_dir,
+        id,
+        target,
+        timeout,
+        poll_interval,
+        on_poll,
+        |_| false,
+    )
+}
+
+/// [`wait_for_status_with_metrics_probed`] that also stops when the caller's
+/// liveness verdict says the molecule's worker is gone.
+///
+/// `worker_gone` is evaluated once per poll, on a molecule that is **not** in
+/// `target` (a reached target always wins), and only the caller knows what
+/// "gone" means: this crate holds no transport. When it returns `true` the
+/// wait ends with [`WaitError::WorkerGone`] instead of polling to the
+/// timeout.
+///
+/// # Errors
+///
+/// Those of [`wait_for_status`], plus [`WaitError::WorkerGone`].
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_status_with_metrics_watched<F: FnMut(), G: FnMut(&MoleculeData) -> bool>(
+    store: &dyn StateStore,
+    state_dir: &Path,
+    id: &MoleculeId,
+    target: &[MoleculeStatus],
+    timeout: Duration,
+    poll_interval: Duration,
+    on_poll: F,
+    worker_gone: G,
+) -> Result<WaitOutcome, WaitError> {
+    let mut outcome = wait_loop(
         store,
         id,
         target,
@@ -307,6 +355,7 @@ pub fn wait_for_status_with_metrics_probed<F: FnMut()>(
         poll_interval,
         std::thread::sleep,
         on_poll,
+        worker_gone,
     )?;
     outcome.metrics.energy = collect_molecule_energy(state_dir, id);
     Ok(outcome)
@@ -428,12 +477,42 @@ pub(crate) fn wait_for_status_with_sleep<F, P>(
     target: &[MoleculeStatus],
     timeout: Duration,
     poll_interval: Duration,
-    mut sleep: F,
-    mut on_poll: P,
+    sleep: F,
+    on_poll: P,
 ) -> Result<WaitOutcome, WaitError>
 where
     F: FnMut(Duration),
     P: FnMut(),
+{
+    wait_loop(
+        store,
+        id,
+        target,
+        timeout,
+        poll_interval,
+        sleep,
+        on_poll,
+        |_| false,
+    )
+}
+
+/// The wait loop itself; `worker_gone` is the caller's liveness verdict,
+/// consulted on every poll that did not reach the target set.
+#[allow(clippy::too_many_arguments)]
+fn wait_loop<F, P, G>(
+    store: &dyn StateStore,
+    id: &MoleculeId,
+    target: &[MoleculeStatus],
+    timeout: Duration,
+    poll_interval: Duration,
+    mut sleep: F,
+    mut on_poll: P,
+    mut worker_gone: G,
+) -> Result<WaitOutcome, WaitError>
+where
+    F: FnMut(Duration),
+    P: FnMut(),
+    G: FnMut(&MoleculeData) -> bool,
 {
     let start = Instant::now();
     let mut poll_count: u32 = 0;
@@ -493,6 +572,12 @@ where
         }
 
         let elapsed = start.elapsed();
+        if !target.contains(&mol.status) && worker_gone(&mol) {
+            return Err(WaitError::WorkerGone {
+                elapsed,
+                last_status: mol.status,
+            });
+        }
         if elapsed >= timeout {
             return Err(WaitError::Timeout {
                 elapsed,
@@ -879,6 +964,49 @@ mod tests {
             }
             other => panic!("expected Timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_gone_worker_ends_the_wait_without_sleeping_to_the_timeout() {
+        let store = ScriptedStore::new("task-20260409-gon1", vec![MoleculeStatus::Running]);
+        let err = wait_loop(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_secs(3600),
+            Duration::from_secs(5),
+            |_| panic!("must not sleep once the worker is gone"),
+            || (),
+            |_| true,
+        )
+        .expect_err("worker gone");
+        assert!(
+            matches!(
+                err,
+                WaitError::WorkerGone {
+                    last_status: MoleculeStatus::Running,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_reached_target_wins_over_a_gone_worker() {
+        let store = ScriptedStore::new("task-20260409-gon2", vec![MoleculeStatus::Completed]);
+        let outcome = wait_loop(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            |_| (),
+            || (),
+            |_| panic!("liveness is not consulted once the target is reached"),
+        )
+        .expect("reached");
+        assert_eq!(outcome.reached, MoleculeStatus::Completed);
     }
 
     #[test]

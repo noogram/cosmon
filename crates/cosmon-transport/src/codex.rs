@@ -727,15 +727,10 @@ pub fn build_codex_command(config: &CodexSessionConfig) -> String {
         .mol_dir
         .as_deref()
         .or_else(|| config.work_hook_home.as_deref().and_then(Path::parent));
-    if let Some(dir) = mol_dir {
-        let _ = write!(
-            env_prefix,
-            "COSMON_MOL_DIR={} ",
-            shell_escape(&dir.to_string_lossy())
-        );
-    }
-    if let Some(id) = &config.parent_mol_id {
-        let _ = write!(env_prefix, "COSMON_PARENT_MOL_ID={} ", shell_escape(id));
+    for (name, value) in
+        crate::spawn::molecule_environment(mol_dir, config.parent_mol_id.as_deref())
+    {
+        let _ = write!(env_prefix, "{name}={} ", shell_escape(&value));
     }
     let cmd = format!("{env_prefix}{cmd}");
     let cmd = push_api_key_strip(cmd, config.pass_api_key, &config.environment);
@@ -812,18 +807,14 @@ pub fn supervised_worker_environment(config: &CodexSessionConfig) -> Vec<(String
             Some(home.to_string_lossy().into_owned()),
         );
     }
-    if let Some(dir) = config
+    let mol_dir = config
         .mol_dir
         .as_deref()
-        .or_else(|| config.work_hook_home.as_deref().and_then(Path::parent))
+        .or_else(|| config.work_hook_home.as_deref().and_then(Path::parent));
+    for (name, value) in
+        crate::spawn::molecule_environment(mol_dir, config.parent_mol_id.as_deref())
     {
-        changes.insert(
-            "COSMON_MOL_DIR".to_owned(),
-            Some(dir.to_string_lossy().into_owned()),
-        );
-    }
-    if let Some(id) = &config.parent_mol_id {
-        changes.insert("COSMON_PARENT_MOL_ID".to_owned(), Some(id.clone()));
+        changes.insert(name, Some(value));
     }
     if let Some(identity) = &config.git_identity {
         for (name, value) in [

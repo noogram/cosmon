@@ -51,7 +51,7 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
                leaf, never walks the DAG. The verb is\n                                  \
                picked by the operator: cs tackle = single\n                                  \
                node; cs run = N≥1 nodes (resident runtime).\n  \
-             cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out\n  \
+             cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 95 = worker gone, 124 = timed out\n  \
              cs done <id>                    merge branch to its base + teardown (required!)\n\n\
              WORKER HOST. [transport] backend defaults to tmux. Herdr protocol 22
 \
@@ -203,7 +203,7 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
              cs peek --phase done,failed     + the archive (completed + collapsed)\n  \
              cs peek --phase harvestable     the harvest queue — finished work still\n                                  \
                owed a 'cs done' (completed, not yet\n                                   \
-                archived)\n  \
+                archived, not reopened since)\n  \
              cs peek --all-galaxies          same phases, every project\n  \
              cs peek --all                   sugar for --all-galaxies --phase all:\n                                  \
                everything, every project, archive\n                                  \
@@ -222,7 +222,7 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
                --blocked-by edge; shows the latest recorded\n                                   \
                briefing outcome and recovery gesture\n  \
              cs ensemble --tag temp:hot      actionable backlog snapshot\n  \
-             cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 124 = timed out\n  \
+             cs wait <id> --timeout 21600 &  # background; exit 0 = reached, 95 = worker gone, 124 = timed out\n  \
              cs events journal <id>          one molecule's whole history, projected\n                                  \
                out of the ledger — including the case\n                                   \
                 where the worker produced nothing\n\n\
@@ -353,7 +353,8 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
              widens the slice: '--phase' selects the phases ('--phase \
              done,failed' adds the archive, '--phase harvestable' narrows to \
              the harvest queue — completed and not yet archived, i.e. still \
-             owed a 'cs done'), '--all-galaxies' selects the \
+             owed a 'cs done', minus molecules reopened since completion), \
+             '--all-galaxies' selects the \
              projects, and neither touches the other's axis. '--all' is sugar \
              for '--all-galaxies --phase all' and is the only flag that speaks \
              to both. The interactive 'A' key \

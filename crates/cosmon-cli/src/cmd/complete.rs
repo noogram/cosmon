@@ -228,8 +228,12 @@ pub(crate) fn complete_one(
         let prev_status = mol_data.status;
 
         if prev_status == MoleculeStatus::Completed {
-            // Idempotent: already done.
+            // Idempotent on the status. It still re-records the branch head:
+            // a repeat `cs complete` is how a correction made after the first
+            // one (a whisper, issue #266) is declared finished, and what puts
+            // the molecule back in the harvest queue.
             crate::energy_probe::capture_realized_at_completion(ops_dir, mol_id);
+            super::harvest_queue::record_completion_head(ops_dir, mol_id);
             break 'lock prev_status;
         }
         if prev_status == MoleculeStatus::Collapsed {
@@ -240,6 +244,9 @@ pub(crate) fn complete_one(
         // to an immediate `cs done` in another process. The observer is
         // best-effort: missing session evidence never blocks completion.
         crate::energy_probe::capture_realized_at_completion(ops_dir, mol_id);
+        // Record the head this completion vouches for before `Completed` is
+        // visible, so no harvester reads the status without it (issue #266).
+        super::harvest_queue::record_completion_head(ops_dir, mol_id);
 
         // Transition to Completed.
         //

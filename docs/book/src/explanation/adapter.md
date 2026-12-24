@@ -332,6 +332,8 @@ adapter with `cs tackle` against a fake harness, a POSIX shell script on
 way an operator would: `events.jsonl`, `cs peek --json`, and what the fake
 recorded. Every dispatch must spawn: `cs tackle` exits 0, the fake records its
 launch, and `adapter_selected` and `worker_spawned` name the adapter. The
+fake also records `COSMON_MOL_DIR` and `COSMON_PARENT_MOL_ID`: every external
+worker must receive its canonical molecule state directory and molecule id. The
 other capabilities are a table, with one cell per adapter that is either a
 check or a declared absence with its reason:
 

@@ -177,4 +177,5 @@
 | 190-bounded-verification-and-train-landing | [190-bounded-verification-and-train-landing.md](190-bounded-verification-and-train-landing.md) |
 | 191-a-project-may-declare-an-external-derived-root | [191-a-project-may-declare-an-external-derived-root.md](191-a-project-may-declare-an-external-derived-root.md) |
 | 192-a-train-is-a-landing-mode-that-refuses-carriers | [192-a-train-is-a-landing-mode-that-refuses-carriers.md](192-a-train-is-a-landing-mode-that-refuses-carriers.md) |
+| 193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets | [193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets.md](193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets.md) |
 

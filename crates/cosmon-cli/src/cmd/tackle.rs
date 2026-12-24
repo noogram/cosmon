@@ -2752,16 +2752,12 @@ fn execute_gate(
     // clone until the operator vouches for the repository (`cs trust`).
     cosmon_cli::trust::ensure_trusted(&work_dir)?;
     let start = std::time::Instant::now();
-    let child_result = std::process::Command::new("sh")
-        .args(["-c", command])
-        .current_dir(&work_dir)
-        .output();
+    let child_result = super::gates::run_formula_gate(command, &work_dir, timeout_secs);
     let duration = start.elapsed();
     let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-    let timed_out = duration.as_secs() > timeout_secs;
 
     match child_result {
-        Ok(output) => {
+        Ok((output, timed_out)) => {
             write_gate_log(&mol_dir, &mol_id, &step.id, command, &output, duration_ms);
             let exit_code = output.status.code().unwrap_or(-1);
 
@@ -2784,7 +2780,7 @@ fn execute_gate(
                     store,
                     &events_path,
                     &mol_id,
-                    &mut updated,
+                    &updated,
                     step,
                     exit_code,
                     &stderr,
@@ -2797,9 +2793,7 @@ fn execute_gate(
         Err(e) => {
             let reason = format!("gate command failed to spawn: {e}");
             emit_gate_failed(&events_path, &mol_id, &step.id, -1, &reason);
-            updated.status = MoleculeStatus::Collapsed;
-            updated.updated_at = Utc::now();
-            store.save_molecule(&mol_id, &updated)?;
+            collapse_failed_step(store, &mol_id, &updated, &reason)?;
             return Err(anyhow::anyhow!(reason));
         }
     }
@@ -2853,10 +2847,7 @@ fn execute_native(
             },
             None,
         );
-        let mut updated = mol;
-        updated.status = MoleculeStatus::Collapsed;
-        updated.updated_at = Utc::now();
-        store.save_molecule(&mol_id, &updated)?;
+        collapse_failed_step(store, &mol_id, &mol, &reason)?;
         return Err(anyhow::anyhow!(reason));
     };
 
@@ -2918,11 +2909,7 @@ fn execute_native(
                 log: format!("FAILED: {err_msg}"),
             };
             native::write_log(&mol_dir, &step.id, native_key, &fake_out, duration_ms);
-            let tail = if err_msg.len() > 500 {
-                err_msg[err_msg.len() - 500..].to_owned()
-            } else {
-                err_msg.clone()
-            };
+            let tail = crate::text::tail_bytes(&err_msg, 500).to_owned();
             let _ = cosmon_state::event_log::emit_one(
                 &events_path,
                 cosmon_core::event_v2::EventV2::NativeFailed {
@@ -2932,9 +2919,7 @@ fn execute_native(
                 },
                 None,
             );
-            updated.status = MoleculeStatus::Collapsed;
-            updated.updated_at = Utc::now();
-            store.save_molecule(&mol_id, &updated)?;
+            let final_status = collapse_failed_step(store, &mol_id, &updated, &err_msg)?;
             if ctx.json {
                 let out_json = serde_json::json!({
                     "command": "tackle",
@@ -2943,7 +2928,7 @@ fn execute_native(
                     "step": step.id,
                     "native_fn": native_key,
                     "duration_ms": duration_ms,
-                    "result": "collapsed",
+                    "result": final_status,
                     "error": tail,
                 });
                 println!("{out_json}");
@@ -3462,7 +3447,7 @@ fn root_spawn_refusal_error(
 }
 
 /// Write captured gate output to `MOLECULE_DIR/gate-output.log`.
-fn write_gate_log(
+pub(super) fn write_gate_log(
     mol_dir: &Path,
     mol_id: &MoleculeId,
     step_id: &str,
@@ -3539,7 +3524,7 @@ fn handle_gate_failure(
     store: &FileStore,
     events_path: &Path,
     mol_id: &MoleculeId,
-    mol: &mut MoleculeData,
+    mol: &MoleculeData,
     step: &cosmon_core::formula::Step,
     exit_code: i32,
     stderr: &str,
@@ -3547,14 +3532,7 @@ fn handle_gate_failure(
     duration: &std::time::Duration,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    let stderr_tail = {
-        let s = stderr.trim();
-        if s.len() > 500 {
-            s[s.len() - 500..].to_owned()
-        } else {
-            s.to_owned()
-        }
-    };
+    let stderr_tail = crate::text::tail_bytes(stderr.trim(), 500).to_owned();
     let reason = if timed_out {
         format!(
             "gate timed out after {}s (limit: {timeout_secs}s)",
@@ -3575,9 +3553,7 @@ fn handle_gate_failure(
         &stderr_tail,
     );
 
-    mol.status = MoleculeStatus::Collapsed;
-    mol.updated_at = Utc::now();
-    store.save_molecule(mol_id, mol)?;
+    let final_status = collapse_failed_step(store, mol_id, mol, &reason)?;
 
     if ctx.json {
         let out = serde_json::json!({
@@ -3586,7 +3562,7 @@ fn handle_gate_failure(
             "mode": "gate",
             "step": step.id,
             "exit_code": exit_code,
-            "result": "collapsed",
+            "result": final_status,
             "reason": reason,
         });
         println!("{out}");
@@ -3594,6 +3570,40 @@ fn handle_gate_failure(
         eprintln!("💥 Gate failed: {mol_id} — {reason}");
     }
     Ok(())
+}
+
+/// Collapse a failed executor against fresh state, preserving concurrent edits.
+///
+/// A terminal state or a changed lifecycle/progression belongs to the actor
+/// that wrote it. Metadata-only edits are retained when collapsing. A writer
+/// racing the conditional save gets one reload before a conflict is returned.
+fn collapse_failed_step(
+    store: &dyn StateStore,
+    mol_id: &MoleculeId,
+    started: &MoleculeData,
+    reason: &str,
+) -> anyhow::Result<MoleculeStatus> {
+    for attempt in 0..2 {
+        let (mut current, revision) = store.load_molecule_revisioned(mol_id)?;
+        if matches!(
+            current.status,
+            MoleculeStatus::Completed | MoleculeStatus::Collapsed
+        ) || current.status != started.status
+            || current.current_step != started.current_step
+            || current.completed_steps != started.completed_steps
+        {
+            return Ok(current.status);
+        }
+        current.status = MoleculeStatus::Collapsed;
+        current.collapse_reason = Some(reason.to_owned());
+        current.updated_at = Utc::now();
+        match store.save_molecule_if_revision(mol_id, &current, &revision) {
+            Ok(()) => return Ok(current.status),
+            Err(cosmon_core::error::CosmonError::RevisionConflict(_)) if attempt == 0 => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("executor failure raced with another transition for {mol_id}")
 }
 
 /// Advance a molecule past a completed gate step.
@@ -3654,6 +3664,9 @@ fn advance_gate_step(
     }
 
     store.save_molecule_if_revision(mol_id, &updated, &revision)?;
+    if updated.status == MoleculeStatus::Completed {
+        super::harvest_queue::record_completion_head(&ctx.state_dir(), mol_id);
+    }
 
     // Emit step-completed event.
     let events_path = ctx.state_dir().join("events.jsonl");
@@ -5173,6 +5186,8 @@ pub(super) fn spawn_and_prompt(
             posture_words,
         });
     }
+    let worker_environment =
+        cosmon_transport::spawn::molecule_environment(Some(mol_state_dir), Some(mol.id.as_str()));
     let mut outcome = match adapter.as_str() {
         "aider" => spawn_aider_and_prompt(
             backend,
@@ -5184,6 +5199,7 @@ pub(super) fn spawn_and_prompt(
             adapter_entry,
             preferred_model,
             &mut terminal,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         // Gap#5 (`task-20260615-df30`) — codex joins claude/aider as the
@@ -5243,6 +5259,7 @@ pub(super) fn spawn_and_prompt(
             adapter_entry,
             preferred_model,
             &mut terminal,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         "agy" => spawn_agy_and_prompt(
@@ -5257,6 +5274,7 @@ pub(super) fn spawn_and_prompt(
             &harness_argv(harness_args),
             &mut terminal,
             &mut posture_words,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         "dsh" => spawn_dsh_and_prompt(
@@ -5270,6 +5288,7 @@ pub(super) fn spawn_and_prompt(
             preferred_model,
             &mut terminal,
             &mut posture_words,
+            &worker_environment,
         )
         .map(|()| SpawnOutcome::default()),
         "openai" => spawn_openai_session(
@@ -5629,6 +5648,9 @@ Use --var-file key=path at nucleation to pass durable task content.",
         store.save_molecule_if_revision(mol_id, &current, &revision)?;
         current
     };
+    if updated.status == MoleculeStatus::Completed {
+        super::harvest_queue::record_completion_head(state_dir, mol_id);
+    }
 
     let events_path = state_dir.join("events.jsonl");
     let step_sequence = cosmon_state::event_log::emit_one(
@@ -5858,16 +5880,28 @@ fn install_plan_observation_overlay(
     mol_state_dir: &Path,
     worker: &WorkerId,
     effective: Option<&serde_json::Value>,
+    config_dir: Option<&str>,
+    cosmon_home: Option<&Path>,
 ) -> std::io::Result<bool> {
     let binary = std::env::current_exe()?;
     let plan_root = mol_state_dir.join("plan-observations");
     let quote = cosmon_cli::tackle_env::shell_quote;
-    let collector = format!(
+    let mut collector = format!(
         "{} plan-observation-hook {} {}",
         quote(&binary.to_string_lossy()),
         quote(&plan_root.to_string_lossy()),
         quote(worker.as_str())
     );
+    if let (Some(config_dir), Some(home)) = (config_dir, cosmon_home) {
+        // Identity is derived only from the resolved launch carrier, never
+        // guessed from the default provider home. Failure keeps local sensing.
+        if let Ok(key) =
+            cosmon_state::plan_observation::AccountKey::for_claude_config(home, config_dir)
+        {
+            collector.push(' ');
+            collector.push_str(&quote(key.as_str()));
+        }
+    }
     let Ok(status) =
         cosmon_state::plan_observation::claude_statusline_overlay(effective, &collector)
     else {
@@ -6270,7 +6304,14 @@ fn spawn_claude_and_prompt(
         }
         let settings =
             resolved_status_line_settings(config_dir.as_deref(), worktree_path, harness_args);
-        match install_plan_observation_overlay(overlay, mol_state_dir, wid, settings.as_ref()) {
+        match install_plan_observation_overlay(
+            overlay,
+            mol_state_dir,
+            wid,
+            settings.as_ref(),
+            config_dir.as_deref(),
+            super::codex_update::operator_cosmon_home().ok().as_deref(),
+        ) {
             Ok(true) => {
                 tracing::info!(target: "cosmon::dispatch", phase = "plan.overlay", plan_overlay = "installed");
             }
@@ -7242,6 +7283,7 @@ fn spawn_aider_and_prompt(
     adapter_entry: Option<&AdapterEntry>,
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::aider;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -7251,7 +7293,7 @@ fn spawn_aider_and_prompt(
     // [`cosmon_transport::aider::AiderPermissionFlags`] — `Write` is
     // the safe default; `cs resurrect` keeps Claude's flow).
     let clearance = aider_clearance_for(mol);
-    let config = aider::session_config(
+    let mut config = aider::session_config(
         backend.socket(),
         session_name,
         worktree_path,
@@ -7259,6 +7301,8 @@ fn spawn_aider_and_prompt(
         aider_model(adapter_entry, preferred_model),
         Some(prompt.to_owned()),
     );
+
+    config.environment.extend_from_slice(worker_environment);
 
     *terminal = aider::spawn_aider_session_witnessed(&config)
         .map_err(|e| anyhow::anyhow!("cs tackle: aider spawn failed: {e}"))?;
@@ -8106,6 +8150,7 @@ fn spawn_opencode_and_prompt(
     adapter_entry: Option<&AdapterEntry>,
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::opencode;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8118,7 +8163,8 @@ fn spawn_opencode_and_prompt(
         || preferred_model.map(str::to_owned),
         |value| Some(value.model.clone()),
     );
-    let environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    let mut environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    environment.extend_from_slice(worker_environment);
     let mut config = opencode_session_config(
         backend.socket(),
         session_name,
@@ -8189,6 +8235,7 @@ fn spawn_agy_and_prompt(
     harness_args: &[String],
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
     posture_words: &mut Option<Vec<String>>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::agy;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8200,7 +8247,8 @@ fn spawn_agy_and_prompt(
         || preferred_model.map(str::to_owned),
         |value| Some(value.model.clone()),
     );
-    let environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    let mut environment = gateway.map_or_else(Vec::new, |value| value.environment);
+    environment.extend_from_slice(worker_environment);
     // The pane runs this same `cs` binary's hidden `agy-pane` driver (#240).
     let driver = std::env::current_exe().map_err(|e| {
         anyhow::anyhow!("cs tackle: cannot locate the cs binary for the agy pane driver: {e}")
@@ -8273,6 +8321,7 @@ fn spawn_dsh_and_prompt(
     preferred_model: Option<&str>,
     terminal: &mut Option<cosmon_core::terminal::TerminalIdentity>,
     posture_words: &mut Option<Vec<String>>,
+    worker_environment: &[(String, String)],
 ) -> anyhow::Result<()> {
     use cosmon_transport::dsh;
     use cosmon_transport::readiness::LiveProbe as _;
@@ -8310,7 +8359,7 @@ fn spawn_dsh_and_prompt(
         permission_args,
         telemetry: None,
         pre_existing_worker: None,
-        environment: Vec::new(),
+        environment: worker_environment.to_vec(),
     };
 
     *posture_words = Some(config.permission_args.clone());
@@ -11645,6 +11694,7 @@ mod issue61_pressure_check {
 
 #[cfg(test)]
 mod tests {
+    mod failure_revision;
     mod terminal_writers;
     mod worker_transport;
 
@@ -11662,6 +11712,54 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn gate_failure_records_utf8_tail_and_persists_collapsed_state() -> anyhow::Result<()> {
+        for leading in ["é", "👻"] {
+            let (_tmp, state_dir) = make_store();
+            let store = FileStore::new(&state_dir);
+            let mut mol = sample_molecule("task-20261212-abcd", MoleculeStatus::Running);
+            store.save_molecule(&mol.id, &mol)?;
+            let events_path = state_dir.join("events.jsonl");
+            let ctx = Context {
+                verbose: false,
+                json: false,
+                config: Some(state_dir),
+            };
+            let formula = Formula::parse(
+                "formula = 'utf8-gate'\n[[steps]]\nid = 'check'\ntitle = 'Check'\ncommand = 'false'\n",
+            )?;
+            let ending = "a".repeat(499);
+            let stderr = format!("{leading}{ending}");
+            let id = mol.id.clone();
+            handle_gate_failure(
+                &ctx,
+                &store,
+                &events_path,
+                &id,
+                &mut mol,
+                &formula.steps[0],
+                7,
+                &stderr,
+                false,
+                &std::time::Duration::from_secs(1),
+                30,
+            )?;
+            assert_eq!(store.load_molecule(&id)?.status, MoleculeStatus::Collapsed);
+            let events = cosmon_state::event_log::read_all(&events_path)?;
+            let tail = events.iter().find_map(|envelope| match &envelope.event {
+                cosmon_core::event_v2::EventV2::GateFailed {
+                    stderr_tail,
+                    exit_code: 7,
+                    ..
+                } => Some(stderr_tail.as_str()),
+                _ => None,
+            });
+            assert_eq!(tail, Some(ending.as_str()));
+            assert!(tail.is_some_and(|s| s.len() <= 500 && stderr.ends_with(s)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn tackle_launch_recognises_codex_update_dialogue_before_briefing() {
@@ -17633,9 +17731,15 @@ prompt = "Custom fleet prompt."
         let mint = mint_briefing_receipt_overlay_in(&temp.path().join("receipts"), &worker, false);
         let overlay = mint.path().unwrap();
         let effective = resolved_status_line_settings(config.to_str(), &worktree, &[]);
-        assert!(
-            install_plan_observation_overlay(overlay, &mol, &worker, effective.as_ref()).unwrap()
-        );
+        assert!(install_plan_observation_overlay(
+            overlay,
+            &mol,
+            &worker,
+            effective.as_ref(),
+            None,
+            None
+        )
+        .unwrap());
         let value: serde_json::Value = serde_json::from_slice(&fs::read(overlay).unwrap()).unwrap();
         assert!(value["hooks"]["UserPromptSubmit"].is_array());
         assert_eq!(value["statusLine"]["padding"], 2);
@@ -17646,8 +17750,40 @@ prompt = "Custom fleet prompt."
         assert!(!command.contains("printf user"));
 
         let before = fs::read(overlay).unwrap();
-        assert!(!install_plan_observation_overlay(overlay, &mol, &worker, None).unwrap());
+        assert!(
+            !install_plan_observation_overlay(overlay, &mol, &worker, None, None, None).unwrap()
+        );
         assert_eq!(fs::read(overlay).unwrap(), before);
+        let machine_home = temp.path().join("machine-home");
+        // A missing resolved config must not create even the machine secret.
+        assert!(install_plan_observation_overlay(
+            overlay,
+            &mol,
+            &worker,
+            effective.as_ref(),
+            None,
+            Some(&machine_home),
+        )
+        .unwrap());
+        assert!(!machine_home.exists());
+        assert!(install_plan_observation_overlay(
+            overlay,
+            &mol,
+            &worker,
+            effective.as_ref(),
+            Some("synthetic-config"),
+            Some(&machine_home),
+        )
+        .unwrap());
+        let keyed: serde_json::Value = serde_json::from_slice(&fs::read(overlay).unwrap()).unwrap();
+        let keyed_command = keyed["statusLine"]["command"].as_str().unwrap();
+        let key = cosmon_state::plan_observation::AccountKey::for_claude_config(
+            &machine_home,
+            "synthetic-config",
+        )
+        .unwrap();
+        assert!(keyed_command.contains(key.as_str()));
+        assert!(!keyed_command.contains("synthetic-config"));
         assert!(resolved_status_line_settings(
             config.to_str(),
             &worktree,

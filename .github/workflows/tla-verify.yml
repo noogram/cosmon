@@ -4,7 +4,7 @@ name: TLA+ Verify
 #
 # Fires whenever the TLA+ spec or any model config changes. Runs TLC in a
 # matrix, one job per .cfg, and compares the actual outcome against a
-# hard-coded expected verdict. Three of the eleven configs must pass; eight
+# hard-coded expected verdict. Four of the thirteen configs must pass; nine
 # must fail, each with a specific violated-invariant. The "must-fail" cases —
 # especially CosmonRun_I9Counterexample — encode a continuous proof of the
 # Gödel sentence: if the counterexample ever stops being reachable, the
@@ -77,6 +77,15 @@ jobs:
           - config: CosmonRun_DispatchClaimCounterexample
             expect: fail
             violation: OneDispatchPerMolecule
+          # Issue #266 point 1: a completed molecule reopened by a whisper.
+          # `spec` names the module; entries without it check CosmonRun.tla.
+          - config: HarvestReopen_unguarded
+            spec: HarvestReopen
+            expect: fail
+            violation: NoStaleHarvest
+          - config: HarvestReopen_guarded
+            spec: HarvestReopen
+            expect: pass
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
@@ -106,7 +115,7 @@ jobs:
                -cp tla2tools.jar tlc2.TLC \
                -workers auto \
                -config ${{ matrix.config }}.cfg \
-               CosmonRun.tla \
+               ${{ matrix.spec || 'CosmonRun' }}.tla \
                2>&1 | tee tlc-${{ matrix.config }}.log
           # Grab TLC's exit code *before* the tee-cooked one.
           tlc_exit=${PIPESTATUS[0]}

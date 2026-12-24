@@ -80,6 +80,7 @@ pub fn fake_claude(bin: &Path, record: &Path, home: &Path, realized_model: &str)
 rec='{rec}'
 if [ "$1" = --version ]; then echo 9.9.9-fake; exit 0; fi
 for a in "$@"; do [ "$a" = -p ] && exit 0; done
+printf '%s\n%s\n' "${{COSMON_MOL_DIR-}}" "${{COSMON_PARENT_MOL_ID-}}" > "$rec/environment"
 printf '%s\0' "$@" > "$rec/argv"
 stty -echo 2>/dev/null
 printf '\342\235\257 Type your message\n'
@@ -118,6 +119,7 @@ pub fn fake_codex(bin: &Path, record: &Path, realized_model: &str) {
             r#"#!/bin/sh
 rec='{rec}'
 if [ "$1" = --version ]; then echo codex-cli 9.9.9-fake; exit 0; fi
+printf '%s\n%s\n' "${{COSMON_MOL_DIR-}}" "${{COSMON_PARENT_MOL_ID-}}" > "$rec/environment"
 printf '%s\0' "$@" > "$rec/argv"
 stty -echo 2>/dev/null
 printf 'OpenAI Codex (fake)\n'
@@ -157,6 +159,7 @@ pub fn fake_opencode(bin: &Path, record: &Path) {
             r#"#!/bin/sh
 rec='{rec}'
 if [ "$1" = --version ]; then echo 9.9.9-fake; exit 0; fi
+printf '%s\n%s\n' "${{COSMON_MOL_DIR-}}" "${{COSMON_PARENT_MOL_ID-}}" > "$rec/environment"
 printf '%s\0' "$@" > "$rec/argv"
 printf '> build \302\267 fake/model\n'
 while [ ! -e "$rec/release" ]; do sleep 1; done
@@ -180,6 +183,7 @@ pub fn fake_aider(bin: &Path, record: &Path) {
             r#"#!/bin/sh
 rec='{rec}'
 if [ "$1" = --version ]; then echo aider 0.0-fake; exit 0; fi
+printf '%s\n%s\n' "${{COSMON_MOL_DIR-}}" "${{COSMON_PARENT_MOL_ID-}}" > "$rec/environment"
 printf '%s\0' "$@" > "$rec/argv"
 printf 'Aider v0.0-fake\nmodel: fake\n'
 while [ ! -e "$rec/release" ]; do sleep 1; done
@@ -205,6 +209,7 @@ pub fn fake_agy(bin: &Path, record: &Path, exit_code: i32, quota: Option<&Path>)
     let script = format!(
         r#"#!/bin/sh
 if [ "$1" = --version ]; then printf '1.5.19-fake\n'; exit 0; fi
+printf '%s\n%s\n' "${{COSMON_MOL_DIR-}}" "${{COSMON_PARENT_MOL_ID-}}" > '{rec}/environment'
 printf '%s\0' "$@" > '{rec}/argv'
 printf '%s\n' '{{"event":"init","conversation_id":"fake-1","init":{{"model":"fake-model","tools":["read_file"]}}}}'
 n=0
@@ -236,6 +241,7 @@ pub fn fake_dsh(bin: &Path, record: &Path) -> PathBuf {
         r#"#!/bin/sh
 if [ "$1" = --version ]; then cat '{bin}/dsh.version' 2>/dev/null || echo 0.2.3-alpha.3; exit 0; fi
 n=$(( $(cat '{rec}/runs' 2>/dev/null || echo 0) + 1 )); echo $n > '{rec}/runs'
+printf '%s\n%s\n' "${{COSMON_MOL_DIR-}}" "${{COSMON_PARENT_MOL_ID-}}" > '{rec}/environment'
 printf '%s\0' "$@" > '{rec}/argv.'$n
 sid={DSH_SESSION}
 prev=; for a in "$@"; do [ "$prev" = --session-id ] && sid=$a; prev=$a; done

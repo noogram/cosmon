@@ -165,6 +165,8 @@ pub struct AiderSessionConfig {
     /// Optional pre-existing worker the spawn path detected under the
     /// target session name.
     pub pre_existing_worker: Option<WorkerId>,
+    /// Environment entries scoped to this worker's tmux session.
+    pub environment: Vec<(String, String)>,
 }
 
 /// Spawn a new Aider session in a tmux window.
@@ -223,7 +225,12 @@ pub fn spawn_aider_session_witnessed(
 
     let backend = TmuxBackend::new(&config.socket);
     let outcome = backend
-        .spawn_worker_with_env_witnessed(&config.session_name, &config.work_dir, &cmd, &[])
+        .spawn_worker_with_env_witnessed(
+            &config.session_name,
+            &config.work_dir,
+            &cmd,
+            &config.environment,
+        )
         .map_err(|e| AiderError::SpawnFailed(e.to_string()));
 
     // ADR-097 / WS-1' (delib-20260519-e6db W3 / adversary F1.3) —
@@ -390,6 +397,7 @@ pub fn session_config(
         extra_args: Vec::new(),
         telemetry: None,
         pre_existing_worker: None,
+        environment: Vec::new(),
     }
 }
 

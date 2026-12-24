@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ansi-to-tui 7.0.0",
  "anyhow",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-daemon-supervisor"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-harvest"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-oidc-testkit"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-process-witness"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "libc",
 ]
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-remote"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-rpp-adapter"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "cosmon-scheduler"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1582,6 +1582,7 @@ dependencies = [
 name = "cosmon-state"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chrono",
  "cosmon-core",
  "cosmon-hash",
@@ -4465,10 +4466,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",

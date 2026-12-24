@@ -1676,6 +1676,21 @@ impl CosmonService {
                 format!("state store error: {msg}"),
                 None,
             )),
+            // The unwatched helper supplies an always-false liveness verdict,
+            // so it cannot return WorkerGone. Keep the shared error exhaustive
+            // and report it if that helper ever gains liveness checks.
+            Err(WaitError::WorkerGone {
+                elapsed,
+                last_status,
+            }) => Err(McpError::internal_error(
+                format!(
+                    "cosmon_wait worker gone after {:.1}s — {} is still `{}`",
+                    elapsed.as_secs_f64(),
+                    mol_id,
+                    last_status,
+                ),
+                None,
+            )),
             Err(WaitError::Timeout {
                 elapsed,
                 last_status,

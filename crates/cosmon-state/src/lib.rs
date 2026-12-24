@@ -1482,8 +1482,7 @@ pub trait StateStore {
     /// Persist a molecule so that the write survives a crash once this
     /// returns: the data and the rename are both synced.
     ///
-    /// A keyed collapse acknowledges only what this has made durable. The
-    /// default delegates to [`save_molecule`](Self::save_molecule), which is
+    /// The default delegates to [`save_molecule`](Self::save_molecule), which is
     /// right for an adapter with no volatile buffer.
     ///
     /// # Errors
@@ -1494,6 +1493,23 @@ pub trait StateStore {
         data: &MoleculeData,
     ) -> Result<(), CosmonError> {
         self.save_molecule(id, data)
+    }
+
+    /// Commit a keyed collapse only if the admitted revision still matches.
+    /// The comparison and synced rename must share the same writer lock.
+    ///
+    /// # Errors
+    /// Returns [`CosmonError::RevisionConflict`] on a revision mismatch.
+    /// Adapters without a durable conditional write must refuse the save.
+    fn save_molecule_durable_if_revision(
+        &self,
+        _id: &MoleculeId,
+        _data: &MoleculeData,
+        _expected: &cosmon_core::collapse_contract::MoleculeRevision,
+    ) -> Result<(), CosmonError> {
+        Err(CosmonError::StateStore {
+            reason: "this state store does not support durable conditional writes".into(),
+        })
     }
 
     /// Read the tenant-wide record of a collapse idempotency key.
