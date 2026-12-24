@@ -2,12 +2,12 @@
 
 //! Usage capture for the in-process direct arms, through the canonical schema.
 //!
-//! Each answered request reaches [`HarnessUsageRecorder`](crate::harness_usage::HarnessUsageRecorder) as one per-request
-//! [`UsageSample`](cosmon_agent_harness::spine::UsageSample). The recorder folds the samples of one worker attempt into a
-//! cumulative history and publishes the result as
-//! [`EventV2::UsageObserved`](cosmon_core::event_v2::EventV2::UsageObserved): the same record, history identity and
-//! unavailability vocabulary every other usage producer uses, so the existing
-//! projections read it without a second schema.
+//! Each answered request reaches [`HarnessUsageRecorder`] as one per-request
+//! [`UsageSample`]. The recorder folds the samples of one worker attempt into a
+//! cumulative history and publishes the result as [`EventV2::UsageObserved`]:
+//! the same record, history identity and unavailability vocabulary every other
+//! usage producer uses, so the existing projections read it without a second
+//! schema.
 //!
 //! Three rules shape the fold:
 //!
@@ -22,7 +22,7 @@
 //!   attributed to the requested name.
 //!
 //! The price of a record comes from the existing bundled reference tariff
-//! through [`value_model_segments`](cosmon_core::price_manifest::value_model_segments), so this module adds no price table and a
+//! through [`value_model_segments`], so this module adds no price table and a
 //! gap in the counters shows up as partial coverage, not as a complete amount.
 
 use std::collections::{BTreeMap, BTreeSet};

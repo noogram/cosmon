@@ -926,23 +926,38 @@ fn render_binding(binding: &OidcIdentity) -> Result<String, RenderError> {
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Deprecated alias for [`HabilitationId`]. Renamed per ADR-0022 D4.
-#[deprecated(note = "ADR-0022 D4: renamed to `HabilitationId`; removed in Phase C")]
+#[deprecated(
+    since = "0.1.0",
+    note = "ADR-0022 D4: renamed to `HabilitationId`; removed in Phase C"
+)]
 pub type NucleonId = HabilitationId;
 
 /// Deprecated alias for [`HabilitationMap`]. Renamed per ADR-0022 D4.
-#[deprecated(note = "ADR-0022 D4: renamed to `HabilitationMap`; removed in Phase C")]
+#[deprecated(
+    since = "0.1.0",
+    note = "ADR-0022 D4: renamed to `HabilitationMap`; removed in Phase C"
+)]
 pub type NucleonMap = HabilitationMap;
 
 /// Deprecated alias for [`SharedHabilitationMap`]. Renamed per ADR-0022 D4.
-#[deprecated(note = "ADR-0022 D4: renamed to `SharedHabilitationMap`; removed in Phase C")]
+#[deprecated(
+    since = "0.1.0",
+    note = "ADR-0022 D4: renamed to `SharedHabilitationMap`; removed in Phase C"
+)]
 pub type SharedNucleonMap = SharedHabilitationMap;
 
 /// Deprecated alias for [`HabilitationMapBuilder`]. Renamed per ADR-0022 D4.
-#[deprecated(note = "ADR-0022 D4: renamed to `HabilitationMapBuilder`; removed in Phase C")]
+#[deprecated(
+    since = "0.1.0",
+    note = "ADR-0022 D4: renamed to `HabilitationMapBuilder`; removed in Phase C"
+)]
 pub type NucleonMapBuilder = HabilitationMapBuilder;
 
 /// Deprecated alias for [`HabilitationBindingSpec`]. Renamed per ADR-0022 D4.
-#[deprecated(note = "ADR-0022 D4: renamed to `HabilitationBindingSpec`; removed in Phase C")]
+#[deprecated(
+    since = "0.1.0",
+    note = "ADR-0022 D4: renamed to `HabilitationBindingSpec`; removed in Phase C"
+)]
 pub type NucleonBindingSpec = HabilitationBindingSpec;
 
 #[cfg(test)]

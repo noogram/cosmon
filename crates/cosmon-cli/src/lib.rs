@@ -26,7 +26,6 @@ pub mod kill_switches;
 pub mod tackle_env;
 
 pub mod briefing_receipt_hook;
-/// Usage capture for the in-process direct arms through the canonical schema.
 pub mod harness_usage;
 pub mod plan_observation_hook;
 pub mod work_hook;
@@ -104,10 +103,6 @@ pub mod spore_seal;
 /// no-follow semantics and canonicalizing it against the real run home.
 pub mod spore_containment;
 
-/// Fetching and copying a shareable spore bundle into the current project
-/// (`cs spore install`). The grammar and the refusal rules are pure and live in
-/// [`cosmon_core::spore::install`]; this module owns the `git` subprocess, the
-/// temporary checkout, and the symlink-refusing tree copy.
 pub mod spore_install;
 
 /// Git commit SHA this binary was built from, stamped by `build.rs`.

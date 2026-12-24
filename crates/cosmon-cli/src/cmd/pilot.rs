@@ -57,7 +57,7 @@
 //! [ADR-096]: ../../../../docs/adr/096-openclaw-as-bibliography.md
 //! [ADR-080]: ../../../../docs/adr/080-remote-pilot-port-https-oidc.md
 
-use std::io::{self, BufReader};
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -285,7 +285,7 @@ pub fn run(ctx: &Context, args: &Args) -> Result<()> {
         };
 
         let stdin = io::stdin();
-        let reader = BufReader::new(stdin.lock());
+        let reader = stdin.lock();
         let mut stdout = io::stdout();
 
         run_repl(

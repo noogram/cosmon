@@ -26,7 +26,7 @@
 // stance as the library crate root.
 #![allow(clippy::doc_markdown)]
 
-use std::io::{self, BufReader};
+use std::io;
 use std::path::PathBuf;
 
 use cosmon_pilot::repl::{run_repl, ReplConfig};
@@ -79,7 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let stdin = io::stdin();
-    let reader = BufReader::new(stdin.lock());
+    let reader = stdin.lock();
     let mut stdout = io::stdout();
 
     run_repl(
