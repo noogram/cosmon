@@ -1641,6 +1641,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn collision_stray_file_beside_fleets_does_not_block_creation() {
+        let (tmp, store) = make_store();
+        let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+        let fleets = tmp.path().join("fleets");
+        fs::create_dir_all(&fleets).unwrap();
+        // macOS drops this file when the folder is opened.
+        fs::write(fleets.join(".DS_Store"), b"finder").unwrap();
+        store.create_molecule(&data).unwrap();
+        assert_eq!(store.load_molecule(&data.id).unwrap().id, data.id);
+    }
+
     fn sample_fleet() -> Fleet {
         let mut fleet = Fleet::default();
         let wid = WorkerId::new("w-1").unwrap();
