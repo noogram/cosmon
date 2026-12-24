@@ -41,7 +41,7 @@ Options:
           Permission mode for Claude (default: based on molecule kind)
 
       --force
-          Boolean flag: reclaim the molecule's live tmux session and respawn the worker. Also thaws a frozen molecule, returning it to `running`. A session left behind by a dead worker is reclaimed without this flag
+          Boolean flag: reclaim the molecule's live tmux session and respawn the worker. Also thaws a frozen molecule, returning it to `running`. Required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged: the dispatch claim outlives the worker
 
       --if-needed
           Succeed without spawning when the molecule already has a live worker whose recorded adapter and model match the ones passed here: print `already dispatched to <session> (adapter <a>, model <m>)` and exit 0, changing nothing. Only `--adapter` / `--model` given explicitly are compared. A different adapter or model, or a dead worker, fails as without this flag (a dead worker is reclaimed with `--force`). Conflicts with `--force`
