@@ -1625,6 +1625,24 @@ mod tests {
         assert_eq!(winners, 1);
     }
 
+    #[test]
+    fn collision_unsearchable_location_refuses_creation() {
+        for location in ["ops/molecules", "fleets/other/molecules"] {
+            let (tmp, store) = make_store();
+            let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+            let blocked = tmp.path().join(location);
+            fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            // Looking up `<location>/<id>` now fails with "not a directory".
+            fs::write(&blocked, b"not a directory").unwrap();
+            let error = store.create_molecule(&data).unwrap_err();
+            assert!(
+                !matches!(error, CosmonError::MoleculeAlreadyExists(_)),
+                "{location}: {error}"
+            );
+            assert!(!tmp.path().join("fleets/default").exists(), "{location}");
+        }
+    }
+
     fn sample_fleet() -> Fleet {
         let mut fleet = Fleet::default();
         let wid = WorkerId::new("w-1").unwrap();

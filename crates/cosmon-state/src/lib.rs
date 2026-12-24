@@ -1731,6 +1731,10 @@ mod tests {
         assert!(error
             .to_string()
             .contains("does not support conditional molecule writes"));
+        let error = store.create_molecule(&mol).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("does not support exclusive molecule creation"));
     }
 
     /// Prove that `EnergyTracker` is object-safe.

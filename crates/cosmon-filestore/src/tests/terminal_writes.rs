@@ -180,3 +180,19 @@ fn legacy_collapsed_cannot_reopen_via_fleet_migration() {
         .join(stale.id.as_str())
         .exists());
 }
+
+#[test]
+fn conditional_saves_do_not_create_a_missing_molecule() {
+    for durable in [false, true] {
+        let (_tmp, store) = make_store();
+        let mol = sample_molecule("absent", MoleculeStatus::Running, None);
+        let revision = MoleculeRevision::of_value(&mol).unwrap();
+        let result = if durable {
+            store.save_molecule_durable_if_revision(&mol.id, &mol, &revision)
+        } else {
+            store.save_molecule_if_revision(&mol.id, &mol, &revision)
+        };
+        assert!(result.is_err(), "durable: {durable}");
+        assert!(!store.molecule_path(&mol.id).exists(), "durable: {durable}");
+    }
+}
