@@ -193,8 +193,9 @@ fn tackle_force_help_documents_dead_and_purged_workers() {
         "Required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged"
     ));
     assert!(stdout.contains("the dispatch claim outlives the worker"));
-    assert!(!stdout
-        .contains("A session left behind by a dead worker is reclaimed without this flag"));
+    assert!(
+        !stdout.contains("A session left behind by a dead worker is reclaimed without this flag")
+    );
 }
 
 /// The Codex service tier is a dispatch-scoped harness override.  Keep the

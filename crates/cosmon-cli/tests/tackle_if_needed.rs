@@ -219,7 +219,10 @@ fn tackle_if_needed_succeeds_only_on_a_matching_live_dispatch() {
             assert!(purged.status.success(), "{}", stderr(&purged));
             let after: serde_json::Value = serde_json::from_slice(&state_json()).unwrap();
             assert_eq!(after["status"], "running", "purge must not collapse");
-            assert_eq!(after["process"], before["process"], "purge retains the claim");
+            assert_eq!(
+                after["process"], before["process"],
+                "purge retains the claim"
+            );
         }
         let refused = tackle(&[]);
         let after_refusal = state_json();
