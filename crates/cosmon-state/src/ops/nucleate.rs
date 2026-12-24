@@ -367,7 +367,7 @@ fn nucleate_with_rng(
         variables,
         assign: None,
     };
-    let result = core_nucleate::nucleate(core_request, rng).map_err(|e| match e {
+    let mut result = core_nucleate::nucleate(core_request, rng).map_err(|e| match e {
         cosmon_core::nucleate::NucleateError::MissingVariable(k) => {
             NucleateError::MissingVariable(k)
         }
@@ -385,7 +385,8 @@ fn nucleate_with_rng(
         state_dir,
         &fleet,
         &formula,
-        &result,
+        &mut result,
+        rng,
         mol_kind,
         &parsed_tags,
         &blockers,
@@ -435,13 +436,54 @@ fn load_formula(formulas_dir: &Path, name: &str) -> Result<Formula, NucleateErro
     Formula::parse(&text).map_err(|e| NucleateError::FormulaParse(e.to_string()))
 }
 
+/// Claim the initial draw or redraw before publishing links, events or files.
+/// On success both records carry the id accepted by the store.
+///
+/// # Errors
+/// Returns the first storage or generation error, or reports the last id
+/// when all 16 draws were occupied.
+pub fn persist_new(
+    store: &dyn StateStore,
+    formula: &Formula,
+    result: &mut NucleateResult,
+    data: &mut MoleculeData,
+    rng: &mut impl rand::Rng,
+) -> Result<(), CosmonError> {
+    const MAX_DRAWS: usize = 16;
+    let prefix = core_nucleate::id_prefix(formula);
+    let mut draws = 1;
+    loop {
+        data.id.clone_from(&result.id);
+        match store.create_molecule(data) {
+            Err(CosmonError::MoleculeAlreadyExists(_)) => {
+                if draws == MAX_DRAWS {
+                    return Err(CosmonError::StateStore {
+                        reason: format!(
+                            "all {draws} molecule id draws were taken, last id {}",
+                            result.id
+                        ),
+                    });
+                }
+                result.id = cosmon_core::id::MoleculeId::generate(prefix, rng).map_err(|e| {
+                    CosmonError::StateStore {
+                        reason: e.to_string(),
+                    }
+                })?;
+                draws += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn persist_and_record(
     store: &dyn StateStore,
     state_dir: &Path,
     fleet_id: &FleetId,
     formula: &Formula,
-    result: &NucleateResult,
+    result: &mut NucleateResult,
+    rng: &mut impl rand::Rng,
     kind: Option<MoleculeKind>,
     tags: &[Tag],
     blockers: &[cosmon_core::id::MoleculeId],
@@ -506,9 +548,8 @@ fn persist_and_record(
         adapter: adapter.map(str::to_owned),
     };
 
-    store
-        .save_molecule(&result.id, &data)
-        .map_err(|e| NucleateError::StoreUnavailable(format!("save_molecule: {e}")))?;
+    persist_new(store, formula, result, &mut data, rng)
+        .map_err(|e| NucleateError::StoreUnavailable(format!("create_molecule: {e}")))?;
 
     // Symmetry maintenance (same semantics as `cs nucleate
     // --blocked-by`): every referenced blocker gets the reverse
@@ -687,9 +728,6 @@ fn write_log(mol_dir: &Path, result: &NucleateResult) -> Result<(), NucleateErro
         .map_err(|e| NucleateError::StoreUnavailable(format!("write log.md: {e}")))
 }
 
-#[allow(dead_code)]
-fn _unused(_: CosmonError) {} // keeps the import linked for the doc-paths
-
 #[cfg(test)]
 mod tests {
     include!(concat!(
@@ -712,7 +750,7 @@ mod tests {
     /// `observe.rs`, kept local so each verb test stays self-contained.
     #[derive(Default)]
     struct FakeStore {
-        fail_creation: bool,
+        reject: Option<fn(MoleculeId) -> CosmonError>,
         attempts: std::sync::atomic::AtomicUsize,
         molecules: Mutex<HashMap<MoleculeId, MoleculeData>>,
     }
@@ -735,10 +773,8 @@ mod tests {
         fn create_molecule(&self, data: &MoleculeData) -> Result<(), CosmonError> {
             self.attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if self.fail_creation {
-                return Err(CosmonError::StateStore {
-                    reason: "disk full".into(),
-                });
+            if let Some(reject) = self.reject {
+                return Err(reject(data.id.clone()));
             }
             let mut rows = self.molecules.lock().unwrap();
             if rows.contains_key(&data.id) {
@@ -786,7 +822,9 @@ description = "do it"
         let tmp = TempDir::new().unwrap();
         write_minimal_formula(tmp.path(), "task-work");
         let store = FakeStore {
-            fail_creation: true,
+            reject: Some(|_| CosmonError::StateStore {
+                reason: "disk full".into(),
+            }),
             ..Default::default()
         };
         let error = nucleate(
@@ -799,6 +837,30 @@ description = "do it"
         .unwrap_err();
         assert!(error.to_string().contains("disk full"));
         assert_eq!(store.attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn collision_counts_initial_draw_in_limit() {
+        let tmp = TempDir::new().unwrap();
+        write_minimal_formula(tmp.path(), "task-work");
+        let store = FakeStore {
+            reject: Some(CosmonError::MoleculeAlreadyExists),
+            ..Default::default()
+        };
+        let error = nucleate_with_rng(
+            &store,
+            tmp.path(),
+            tmp.path(),
+            &Subject::operator(),
+            NucleateRequest::for_formula("task-work"),
+            &mut rand::rngs::mock::StepRng::new(1, 1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            store.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            16
+        );
+        assert!(error.to_string().contains("-0010"), "{error}");
     }
 
     struct NoEvents;

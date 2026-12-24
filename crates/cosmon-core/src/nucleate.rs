@@ -66,10 +66,21 @@ pub struct NucleateResult {
     pub total_steps: usize,
 }
 
+/// Keep initial draws and collision retries on the same formula prefix.
+#[must_use]
+pub fn id_prefix(formula: &Formula) -> &str {
+    if formula.id_prefix.is_empty() {
+        "mol"
+    } else {
+        &formula.id_prefix
+    }
+}
+
 /// Nucleate a new molecule from a formula.
 ///
-/// Generates a unique `MoleculeId`, validates required variables, applies
-/// defaults, and returns a [`NucleateResult`] ready for persistence.
+/// Draws a candidate `MoleculeId`, validates required variables, applies
+/// defaults, and returns a [`NucleateResult`] ready for persistence. The store
+/// guarantees uniqueness when it accepts the initial write.
 ///
 /// The RNG is injected by the caller so the domain stays pure
 /// (INV-DOMAIN-PURE-NO-IO, ADR-082): the boundary owns the entropy source.
@@ -84,14 +95,7 @@ pub fn nucleate<R: Rng + ?Sized>(
 ) -> Result<NucleateResult, NucleateError> {
     let formula = req.formula;
 
-    // Determine prefix: use formula's id_prefix if non-empty, else "mol".
-    let prefix = if formula.id_prefix.is_empty() {
-        "mol"
-    } else {
-        &formula.id_prefix
-    };
-
-    let id = MoleculeId::generate(prefix, rng)?;
+    let id = MoleculeId::generate(id_prefix(formula), rng)?;
 
     // Resolve variables: user-supplied > default > error if required.
     let mut variables = HashMap::new();

@@ -693,7 +693,7 @@ impl CosmonService {
         validate_targets_exist_mcp(&store, &blocks_ids, "blocks")?;
         validate_targets_exist_mcp(&store, &blocked_by_ids, "blocked_by")?;
 
-        let result = nucleate::nucleate(
+        let mut result = nucleate::nucleate(
             nucleate::NucleateRequest {
                 formula: &formula,
                 variables,
@@ -735,7 +735,7 @@ impl CosmonService {
             .transpose()
             .map_err(|e| McpError::invalid_params(format!("invalid role: {e}"), None))?;
 
-        let mol_data = MoleculeData {
+        let mut mol_data = MoleculeData {
             harvest_reason: None,
             id: result.id.clone(),
             fleet_id: fleet_id.clone(),
@@ -789,8 +789,7 @@ impl CosmonService {
             adapter: None,
         };
 
-        store
-            .save_molecule(&result.id, &mol_data)
+        cosmon_state::ops::nucleate::persist_new(&store, &formula, &mut result, &mut mol_data, rng)
             .map_err(|e| McpError::internal_error(format!("failed to persist: {e}"), None))?;
 
         // Symmetry maintenance: every target gains the reverse link.
@@ -1772,7 +1771,7 @@ impl CosmonService {
         let mut product_ids = Vec::new();
 
         for _ in 0..count {
-            let nuc = nucleate::nucleate(
+            let mut nuc = nucleate::nucleate(
                 nucleate::NucleateRequest {
                     formula: &formula,
                     variables: source.variables.clone(),
@@ -1782,7 +1781,7 @@ impl CosmonService {
             )
             .map_err(|e| McpError::internal_error(format!("nucleation failed: {e}"), None))?;
 
-            let product = MoleculeData {
+            let mut product = MoleculeData {
                 harvest_reason: None,
                 id: nuc.id.clone(),
                 fleet_id: source.fleet_id.clone(),
@@ -1837,8 +1836,7 @@ impl CosmonService {
                 tackled_at: None,
                 adapter: None,
             };
-            store
-                .save_molecule(&nuc.id, &product)
+            cosmon_state::ops::nucleate::persist_new(&store, &formula, &mut nuc, &mut product, rng)
                 .map_err(|e| McpError::internal_error(format!("failed to save: {e}"), None))?;
             product_ids.push(nuc.id);
         }
@@ -1939,7 +1937,7 @@ impl CosmonService {
         let formula = Formula::parse(&toml_text)
             .map_err(|e| McpError::invalid_params(format!("invalid formula: {e}"), None))?;
 
-        let nuc = nucleate::nucleate(
+        let mut nuc = nucleate::nucleate(
             nucleate::NucleateRequest {
                 formula: &formula,
                 variables: merged_vars,
@@ -1949,7 +1947,7 @@ impl CosmonService {
         )
         .map_err(|e| McpError::internal_error(format!("nucleation failed: {e}"), None))?;
 
-        let product = MoleculeData {
+        let mut product = MoleculeData {
             harvest_reason: None,
             id: nuc.id.clone(),
             fleet_id: sources[0].fleet_id.clone(),
@@ -2004,8 +2002,7 @@ impl CosmonService {
             tackled_at: None,
             adapter: None,
         };
-        store
-            .save_molecule(&nuc.id, &product)
+        cosmon_state::ops::nucleate::persist_new(&store, &formula, &mut nuc, &mut product, rng)
             .map_err(|e| McpError::internal_error(format!("failed to save: {e}"), None))?;
 
         for (sid, mut src) in source_ids.iter().zip(sources) {

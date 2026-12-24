@@ -116,10 +116,16 @@ fn serialized_check_through_rename_excludes_second_writer() {
         let writer = store.clone();
         let candidate = stale.clone();
         let handle = std::thread::spawn(move || {
-            writer.write_molecule_checked(&candidate.id, &candidate, durable, None, || {
-                checked_tx.send(()).unwrap();
-                resume_rx.recv().unwrap();
-            })
+            writer.write_molecule_checked(
+                &candidate.id,
+                &candidate,
+                durable,
+                WriteExpectation::Upsert,
+                || {
+                    checked_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                },
+            )
         });
         checked_rx.recv().unwrap();
         let probe = OpenOptions::new()

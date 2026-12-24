@@ -19,6 +19,12 @@ this stage.
 
 ## [Unreleased]
 
+### Fixed
+
+- A nucleation could silently replace a molecule created the same day. Cosmon
+  now retries with a fresh ID when a draw is taken in any fleet or the legacy
+  store. If all 16 draws are taken, creation stops and reports the last ID.
+
 ## [0.12.0] — 2026-12-13
 
 - feat: With `[land_train]` configured, `cs land-train --check` and landing refuse stale generated files or unexpected writes on the assembled tip. Refs #266.

@@ -546,7 +546,7 @@ pub(super) fn decay_with_rng(
     let mut product_ids = Vec::new();
 
     for _ in 0..request.count {
-        let nuc = core_nucleate(
+        let mut nuc = core_nucleate(
             NucleateRequest {
                 formula: &formula,
                 variables: source.variables.clone(),
@@ -555,7 +555,7 @@ pub(super) fn decay_with_rng(
             rng,
         )
         .map_err(|e| DecayError::NucleateFailed(e.to_string()))?;
-        let product = product_molecule(
+        let mut product = product_molecule(
             &nuc,
             source.fleet_id.clone(),
             product_kind,
@@ -563,7 +563,8 @@ pub(super) fn decay_with_rng(
                 id: request.source.clone(),
             },
         );
-        store.save_molecule(&nuc.id, &product).map_err(store_err)?;
+        super::nucleate::persist_new(store, &formula, &mut nuc, &mut product, rng)
+            .map_err(store_err)?;
         product_ids.push(nuc.id);
     }
 
@@ -748,7 +749,7 @@ pub(super) fn merge_with_rng(
     for src in &sources {
         merged_vars.extend(src.variables.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    let nuc = core_nucleate(
+    let mut nuc = core_nucleate(
         NucleateRequest {
             formula: &formula,
             variables: merged_vars,
@@ -760,7 +761,7 @@ pub(super) fn merge_with_rng(
 
     // Phase two: write.
     let store_err = |e: CosmonError| MergeError::StoreUnavailable(e.to_string());
-    let product = product_molecule(
+    let mut product = product_molecule(
         &nuc,
         sources[0].fleet_id.clone(),
         product_kind,
@@ -768,7 +769,8 @@ pub(super) fn merge_with_rng(
             ids: request.sources.to_vec(),
         },
     );
-    store.save_molecule(&nuc.id, &product).map_err(store_err)?;
+    super::nucleate::persist_new(store, &formula, &mut nuc, &mut product, rng)
+        .map_err(store_err)?;
     for (sid, mut src) in request.sources.iter().zip(sources) {
         src.status = MoleculeStatus::Completed;
         src.updated_at = Utc::now();

@@ -1050,6 +1050,13 @@ fn matches_filter(mol: &MoleculeData, filter: &MoleculeFilter) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+enum WriteExpectation<'a> {
+    Upsert,
+    Revision(&'a MoleculeRevision),
+    Absent,
+}
+
 impl StateStore for FileStore {
     fn load_fleet(&self) -> Result<Fleet, CosmonError> {
         let path = self.fleet_path();
@@ -1088,6 +1095,10 @@ impl StateStore for FileStore {
 
     fn save_molecule(&self, id: &MoleculeId, data: &MoleculeData) -> Result<(), CosmonError> {
         self.write_molecule(id, data, false)
+    }
+
+    fn create_molecule(&self, data: &MoleculeData) -> Result<(), CosmonError> {
+        self.write_molecule_checked(&data.id, data, false, WriteExpectation::Absent, || {})
     }
 
     fn list_molecules(&self, filter: &MoleculeFilter) -> Result<Vec<MoleculeData>, CosmonError> {
@@ -1201,7 +1212,7 @@ impl StateStore for FileStore {
         data: &MoleculeData,
         expected: &MoleculeRevision,
     ) -> Result<(), CosmonError> {
-        self.write_molecule_checked(id, data, true, Some(expected), || {})
+        self.write_molecule_checked(id, data, true, WriteExpectation::Revision(expected), || {})
     }
 
     fn save_molecule_if_revision(
@@ -1210,7 +1221,7 @@ impl StateStore for FileStore {
         data: &MoleculeData,
         expected: &MoleculeRevision,
     ) -> Result<(), CosmonError> {
-        self.write_molecule_checked(id, data, false, Some(expected), || {})
+        self.write_molecule_checked(id, data, false, WriteExpectation::Revision(expected), || {})
     }
 
     fn read_collapse_key(
@@ -1259,7 +1270,33 @@ impl FileStore {
         data: &MoleculeData,
         durable: bool,
     ) -> Result<(), CosmonError> {
-        self.write_molecule_checked(id, data, durable, None, || {})
+        self.write_molecule_checked(id, data, durable, WriteExpectation::Upsert, || {})
+    }
+
+    // Unlike best-effort lookup, creation must fail closed if a fleet cannot
+    // be searched. A directory reserves the id even before state.json exists.
+    fn require_absent(&self, id: &MoleculeId) -> Result<(), CosmonError> {
+        let check = |dir: PathBuf| -> Result<(), CosmonError> {
+            match fs::metadata(dir) {
+                Ok(meta) if meta.is_dir() => Err(CosmonError::MoleculeAlreadyExists(id.clone())),
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        };
+        check(self.root.join("ops/molecules").join(id.as_str()))?;
+        let fleets = match fs::read_dir(self.fleets_root()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in fleets {
+            let fleet = entry?.path();
+            if fs::metadata(&fleet)?.is_dir() {
+                check(fleet.join("molecules").join(id.as_str()))?;
+            }
+        }
+        Ok(())
     }
 
     // Lock order: dispatch (when needed) -> fleet (when needed) -> state-write.
@@ -1271,7 +1308,7 @@ impl FileStore {
         id: &MoleculeId,
         data: &MoleculeData,
         durable: bool,
-        expected: Option<&MoleculeRevision>,
+        expected: WriteExpectation<'_>,
         after_check: impl FnOnce(),
     ) -> Result<(), CosmonError> {
         /// `MoleculeData` plus the read-contract version, flattened so the
@@ -1302,33 +1339,41 @@ impl FileStore {
             .truncate(false)
             .open(lock_path)?;
         lock.lock_exclusive()?;
-        let current_path = self.molecule_path(id);
-        match fs::read(&current_path) {
-            Ok(bytes) => {
-                // Fail closed on corrupt or unreadable state. Missing state is
-                // creation; any other read/parse error must not reopen work.
-                let current: MoleculeData = serde_json::from_slice(&bytes)?;
-                if current.status == cosmon_core::molecule::MoleculeStatus::Collapsed
-                    && (data.status != cosmon_core::molecule::MoleculeStatus::Collapsed
-                        || data.collapse_receipt != current.collapse_receipt)
-                {
-                    return Err(CosmonError::StateStore {
-                        reason: format!("molecule {id} is collapsed; cannot leave Collapsed or replace its receipt"),
-                    });
-                }
-                if let Some(expected) = expected {
-                    let revision = MoleculeRevision::of_state_bytes(&bytes).map_err(|e| {
-                        CosmonError::StateStore {
-                            reason: e.to_string(),
+        if matches!(expected, WriteExpectation::Absent) {
+            self.require_absent(id)?;
+        } else {
+            let current_path = self.molecule_path(id);
+            match fs::read(&current_path) {
+                Ok(bytes) => {
+                    // Fail closed on corrupt or unreadable state. Missing state is
+                    // creation; any other read/parse error must not reopen work.
+                    let current: MoleculeData = serde_json::from_slice(&bytes)?;
+                    if current.status == cosmon_core::molecule::MoleculeStatus::Collapsed
+                        && (data.status != cosmon_core::molecule::MoleculeStatus::Collapsed
+                            || data.collapse_receipt != current.collapse_receipt)
+                    {
+                        return Err(CosmonError::StateStore {
+                            reason: format!(
+                                "molecule {id} is collapsed; cannot leave Collapsed or replace its receipt"
+                            ),
+                        });
+                    }
+                    if let WriteExpectation::Revision(expected) = expected {
+                        let revision = MoleculeRevision::of_state_bytes(&bytes).map_err(|e| {
+                            CosmonError::StateStore {
+                                reason: e.to_string(),
+                            }
+                        })?;
+                        if &revision != expected {
+                            return Err(CosmonError::RevisionConflict(id.clone()));
                         }
-                    })?;
-                    if &revision != expected {
-                        return Err(CosmonError::RevisionConflict(id.clone()));
                     }
                 }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && matches!(expected, WriteExpectation::Upsert) => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected.is_none() => {}
-            Err(e) => return Err(e.into()),
         }
         after_check();
         let json = serde_json::to_string_pretty(&VersionedState {

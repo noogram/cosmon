@@ -1381,7 +1381,7 @@ fn nucleate_and_persist(
         .transpose()
         .map_err(|e| anyhow::anyhow!("invalid worker id: {e}"))?;
 
-    let result = nucleate::nucleate(
+    let mut result = nucleate::nucleate(
         NucleateRequest {
             formula,
             variables,
@@ -1448,7 +1448,7 @@ fn nucleate_and_persist(
         typed_links.push(MoleculeLink::DecayedFrom { id: parent.clone() });
     }
 
-    let mol_data = MoleculeData {
+    let mut mol_data = MoleculeData {
         id: result.id.clone(),
         fleet_id: fleet_id.clone(),
         formula_id: result.formula_id.clone(),
@@ -1547,7 +1547,7 @@ fn nucleate_and_persist(
         warn_cross_galaxy_reachability(cross_blocks, "--blocks");
         warn_cross_galaxy_reachability(cross_blocked_by, "--blocked-by");
 
-        s.save_molecule(&result.id, &mol_data)
+        cosmon_state::ops::nucleate::persist_new(s, formula, &mut result, &mut mol_data, rng)
             .map_err(|e| anyhow::anyhow!("failed to save molecule: {e}"))?;
 
         // Symmetry maintenance: add the reverse link to every referenced target.
@@ -2059,14 +2059,38 @@ description = "do it"
         let state = tmp.path().join("state");
         let (first, dir) = draw(&state, &mut StdRng::seed_from_u64(42), &[]).unwrap();
         let before = snapshot(&dir);
-        let (second, next) = draw(&state, &mut StdRng::seed_from_u64(42), &[]).unwrap();
+        let (target, _) = draw(&state, &mut StdRng::seed_from_u64(7), &[]).unwrap();
+        let (second, next) = draw(
+            &state,
+            &mut StdRng::seed_from_u64(42),
+            std::slice::from_ref(&target.id),
+        )
+        .unwrap();
+        let store = FileStore::new(&state);
+        assert_eq!(
+            store.load_molecule(&target.id).unwrap().typed_links,
+            vec![MoleculeLink::BlockedBy {
+                source: second.id.clone()
+            }]
+        );
+        let created: Vec<_> = cosmon_state::event_log::read_all(state.join("events.jsonl"))
+            .unwrap()
+            .into_iter()
+            .filter_map(|env| match env.event {
+                cosmon_core::event_v2::EventV2::MoleculeNucleated { molecule_id, .. } => {
+                    Some(molecule_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            created,
+            vec![first.id.clone(), target.id, second.id.clone()]
+        );
         assert_ne!(first.id, second.id);
         assert_eq!(second.id.prefix(), "task");
         assert_eq!(snapshot(&dir), before);
-        assert_eq!(
-            FileStore::new(&state).load_molecule(&second.id).unwrap().id,
-            second.id
-        );
+        assert_eq!(store.load_molecule(&second.id).unwrap().id, second.id);
         for file in ["briefing.md", "prompt.md", "log.md"] {
             assert!(fs::read_to_string(next.join(file))
                 .unwrap()
