@@ -1274,26 +1274,24 @@ impl FileStore {
     }
 
     // Unlike best-effort lookup, creation must fail closed if a fleet cannot
-    // be searched. A directory reserves the id even before state.json exists.
+    // be searched. Any entry named by the id reserves it, even before
+    // state.json exists.
     fn require_absent(&self, id: &MoleculeId) -> Result<(), CosmonError> {
-        let check = |dir: PathBuf| -> Result<(), CosmonError> {
-            match fs::metadata(dir) {
-                Ok(meta) if meta.is_dir() => Err(CosmonError::MoleculeAlreadyExists(id.clone())),
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.into()),
+        let check = |entry: &Path| -> Result<(), CosmonError> {
+            if entry.try_exists()? {
+                return Err(CosmonError::MoleculeAlreadyExists(id.clone()));
             }
+            Ok(())
         };
-        check(self.root.join("ops/molecules").join(id.as_str()))?;
-        let fleets = match fs::read_dir(self.fleets_root()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        for entry in fleets {
+        check(&self.root.join("ops/molecules").join(id.as_str()))?;
+        let fleets_root = self.fleets_root();
+        if !fleets_root.try_exists()? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(fleets_root)? {
             let fleet = entry?.path();
             if fs::metadata(&fleet)?.is_dir() {
-                check(fleet.join("molecules").join(id.as_str()))?;
+                check(&fleet.join("molecules").join(id.as_str()))?;
             }
         }
         Ok(())
@@ -1623,6 +1621,36 @@ mod tests {
             }
         }
         assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn collision_unsearchable_location_refuses_creation() {
+        for location in ["ops/molecules", "fleets/other/molecules"] {
+            let (tmp, store) = make_store();
+            let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+            let blocked = tmp.path().join(location);
+            fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            // Looking up `<location>/<id>` now fails with "not a directory".
+            fs::write(&blocked, b"not a directory").unwrap();
+            let error = store.create_molecule(&data).unwrap_err();
+            assert!(
+                !matches!(error, CosmonError::MoleculeAlreadyExists(_)),
+                "{location}: {error}"
+            );
+            assert!(!tmp.path().join("fleets/default").exists(), "{location}");
+        }
+    }
+
+    #[test]
+    fn collision_stray_file_beside_fleets_does_not_block_creation() {
+        let (tmp, store) = make_store();
+        let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+        let fleets = tmp.path().join("fleets");
+        fs::create_dir_all(&fleets).unwrap();
+        // macOS drops this file when the folder is opened.
+        fs::write(fleets.join(".DS_Store"), b"finder").unwrap();
+        store.create_molecule(&data).unwrap();
+        assert_eq!(store.load_molecule(&data.id).unwrap().id, data.id);
     }
 
     fn sample_fleet() -> Fleet {

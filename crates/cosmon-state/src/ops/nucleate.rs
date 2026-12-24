@@ -771,8 +771,10 @@ mod tests {
                 .ok_or_else(|| CosmonError::MoleculeNotFound(id.clone()))
         }
         fn create_molecule(&self, data: &MoleculeData) -> Result<(), CosmonError> {
-            self.attempts
+            let previous = self
+                .attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(previous < 64, "unbounded id draw loop");
             if let Some(reject) = self.reject {
                 return Err(reject(data.id.clone()));
             }
