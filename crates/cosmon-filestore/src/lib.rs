@@ -1274,26 +1274,24 @@ impl FileStore {
     }
 
     // Unlike best-effort lookup, creation must fail closed if a fleet cannot
-    // be searched. A directory reserves the id even before state.json exists.
+    // be searched. Any entry named by the id reserves it, even before
+    // state.json exists.
     fn require_absent(&self, id: &MoleculeId) -> Result<(), CosmonError> {
-        let check = |dir: PathBuf| -> Result<(), CosmonError> {
-            match fs::metadata(dir) {
-                Ok(meta) if meta.is_dir() => Err(CosmonError::MoleculeAlreadyExists(id.clone())),
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.into()),
+        let check = |entry: &Path| -> Result<(), CosmonError> {
+            if entry.try_exists()? {
+                return Err(CosmonError::MoleculeAlreadyExists(id.clone()));
             }
+            Ok(())
         };
-        check(self.root.join("ops/molecules").join(id.as_str()))?;
-        let fleets = match fs::read_dir(self.fleets_root()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        for entry in fleets {
+        check(&self.root.join("ops/molecules").join(id.as_str()))?;
+        let fleets_root = self.fleets_root();
+        if !fleets_root.try_exists()? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(fleets_root)? {
             let fleet = entry?.path();
             if fs::metadata(&fleet)?.is_dir() {
-                check(fleet.join("molecules").join(id.as_str()))?;
+                check(&fleet.join("molecules").join(id.as_str()))?;
             }
         }
         Ok(())
