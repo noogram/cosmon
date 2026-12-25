@@ -18,7 +18,6 @@ this stage.
 > tagged release.
 
 ## [Unreleased]
-
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 
 ## [0.12.0] — 2026-12-13
