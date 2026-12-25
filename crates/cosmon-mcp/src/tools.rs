@@ -4049,6 +4049,40 @@ description = "do it"
         drop(tmp);
     }
 
+    /// A molecule that ended in a status the caller did not ask for is not a
+    /// timeout: the tool names the status and the recorded reason, so an
+    /// agent does not wait again on a molecule that will never move.
+    #[test]
+    fn test_cosmon_wait_names_the_terminal_status_it_was_not_asked_for() {
+        let (tmp, store) = make_store();
+        let service = CosmonService {
+            store_dir: Arc::new(tmp.path().to_path_buf()),
+            formulas_dir: Arc::new(tmp.path().join("formulas")),
+            tool_router: CosmonService::tool_router(),
+        };
+        let mut mol = sample_mol("task-20260409-woth");
+        mol.status = MoleculeStatus::Collapsed;
+        mol.collapse_reason = Some("the gate refused the patch".to_owned());
+        store.save_molecule(&mol.id, &mol).unwrap();
+
+        let err = service
+            .cosmon_wait(Parameters(WaitParams {
+                molecule: mol.id.as_str().to_owned(),
+                r#for: Some(vec!["completed".to_owned()]),
+                timeout_seconds: Some(1),
+                poll_interval_seconds: Some(1),
+                cwd: None,
+            }))
+            .expect_err("a collapsed molecule never completes");
+        assert!(err.message.contains("collapsed"), "{}", err.message);
+        assert!(
+            err.message.contains("the gate refused the patch"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("timed out"), "{}", err.message);
+    }
+
     /// Missing molecule path: the wait kernel must surface
     /// [`WaitError::MoleculeNotFound`] so `cosmon_wait` can map it onto
     /// `McpError::invalid_params` instead of a misleading timeout.

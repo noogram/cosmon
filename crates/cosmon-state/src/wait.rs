@@ -967,6 +967,128 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_status_outside_the_target_ends_the_wait_once_confirmed() {
+        let store = ScriptedStore::new(
+            "task-20260409-oth1",
+            vec![MoleculeStatus::Running, MoleculeStatus::Collapsed],
+        );
+        let sleep_calls = RefCell::new(0usize);
+        let err = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_secs(3600),
+            Duration::from_secs(5),
+            |_| *sleep_calls.borrow_mut() += 1,
+            || (),
+        )
+        .expect_err("a collapsed molecule never completes");
+        assert!(
+            matches!(
+                err,
+                WaitError::OtherTerminal {
+                    last_status: MoleculeStatus::Collapsed,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            *store.index.lock().unwrap(),
+            3,
+            "two polls + one confirmation re-read of the fresh collapse"
+        );
+        assert_eq!(
+            *sleep_calls.borrow(),
+            1,
+            "only the running poll is followed by a sleep"
+        );
+    }
+
+    #[test]
+    fn a_terminal_status_present_since_the_first_poll_needs_no_confirmation() {
+        let store = ScriptedStore::new("task-20260409-oth2", vec![MoleculeStatus::Completed]);
+        let err = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Frozen],
+            Duration::from_secs(3600),
+            Duration::from_secs(5),
+            |_| panic!("must not sleep on a molecule that will not move again"),
+            || (),
+        )
+        .expect_err("a completed molecule never freezes");
+        assert!(
+            matches!(
+                err,
+                WaitError::OtherTerminal {
+                    last_status: MoleculeStatus::Completed,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(*store.index.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_collapse_contradicted_by_the_confirmation_read_does_not_end_the_wait() {
+        let store = ScriptedStore::new(
+            "task-20260409-oth3",
+            vec![
+                MoleculeStatus::Running,
+                MoleculeStatus::Collapsed, // transient — contradicted on re-read
+                MoleculeStatus::Running,
+                MoleculeStatus::Completed,
+            ],
+        );
+        let outcome = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+            |_| (),
+            || (),
+        )
+        .expect("should reach the settled completed");
+        assert_eq!(outcome.reached, MoleculeStatus::Completed);
+    }
+
+    /// The deadline reports the last read, not the status that read refuted.
+    #[test]
+    fn a_timeout_after_a_contradicted_collapse_reports_the_confirmation_read() {
+        let store = ScriptedStore::new(
+            "task-20260409-oth4",
+            vec![
+                MoleculeStatus::Running,
+                MoleculeStatus::Collapsed, // transient — contradicted on re-read
+                MoleculeStatus::Running,
+            ],
+        );
+        let err = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            std::thread::sleep,
+            || (),
+        )
+        .expect_err("should time out");
+        assert!(
+            matches!(
+                err,
+                WaitError::Timeout {
+                    last_status: MoleculeStatus::Running,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn a_gone_worker_ends_the_wait_without_sleeping_to_the_timeout() {
         let store = ScriptedStore::new("task-20260409-gon1", vec![MoleculeStatus::Running]);
         let err = wait_loop(
