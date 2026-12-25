@@ -1307,6 +1307,12 @@ mod tests {
             ObservationStatus::classify(Some(now() + Duration::minutes(5)), ttl, now()),
             ObservationStatus::Future
         );
+        // The freshness boundary is inclusive: a reading stamped at the decision
+        // instant is fresh, not future-dated.
+        assert_eq!(
+            ObservationStatus::classify(Some(now()), ttl, now()),
+            ObservationStatus::Fresh
+        );
         assert!(!ObservationStatus::Future.has_value());
     }
 
@@ -1758,6 +1764,36 @@ mod tests {
         assert_eq!(pick(&[other_window, honest]).chosen.adapter, "zzz");
     }
 
+    /// A reading captured as its window opens belongs to that window: the
+    /// capture is not before the window start, so it is a usable claim.
+    #[test]
+    fn a_reading_captured_as_its_window_opens_is_a_positive_claim() {
+        let opening_window = |resets_in: Duration| {
+            Some(window(
+                400,
+                resets_in,
+                Duration::hours(1) + Duration::minutes(1),
+            ))
+        };
+        let earlier_reset = with_plan(
+            "zzz",
+            reading(
+                opening_window(Duration::hours(1)),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let later_reset = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(400, Duration::hours(5))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(pick(&[later_reset, earlier_reset]).chosen.adapter, "zzz");
+    }
+
     #[test]
     fn limit_reached_with_credits_is_would_spend() {
         let mut obs = reading(
@@ -1823,6 +1859,64 @@ mod tests {
             only_reject(drained_short),
             RejectReason::PlanWindowExhausted
         );
+    }
+
+    /// A window stops binding at the instant it resets: the reset closes the
+    /// window, so a reading taken at that instant no longer holds the seat back.
+    #[test]
+    fn a_window_stops_binding_at_its_reset_instant() {
+        let spent_at_reset = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(1_000, Duration::zero())),
+                None,
+                Duration::hours(30),
+            ),
+        );
+        assert_eq!(pick(&[spent_at_reset]).chosen.adapter, "aaa");
+    }
+
+    /// A claimed limit binds for the whole plan: while any reported window still
+    /// runs, one window reset does not lift it.
+    #[test]
+    fn a_claimed_limit_binds_while_one_reported_window_still_runs() {
+        let claimed = |long: PlanWindow, short: PlanWindow| {
+            let mut obs = reading(Some(long), Some(short), Duration::minutes(1));
+            if let Some(v) = obs.value.as_mut() {
+                v.limit_reached = true;
+            }
+            with_plan("aaa", obs)
+        };
+        let short_reset = claimed(
+            long_window(400, Duration::hours(2)),
+            window(400, Duration::minutes(-1), Duration::hours(5)),
+        );
+        assert_eq!(only_reject(short_reset), RejectReason::PlanWindowExhausted);
+        let long_reset = claimed(
+            long_window(400, Duration::minutes(-1)),
+            window(400, Duration::hours(2), Duration::hours(5)),
+        );
+        assert_eq!(only_reject(long_reset), RejectReason::PlanWindowExhausted);
+    }
+
+    /// The reserve floor admits: a short window with exactly the floor left is
+    /// not below it, so the seat is still admitted.
+    #[test]
+    fn a_short_window_exactly_at_the_reserve_floor_is_admitted() {
+        let floor = PlanPolicy::default().short_reserve_floor_permille;
+        let at_floor = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(100, Duration::hours(2))),
+                Some(window(
+                    1_000 - floor,
+                    Duration::minutes(30),
+                    Duration::hours(5),
+                )),
+                Duration::minutes(1),
+            ),
+        );
+        assert_eq!(pick(&[at_floor]).chosen.adapter, "aaa");
     }
 
     #[test]
@@ -2021,6 +2115,39 @@ mod tests {
         }
         let back: SorCandidate = serde_json::from_value(doc).unwrap();
         assert_eq!(back, seat);
+    }
+
+    /// On the same reset the seat with more headroom ranks first, so the receipt
+    /// gives rank 0 to the roomiest seat and the next dense rank to the next one.
+    #[test]
+    fn the_receipt_ranks_the_roomiest_seat_first() {
+        let roomy = with_plan(
+            "aaa",
+            reading(
+                Some(long_window(100, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let tighter = with_plan(
+            "zzz",
+            reading(
+                Some(long_window(600, Duration::hours(2))),
+                None,
+                Duration::minutes(1),
+            ),
+        );
+        let dec = pick(&[tighter, roomy]);
+        let headroom_rank = |id: &str| {
+            dec.receipt
+                .scores
+                .iter()
+                .find(|s| s.candidate == id)
+                .and_then(|s| s.plan.as_ref())
+                .and_then(|p| p.headroom_rank)
+        };
+        assert_eq!(headroom_rank("aaa/model"), Some(0));
+        assert_eq!(headroom_rank("zzz/model"), Some(1));
     }
 
     /// D5: the sealed receipt keeps source, status, ranks and the rejection,
