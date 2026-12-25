@@ -290,7 +290,16 @@ ${offtrunk_sync:0:39}	one digit short
 $(git rev-parse "$offtrunk_sync^1")	another commit: the first parent
 EOF
 out=$(waived_gate) && rc=0 || rc=$?
-same_refusal "7. waivers for other ids do not help"
+same_refusal "7a. waivers for other ids do not help"
+
+# The incoming side is a merge in scope itself: its line waives it alone.
+commit_waivers <<EOF
+$(git rev-parse "$offtrunk_sync^2")	the incoming side, not the sync
+EOF
+out=$(waived_gate) && rc=0 || rc=$?
+says "7b. waiving the incoming side does not waive the off-trunk base-sync" \
+    "FAIL  $offtrunk_sync  ($mol_outer)"
+says "7c. nor the molecule PR over it" "FAIL  $outer  ($mol_outer)"
 
 # Scenario 8 — one of the two hand merges on the same branch.
 commit_waivers <<EOF
