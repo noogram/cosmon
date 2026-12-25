@@ -64,6 +64,12 @@
 #     named by hand (`chore/…`, `docs/…`, `fix/…`). A merge from any other
 #     name is refused; the rare genuine exception takes a per-commit line
 #     in docs/provenance-waivers.tsv, never a wider pattern.
+#   - Since 2026-12-25: a waiver is looked up before any subject form, so
+#     it also covers a merge whose subject is recognised but refused (a PR
+#     from feat/<mol_id> with no fold, an off-trunk base-sync). A waived
+#     merge counts as provenance-clean inside a second-parent walk: the PR
+#     that merely contains it needs no line of its own. The line covers
+#     that one commit id, never its neighbours.
 #   - The base-sync class (below) also accepts `Merge branch 'main' into
 #     feat/issue-<N>`, not only `feat/<mol_id>`.
 #   - mol_id has a recorded molecule_completed or molecule_collapsed
@@ -303,7 +309,19 @@ trunk_has() {
     grep -qx "$1" "$trunk_fp"
 }
 
-# Shape-only check: is a single merge commit provenance-clean, on its
+# Is commit $1 waived, and why? Prints the written reason and returns 0 if
+# docs/provenance-waivers.tsv has a line for exactly this full commit id,
+# returns 1 otherwise. $waivers is filled once, below, from the scope tip.
+# `""` forces a string comparison: awk would compare two ids that both look
+# like numbers by value.
+waiver_reason() {
+    local reason
+    reason=$(awk -F'\t' -v c="$1" '$1"" == c {print $2; exit}' "$waivers")
+    [ -n "$reason" ] || return 1
+    printf '%s\n' "$reason"
+}
+
+# Is a single merge commit provenance-clean: waived, or acceptable on its
 # subject/trailer alone (never the ledger — the recursive walk below is
 # what the mission's "existing patterns" refers to, and demanding a
 # completion event of every commit an integration branch has ever
@@ -316,6 +334,9 @@ trunk_has() {
 # so the two can never disagree about what "clean" means.
 is_clean_merge() {
     local commit="$1" subject re p2 trailer_line n out
+    if waiver_reason "$commit" >/dev/null; then
+        return 0
+    fi
     subject=$(git log -1 --format='%s' "$commit")
 
     for re in "${PATTERNS[@]}"; do
@@ -413,6 +434,14 @@ verify_molecule_pr_clean() {
 TMPDIR_PROV="$(mktemp -d -t cosmon-provenance-XXXXXX)"
 trap 'rm -rf "$TMPDIR_PROV"' EXIT
 
+# Read the waivers ONCE, from the scope tip's tree rather than the working
+# checkout, so the verdict is a property of the commit under test. The file
+# is optional: `|| true` leaves an empty list instead of letting `set -e`
+# abort the gate — a gate that dies is not a gate that refuses, and the
+# summary line would never print.
+waivers="$TMPDIR_PROV/waivers"
+git show "$head:docs/provenance-waivers.tsv" > "$waivers" 2>/dev/null || true
+
 # Read the ledger ONCE from the scope tip (see header comment for why
 # the merge commit's own tree is the wrong place to look).
 ledger=$(git show "$head:.cosmon/state/events.jsonl" 2>/dev/null || true)
@@ -459,6 +488,16 @@ while IFS= read -r commit; do
     checked=$((checked + 1))
 
     subject=$(git log -1 --format='%s' "$commit")
+
+    # An explicit, per-commit, reasoned waiver — asked before any subject
+    # form, because a recognised form can be refused too.
+    if waiver=$(waiver_reason "$commit"); then
+        waived=$((waived + 1))
+        echo "WAIVE $commit"
+        echo "      $subject"
+        echo "      reason: $waiver"
+        continue
+    fi
 
     # Base-sync class — checked before the general patterns because it
     # carries its own, structural, evidence requirement. Recognised via the
@@ -548,23 +587,6 @@ while IFS= read -r commit; do
     done
 
     if [ -z "$mol_id" ]; then
-        # Last chance before FAIL: an explicit, per-commit, reasoned waiver.
-        # Read from the scope tip's tree rather than the working checkout, so
-        # the verdict is a property of the commit under test.
-        # `|| true`: the file is optional, `grep -v` returns 1 on an all-comment
-        # file, and under `set -euo pipefail` either would abort the whole gate
-        # rather than fail this one commit — a gate that dies is not a gate that
-        # refuses, and the summary line would never print.
-        waiver=$( { git show "$head:docs/provenance-waivers.tsv" 2>/dev/null \
-            | grep -v '^[[:space:]]*#' \
-            | awk -F'\t' -v c="$commit" '$1==c {print $2; exit}'; } || true )
-        if [ -n "$waiver" ]; then
-            waived=$((waived + 1))
-            echo "WAIVE $commit"
-            echo "      $subject"
-            echo "      reason: $waiver"
-            continue
-        fi
         echo "FAIL  $commit"
         echo "      subject does not match cosmon provenance pattern:"
         echo "      $subject"
