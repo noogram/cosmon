@@ -294,8 +294,8 @@ cs wait <mol-id> --for completed &                            # wait in the back
 
 A default wait accepts both `completed` and `collapsed`. If the worker disappears
 before completion (exit 95) or the wait times out (124), inspect the molecule
-before proceeding. With `--for completed`, a collapsed molecule also ends in 124,
-only once the timeout expires.
+before proceeding. With `--for completed`, a collapsed molecule ends the wait at
+once with exit 125 and its recorded reason.
 
 For a fleet, one script fans several workers out in parallel. The Wikipedia
 example turns a folder of PDFs into a cited, reviewed article: five agents write

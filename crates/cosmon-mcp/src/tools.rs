@@ -1602,7 +1602,8 @@ impl CosmonService {
     ///
     /// Closes the `cs tackle` / `cosmon_wait` / `cs done` canonical trinity.
     /// Stateless, idempotent, and bounded: exits as soon as the condition
-    /// is met or the timeout expires. See `cosmon-state::wait` for the
+    /// is met, the molecule ends in another terminal status, or the timeout
+    /// expires. See `cosmon-state::wait` for the
     /// shared kernel.
     #[tool(
         description = "USE THIS to wait for tackle workers to finish. Blocks until a \
@@ -1620,7 +1621,9 @@ impl CosmonService {
         Inspect these metrics to build intuition about what your requests cost and how \
         healthy the molecule actually was (transitions flapping between states is a \
         useful unhealth signal). Errors with `timeout` if the deadline passes before \
-        the condition is met."
+        the condition is met. Errors at once, naming the status and the recorded reason, \
+        if the molecule ended in a terminal status outside `for` (e.g. `collapsed` when \
+        waiting for `completed`): it will not move again, so do not retry the wait."
     )]
     fn cosmon_wait(
         &self,
@@ -1695,6 +1698,21 @@ impl CosmonService {
                     elapsed.as_secs_f64(),
                     mol_id,
                     last_status,
+                ),
+                None,
+            )),
+            Err(WaitError::OtherTerminal {
+                elapsed,
+                last_status,
+                reason,
+            }) => Err(McpError::internal_error(
+                format!(
+                    "cosmon_wait stopped after {:.1}s — {} ended as `{}`, outside `for`; \
+                     it will not move again (reason: {})",
+                    elapsed.as_secs_f64(),
+                    mol_id,
+                    last_status,
+                    reason.as_deref().unwrap_or("none recorded"),
                 ),
                 None,
             )),

@@ -20,6 +20,8 @@ this stage.
 ## [Unreleased]
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 
+- fix: `cs wait <id> --for completed` on a collapsed molecule waited until `--timeout` (600 s by default) and exited 124, as if the molecule were still working. A molecule that ends in a terminal status outside `--for` now ends the wait at once with exit 125, as `cosmon-remote wait` does, and the output gives the status and the collapse reason (`"error": "other_terminal"` under `--json`). The `cosmon_wait` MCP tool reports the same case instead of a timeout.
+
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 
 ## [0.12.0] — 2026-12-13

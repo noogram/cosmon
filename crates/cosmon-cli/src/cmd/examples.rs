@@ -1123,20 +1123,24 @@ briefing/log/events/synthesis/responses/notes/git tabs.";
 pub const WAIT: &str = "EXAMPLES:
   cs wait <mol>                           # block until terminal
   cs wait <mol> --timeout 600             # 10-minute cap
-  cs wait <mol> --for completed           # custom target set
-  cs wait <mol> --timeout 21600 &  # background; exit 0 = reached, 95 = worker gone, 124 = timed out
+  cs wait <mol> --for completed           # before `cs done`: a collapse fails
+  cs wait <mol> --timeout 21600 &  # background; exit 0 = reached, 95 = worker gone, 124 = timed out, 125 = ended otherwise
   cs whisper <mol> -f fix.md; cs wait <mol>   # wait for the correction
 
 This is kubectl-wait, not kubectl-watch. One molecule, bounded poll,
 exits 0 when the target is reached, 95 when the molecule's worker is gone
 (same liveness as `cs status` dead workers; the output gives the worker's
 exit code and reason, or \"unknown\"; `--json` carries them in `worker_gone`),
-or 124 on timeout (target not reached). Never poll `cs observe` in a shell loop.
+124 on timeout (target not reached), or 125 at once when the molecule ended
+in a terminal status outside the target, such as a collapse under
+`--for completed` (the output gives the collapse reason; it will not move
+again). Never poll `cs observe` in a shell loop.
 
 After a whisper to a molecule already in the target status, the wait
 also covers the worker's answer: it returns once feat/<mol> has moved
 past the HEAD the whisper recorded and the pane is no longer working.
 A whisper answered without a commit ends on --timeout (exit 124).
+If the pane is gone before the answer, the command fails with exit 1, not 95.
 
 SEE ALSO: cs observe (snapshot), cs peek (live fleet view).";
 
