@@ -95,7 +95,8 @@ pub struct Args {
 
     /// Boolean flag: reclaim the molecule's live tmux session and respawn
     /// the worker. Also thaws a frozen molecule, returning it to `running`.
-    /// A session left behind by a dead worker is reclaimed without this flag.
+    /// Required to re-dispatch a non-collapsed molecule after its recorded
+    /// worker dies or is purged: the dispatch claim outlives the worker.
     #[arg(long)]
     pub force: bool,
 

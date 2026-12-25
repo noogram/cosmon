@@ -183,6 +183,21 @@ fn tackle_force_help_is_boolean() {
     assert!(stdout.contains("Boolean flag: reclaim"));
 }
 
+/// Recovery help must distinguish the durable dispatch claim from the
+/// worker's tmux session, so an operator knows how to re-dispatch after purge.
+#[test]
+fn tackle_force_help_documents_dead_and_purged_workers() {
+    let (stdout, code) = run_cs(&["tackle", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains(
+        "Required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged"
+    ));
+    assert!(stdout.contains("the dispatch claim outlives the worker"));
+    assert!(
+        !stdout.contains("A session left behind by a dead worker is reclaimed without this flag")
+    );
+}
+
 /// The Codex service tier is a dispatch-scoped harness override.  Keep the
 /// Standard spelling visible so an operator can override a machine-wide Fast
 /// default without attaching to the worker pane.
