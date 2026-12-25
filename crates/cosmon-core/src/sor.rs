@@ -1769,7 +1769,11 @@ mod tests {
     #[test]
     fn a_reading_captured_as_its_window_opens_is_a_positive_claim() {
         let opening_window = |resets_in: Duration| {
-            Some(window(400, resets_in, Duration::hours(1) + Duration::minutes(1)))
+            Some(window(
+                400,
+                resets_in,
+                Duration::hours(1) + Duration::minutes(1),
+            ))
         };
         let earlier_reset = with_plan(
             "zzz",
@@ -1904,7 +1908,11 @@ mod tests {
             "aaa",
             reading(
                 Some(long_window(100, Duration::hours(2))),
-                Some(window(1_000 - floor, Duration::minutes(30), Duration::hours(5))),
+                Some(window(
+                    1_000 - floor,
+                    Duration::minutes(30),
+                    Duration::hours(5),
+                )),
                 Duration::minutes(1),
             ),
         );
