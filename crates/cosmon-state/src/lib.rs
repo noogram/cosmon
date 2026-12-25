@@ -1334,6 +1334,18 @@ pub trait StateStore {
         })
     }
 
+    /// Persist a new molecule only if its id is free across the whole store.
+    /// Backends must check and write atomically with respect to other writers.
+    ///
+    /// # Errors
+    /// Returns [`CosmonError::MoleculeAlreadyExists`] for an occupied id.
+    /// Unsupported stores refuse creation to avoid an unsafe check then save.
+    fn create_molecule(&self, _data: &MoleculeData) -> Result<(), CosmonError> {
+        Err(CosmonError::StateStore {
+            reason: "this state store does not support exclusive molecule creation".into(),
+        })
+    }
+
     /// List molecules matching the given filter.
     ///
     /// # Errors
@@ -1719,6 +1731,10 @@ mod tests {
         assert!(error
             .to_string()
             .contains("does not support conditional molecule writes"));
+        let error = store.create_molecule(&mol).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("does not support exclusive molecule creation"));
     }
 
     /// Prove that `EnergyTracker` is object-safe.

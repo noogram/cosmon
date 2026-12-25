@@ -116,10 +116,16 @@ fn serialized_check_through_rename_excludes_second_writer() {
         let writer = store.clone();
         let candidate = stale.clone();
         let handle = std::thread::spawn(move || {
-            writer.write_molecule_checked(&candidate.id, &candidate, durable, None, || {
-                checked_tx.send(()).unwrap();
-                resume_rx.recv().unwrap();
-            })
+            writer.write_molecule_checked(
+                &candidate.id,
+                &candidate,
+                durable,
+                WriteExpectation::Upsert,
+                || {
+                    checked_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                },
+            )
         });
         checked_rx.recv().unwrap();
         let probe = OpenOptions::new()
@@ -173,4 +179,20 @@ fn legacy_collapsed_cannot_reopen_via_fleet_migration() {
         .join("fleets/default/molecules")
         .join(stale.id.as_str())
         .exists());
+}
+
+#[test]
+fn conditional_saves_do_not_create_a_missing_molecule() {
+    for durable in [false, true] {
+        let (_tmp, store) = make_store();
+        let mol = sample_molecule("absent", MoleculeStatus::Running, None);
+        let revision = MoleculeRevision::of_value(&mol).unwrap();
+        let result = if durable {
+            store.save_molecule_durable_if_revision(&mol.id, &mol, &revision)
+        } else {
+            store.save_molecule_if_revision(&mol.id, &mol, &revision)
+        };
+        assert!(result.is_err(), "durable: {durable}");
+        assert!(!store.molecule_path(&mol.id).exists(), "durable: {durable}");
+    }
 }

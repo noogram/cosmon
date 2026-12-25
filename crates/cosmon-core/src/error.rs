@@ -93,6 +93,10 @@ pub enum CosmonError {
     #[error("molecule {0} changed before conditional save")]
     RevisionConflict(MoleculeId),
 
+    /// Initial persistence found an occupied id, so the caller can redraw.
+    #[error("molecule {0} already exists")]
+    MoleculeAlreadyExists(MoleculeId),
+
     /// The state store backend encountered an error.
     #[error("state store error: {reason}")]
     StateStore {

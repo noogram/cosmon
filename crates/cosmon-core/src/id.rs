@@ -407,7 +407,8 @@ impl MoleculeId {
         Self::parse_inner(&s)
     }
 
-    /// Generate a new molecule ID with today's date and a random 4-hex suffix.
+    /// Draw a candidate ID with today's date and a random 4-hex suffix.
+    /// Draws can repeat. The store enforces uniqueness at creation.
     ///
     /// The prefix is typically derived from the formula's `id_prefix` field.
     /// The RNG is injected by the caller so the *entropy* source enters at the

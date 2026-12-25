@@ -1050,6 +1050,13 @@ fn matches_filter(mol: &MoleculeData, filter: &MoleculeFilter) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+enum WriteExpectation<'a> {
+    Upsert,
+    Revision(&'a MoleculeRevision),
+    Absent,
+}
+
 impl StateStore for FileStore {
     fn load_fleet(&self) -> Result<Fleet, CosmonError> {
         let path = self.fleet_path();
@@ -1088,6 +1095,10 @@ impl StateStore for FileStore {
 
     fn save_molecule(&self, id: &MoleculeId, data: &MoleculeData) -> Result<(), CosmonError> {
         self.write_molecule(id, data, false)
+    }
+
+    fn create_molecule(&self, data: &MoleculeData) -> Result<(), CosmonError> {
+        self.write_molecule_checked(&data.id, data, false, WriteExpectation::Absent, || {})
     }
 
     fn list_molecules(&self, filter: &MoleculeFilter) -> Result<Vec<MoleculeData>, CosmonError> {
@@ -1201,7 +1212,7 @@ impl StateStore for FileStore {
         data: &MoleculeData,
         expected: &MoleculeRevision,
     ) -> Result<(), CosmonError> {
-        self.write_molecule_checked(id, data, true, Some(expected), || {})
+        self.write_molecule_checked(id, data, true, WriteExpectation::Revision(expected), || {})
     }
 
     fn save_molecule_if_revision(
@@ -1210,7 +1221,7 @@ impl StateStore for FileStore {
         data: &MoleculeData,
         expected: &MoleculeRevision,
     ) -> Result<(), CosmonError> {
-        self.write_molecule_checked(id, data, false, Some(expected), || {})
+        self.write_molecule_checked(id, data, false, WriteExpectation::Revision(expected), || {})
     }
 
     fn read_collapse_key(
@@ -1259,7 +1270,31 @@ impl FileStore {
         data: &MoleculeData,
         durable: bool,
     ) -> Result<(), CosmonError> {
-        self.write_molecule_checked(id, data, durable, None, || {})
+        self.write_molecule_checked(id, data, durable, WriteExpectation::Upsert, || {})
+    }
+
+    // Unlike best-effort lookup, creation must fail closed if a fleet cannot
+    // be searched. Any entry named by the id reserves it, even before
+    // state.json exists.
+    fn require_absent(&self, id: &MoleculeId) -> Result<(), CosmonError> {
+        let check = |entry: &Path| -> Result<(), CosmonError> {
+            if entry.try_exists()? {
+                return Err(CosmonError::MoleculeAlreadyExists(id.clone()));
+            }
+            Ok(())
+        };
+        check(&self.root.join("ops/molecules").join(id.as_str()))?;
+        let fleets_root = self.fleets_root();
+        if !fleets_root.try_exists()? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(fleets_root)? {
+            let fleet = entry?.path();
+            if fs::metadata(&fleet)?.is_dir() {
+                check(&fleet.join("molecules").join(id.as_str()))?;
+            }
+        }
+        Ok(())
     }
 
     // Lock order: dispatch (when needed) -> fleet (when needed) -> state-write.
@@ -1271,7 +1306,7 @@ impl FileStore {
         id: &MoleculeId,
         data: &MoleculeData,
         durable: bool,
-        expected: Option<&MoleculeRevision>,
+        expected: WriteExpectation<'_>,
         after_check: impl FnOnce(),
     ) -> Result<(), CosmonError> {
         /// `MoleculeData` plus the read-contract version, flattened so the
@@ -1302,33 +1337,41 @@ impl FileStore {
             .truncate(false)
             .open(lock_path)?;
         lock.lock_exclusive()?;
-        let current_path = self.molecule_path(id);
-        match fs::read(&current_path) {
-            Ok(bytes) => {
-                // Fail closed on corrupt or unreadable state. Missing state is
-                // creation; any other read/parse error must not reopen work.
-                let current: MoleculeData = serde_json::from_slice(&bytes)?;
-                if current.status == cosmon_core::molecule::MoleculeStatus::Collapsed
-                    && (data.status != cosmon_core::molecule::MoleculeStatus::Collapsed
-                        || data.collapse_receipt != current.collapse_receipt)
-                {
-                    return Err(CosmonError::StateStore {
-                        reason: format!("molecule {id} is collapsed; cannot leave Collapsed or replace its receipt"),
-                    });
-                }
-                if let Some(expected) = expected {
-                    let revision = MoleculeRevision::of_state_bytes(&bytes).map_err(|e| {
-                        CosmonError::StateStore {
-                            reason: e.to_string(),
+        if matches!(expected, WriteExpectation::Absent) {
+            self.require_absent(id)?;
+        } else {
+            let current_path = self.molecule_path(id);
+            match fs::read(&current_path) {
+                Ok(bytes) => {
+                    // Fail closed on corrupt or unreadable state. Missing state is
+                    // creation; any other read/parse error must not reopen work.
+                    let current: MoleculeData = serde_json::from_slice(&bytes)?;
+                    if current.status == cosmon_core::molecule::MoleculeStatus::Collapsed
+                        && (data.status != cosmon_core::molecule::MoleculeStatus::Collapsed
+                            || data.collapse_receipt != current.collapse_receipt)
+                    {
+                        return Err(CosmonError::StateStore {
+                            reason: format!(
+                                "molecule {id} is collapsed; cannot leave Collapsed or replace its receipt"
+                            ),
+                        });
+                    }
+                    if let WriteExpectation::Revision(expected) = expected {
+                        let revision = MoleculeRevision::of_state_bytes(&bytes).map_err(|e| {
+                            CosmonError::StateStore {
+                                reason: e.to_string(),
+                            }
+                        })?;
+                        if &revision != expected {
+                            return Err(CosmonError::RevisionConflict(id.clone()));
                         }
-                    })?;
-                    if &revision != expected {
-                        return Err(CosmonError::RevisionConflict(id.clone()));
                     }
                 }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && matches!(expected, WriteExpectation::Upsert) => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected.is_none() => {}
-            Err(e) => return Err(e.into()),
         }
         after_check();
         let json = serde_json::to_string_pretty(&VersionedState {
@@ -1478,6 +1521,10 @@ pub(crate) fn trunk_lock_env_serial() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/harness/molecule_snapshot.rs"
+    ));
     mod terminal_writes;
 
     use std::collections::HashMap;
@@ -1498,6 +1545,112 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = FileStore::new(tmp.path());
         (tmp, store)
+    }
+
+    #[test]
+    fn collision_refuses_any_live_directory() {
+        for layout in [
+            "fleets/default/molecules",
+            "fleets/other/molecules",
+            "ops/molecules",
+        ] {
+            for has_state in [true, false] {
+                let (tmp, store) = make_store();
+                let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+                let dir = tmp.path().join(layout).join(data.id.as_str());
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("prompt.md"), b"original").unwrap();
+                if has_state {
+                    // Even an unreadable record reserves its id.
+                    fs::write(dir.join("state.json"), b"damaged").unwrap();
+                }
+                let before = snapshot(&dir);
+                assert!(matches!(store.create_molecule(&data),
+                    Err(CosmonError::MoleculeAlreadyExists(id)) if id == data.id));
+                assert_eq!(snapshot(&dir), before);
+                if layout != "fleets/default/molecules" {
+                    assert!(!tmp
+                        .path()
+                        .join("fleets/default/molecules")
+                        .join(data.id.as_str())
+                        .exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collision_concurrent_creators_publish_only_the_winner() {
+        let (tmp, store) = make_store();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let jobs = ["alpha", "beta"].map(|fleet| {
+                let start = &start;
+                let writer = FileStore::new(tmp.path());
+                scope.spawn(move || {
+                    let mut data = sample_molecule("cafe", MoleculeStatus::Pending, Some(fleet));
+                    data.fleet_id = FleetId::new(fleet).unwrap();
+                    start.wait();
+                    let outcome = writer.create_molecule(&data);
+                    (data, outcome)
+                })
+            });
+            jobs.map(|job| job.join().unwrap())
+        });
+        let mut winners = 0;
+        for (data, outcome) in results {
+            match outcome {
+                Ok(()) => {
+                    winners += 1;
+                    assert_eq!(
+                        serde_json::to_value(store.load_molecule(&data.id).unwrap()).unwrap(),
+                        serde_json::to_value(&data).unwrap()
+                    );
+                }
+                Err(CosmonError::MoleculeAlreadyExists(id)) => {
+                    assert_eq!(id, data.id);
+                    assert!(!tmp
+                        .path()
+                        .join("fleets")
+                        .join(data.fleet_id.as_str())
+                        .join("molecules")
+                        .join(id.as_str())
+                        .exists());
+                }
+                Err(e) => panic!("unexpected creation error: {e}"),
+            }
+        }
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn collision_unsearchable_location_refuses_creation() {
+        for location in ["ops/molecules", "fleets/other/molecules"] {
+            let (tmp, store) = make_store();
+            let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+            let blocked = tmp.path().join(location);
+            fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            // Looking up `<location>/<id>` now fails with "not a directory".
+            fs::write(&blocked, b"not a directory").unwrap();
+            let error = store.create_molecule(&data).unwrap_err();
+            assert!(
+                !matches!(error, CosmonError::MoleculeAlreadyExists(_)),
+                "{location}: {error}"
+            );
+            assert!(!tmp.path().join("fleets/default").exists(), "{location}");
+        }
+    }
+
+    #[test]
+    fn collision_stray_file_beside_fleets_does_not_block_creation() {
+        let (tmp, store) = make_store();
+        let data = sample_molecule("abcd", MoleculeStatus::Pending, None);
+        let fleets = tmp.path().join("fleets");
+        fs::create_dir_all(&fleets).unwrap();
+        // macOS drops this file when the folder is opened.
+        fs::write(fleets.join(".DS_Store"), b"finder").unwrap();
+        store.create_molecule(&data).unwrap();
+        assert_eq!(store.load_molecule(&data.id).unwrap().id, data.id);
     }
 
     fn sample_fleet() -> Fleet {
