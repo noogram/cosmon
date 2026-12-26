@@ -105,7 +105,11 @@ impl Fixture {
             format!("[project]\nproject_id = \"test-land-train\"\n{config}"),
         )
         .unwrap();
-        fs::write(cosmon.join("state/fleet.json"), "{}\n").unwrap();
+        fs::write(
+            cosmon.join("state/fleet.json"),
+            "{\"workers\":{},\"repos\":{}}\n",
+        )
+        .unwrap();
         let formula_src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.cosmon/formulas/task-work.formula.toml");
         fs::copy(&formula_src, cosmon.join("formulas/task-work.formula.toml")).unwrap();
