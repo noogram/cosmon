@@ -333,6 +333,7 @@ pub fn build_dsh_command(config: &DshSessionConfig, mol_dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_script::write_script;
 
     fn cfg() -> DshSessionConfig {
         DshSessionConfig {
@@ -465,7 +466,7 @@ mod tests {
             }
             for i in 0..200 {
                 let path = dir.path().join(format!("script-{i}"));
-                crate::executable_script::write_script(&path, "#!/bin/sh\nexit 17\n")?;
+                write_script(&path, "#!/bin/sh\nexit 17\n")?;
                 assert_eq!(Command::new(path).status()?.code(), Some(17));
             }
             Ok(())
@@ -474,12 +475,7 @@ mod tests {
 
     fn script(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("dsh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_script(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         path
     }
 

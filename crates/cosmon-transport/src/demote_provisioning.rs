@@ -1193,6 +1193,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::executable_script::write_script;
 
     /// A uid that owns nothing on any test host, so `other` bits decide.
     const FOREIGN: u32 = 4_294_967_000;
@@ -1841,8 +1842,7 @@ mod tests {
         let home = tmp.path().join("home");
         let bin = home.join("claude");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&bin, "#!/bin/sh\n").unwrap();
         let worktree = tmp.path().join("wt");
         std::fs::create_dir_all(&worktree).unwrap();
         // Open to everyone, so the first-unusable-wins verdict below can only
