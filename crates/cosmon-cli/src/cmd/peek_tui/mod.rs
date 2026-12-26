@@ -8305,6 +8305,70 @@ mod tests {
         assert_eq!(first, app.rows);
     }
 
+    /// An `App` on an empty private store, with a socket no real tmux uses.
+    fn isolated_app(root: &std::path::Path) -> App {
+        let mut app = App::for_test(Vec::new(), Default::default());
+        app.state_dir = root.join(".cosmon/state");
+        std::fs::create_dir_all(&app.state_dir).unwrap();
+        app.socket = format!("peek-test-{}", root.file_name().unwrap().to_string_lossy());
+        app
+    }
+
+    /// Guards against derived row fields reused after their record changed.
+    #[test]
+    fn listing_cache_reload_shows_a_changed_molecule() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(root.path());
+        let id = cosmon_core::id::MoleculeId::new("task-20261226-abcd").unwrap();
+        let store = crate::energy_probe::test_support::seed_running_molecule(&app.state_dir, &id);
+        app.reload().unwrap();
+        assert_eq!(app.rows[0].topic, None);
+        // Hold the old record, or dropping it would purge the row's cache
+        // entry before the identity check could reject it.
+        let _held = std::sync::Arc::clone(
+            app.listings.lock().unwrap()[&app.state_dir]
+                .get(id.as_str())
+                .unwrap()
+                .1,
+        );
+        let mut data = store.load_molecule(&id).unwrap();
+        data.variables.insert("topic".into(), "renamed".into());
+        store.save_molecule(&id, &data).unwrap();
+        app.reload().unwrap();
+        assert_eq!(app.rows[0].topic.as_deref(), Some("renamed"));
+        assert_eq!(app.listings.lock().unwrap()[&app.state_dir].reads(), 1);
+    }
+
+    /// Guards against a blocker shown as `?` because the project filter hid it.
+    #[test]
+    fn listing_cache_names_the_status_of_a_blocker_outside_the_project() {
+        use crate::energy_probe::test_support::seed_running_molecule;
+        let root = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(root.path());
+        let ours = cosmon_core::id::ProjectId::new("alpha-0001").unwrap();
+        let id = cosmon_core::id::MoleculeId::new("task-20261226-abcd").unwrap();
+        let blocker = cosmon_core::id::MoleculeId::new("task-20261226-ef01").unwrap();
+        let store = seed_running_molecule(&app.state_dir, &id);
+        let mut data = store.load_molecule(&id).unwrap();
+        data.project_id = Some(ours.clone());
+        data.typed_links
+            .push(cosmon_core::interaction::MoleculeLink::BlockedBy {
+                source: blocker.clone(),
+            });
+        store.save_molecule(&id, &data).unwrap();
+        seed_running_molecule(&app.state_dir, &blocker);
+        let mut other = store.load_molecule(&blocker).unwrap();
+        other.project_id = Some(cosmon_core::id::ProjectId::new("beta-0002").unwrap());
+        other.status = cosmon_core::molecule::MoleculeStatus::Completed;
+        store.save_molecule(&blocker, &other).unwrap();
+        app.project_id = Some(ours);
+        app.reload().unwrap();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].mol_id, id.as_str());
+        let expected = vec![(blocker.to_string(), "completed".to_owned())];
+        assert_eq!(app.rows[0].blocked_by, expected);
+    }
+
     /// Issue #116: a peek refresh reads only what the journal **gained**.
     ///
     /// Every refresh used to parse the whole `events.jsonl` twice (the
