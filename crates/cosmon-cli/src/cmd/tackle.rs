@@ -45,6 +45,7 @@ use cosmon_core::worker::DesiredState;
 use cosmon_core::worker::WorkerStatus;
 use cosmon_filestore::FileStore;
 use cosmon_process_witness::process_start_time;
+use cosmon_runtime::tackle_exec::{remove_worktree_and_branch, WorktreeOwnership};
 use cosmon_state::events::worker_spawn::{
     emit_adapter_selected, emit_harness_settings_selected, emit_model_ceiling_hit,
     emit_model_selected, emit_sandbox_posture_selected, emit_worker_spawn_rolled_back,
@@ -97,6 +98,8 @@ pub struct Args {
     /// the worker. Also thaws a frozen molecule, returning it to `running`.
     /// Required to re-dispatch a non-collapsed molecule after its recorded
     /// worker dies or is purged: the dispatch claim outlives the worker.
+    /// If the new worker does not start, the existing worktree, branch and
+    /// uncommitted files are kept.
     #[arg(long)]
     pub force: bool,
 
@@ -1796,17 +1799,18 @@ fn run_with_transport(
         .clone()
         .or_else(|| resolve_branch_start_point(&repo_root, &mol))
         .or_else(|| base_branch.clone());
-    let mut owns_worktree = false;
-    let worktree_path = if args.no_worktree {
-        args.workdir
+    let (worktree_path, receipt) = if args.no_worktree {
+        let path = args
+            .workdir
             .as_deref()
-            .map_or_else(|| repo_root.clone(), PathBuf::from)
+            .map_or_else(|| repo_root.clone(), PathBuf::from);
+        (path, None)
     } else {
         let wt_dir = args.workdir.as_deref().map_or_else(
             || repo_root.join(".worktrees").join(mol_id.as_str()),
             PathBuf::from,
         );
-        owns_worktree = !wt_dir.exists()
+        let owns_worktree = !wt_dir.exists()
             && !ProcessCommand::new("git")
                 .arg("-C")
                 .arg(&repo_root)
@@ -1825,7 +1829,7 @@ fn run_with_transport(
         if args.reclaim_derived {
             run_pressure_check(ctx, &store, &repo_root);
         }
-        create_worktree(&repo_root, &wt_dir, &branch_name, start_point.as_deref())?;
+        let receipt = create_worktree(&repo_root, &wt_dir, &branch_name, start_point.as_deref())?;
         // Issue #94: protected reference inputs are read-only on disk, so an
         // accidental write fails at once. `cs done` is the enforcement.
         for failure in
@@ -1833,7 +1837,7 @@ fn run_with_transport(
         {
             eprintln!("warning: protected path left writable: {failure}");
         }
-        wt_dir
+        (wt_dir, Some(receipt))
     };
     tracing::info!(
         target: "cosmon::dispatch", phase = "worktree.ready",
@@ -2053,9 +2057,7 @@ fn run_with_transport(
             // `dispatch_ledger::tests::an_unwritable_event_log_refuses_the_\
             // dispatch_and_leaves_no_ledger_entry`.
             if pin_transport {
-                if owns_worktree {
-                    cleanup_partial_worktree(&repo_root, &worktree_path, &branch_name, false);
-                }
+                rollback_worktree(&repo_root, &worktree_path, &branch_name, receipt);
             } else {
                 cleanup_partial_tackle(
                     selected_backend,
@@ -2063,7 +2065,7 @@ fn run_with_transport(
                     &repo_root,
                     &worktree_path,
                     &branch_name,
-                    args.no_worktree,
+                    receipt,
                 );
             }
             anyhow::anyhow!(
@@ -2189,9 +2191,7 @@ fn run_with_transport(
                         adapter.as_str(),
                         "spawn",
                     );
-                }
-                if rolled_back && owns_worktree {
-                    cleanup_partial_worktree(&repo_root, &worktree_path, &branch_name, false);
+                    rollback_worktree(&repo_root, &worktree_path, &branch_name, receipt);
                 }
             } else {
                 dispatch_ledger::rollback_dispatch(&store, &pre_dispatch_snapshot, &wid);
@@ -2202,7 +2202,7 @@ fn run_with_transport(
                     &repo_root,
                     &worktree_path,
                     &branch_name,
-                    args.no_worktree,
+                    receipt,
                 );
             }
             return Err(e);
@@ -2381,12 +2381,11 @@ fn run_with_transport(
                 &repo_root,
                 &worktree_path,
                 &branch_name,
-                args.no_worktree,
+                receipt,
             );
             return Err(anyhow::anyhow!(
                 "cs tackle: session {session_name} died right after spawn \
-                 (status={status}); the dispatch record was rolled back and the \
-                 partial tmux/branch/worktree cleaned up"
+                 (status={status}); the dispatch record was rolled back"
             ));
         }
     }
@@ -2497,16 +2496,14 @@ fn run_with_transport(
                 &repo_root,
                 &worktree_path,
                 &branch_name,
-                args.no_worktree,
+                receipt,
             );
             return Err(anyhow::anyhow!(
                 "cs tackle: molecule {mol_id} was flipped to Running inside the \
                  fleet lock but a concurrent non-locking writer (likely `cs tag`, \
                  `cs link`, or another read-modify-write path) reverted it to {} \
-                 after the lock released. Worker dispatch rolled back: tmux \
-                 session terminated, worktree and branch removed, fleet entry \
-                 cleared. Retry `cs tackle {mol_id}` once the conflicting writer \
-                 has settled.",
+                 after the lock released. Worker dispatch rolled back. Retry \
+                 `cs tackle {mol_id}` once the conflicting writer has settled.",
                 observed.status,
             ));
         }
@@ -4420,22 +4417,14 @@ fn run_pressure_check(ctx: &Context, store: &dyn cosmon_state::StateStore, repo_
     }
 }
 
+/// Keep the runtime receipt so rollback can distinguish new and reused work.
 pub(super) fn create_worktree(
     repo_root: &std::path::Path,
     worktree_path: &std::path::Path,
     branch: &str,
     start_point: Option<&str>,
-) -> anyhow::Result<()> {
-    // The implementation moved to `cosmon_runtime::tackle_exec` (issue #54 /
-    // U5) so the library executor and this CLI share one worktree seam — a
-    // second copy of the idempotence probes is a first copy that will one
-    // day disagree. Behaviour (idempotence, unborn-HEAD seeding, operator
-    // identity pinning) is unchanged; only the error type is adapted.
-    // The ownership receipt (issue #57 review, finding 1) is consumed by
-    // the library executor's rollback seam; this CLI path keeps its own
-    // `cleanup_partial_tackle`, so the receipt is not needed here.
+) -> anyhow::Result<WorktreeOwnership> {
     cosmon_runtime::tackle_exec::create_worktree(repo_root, worktree_path, branch, start_point)
-        .map(|_ownership| ())
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
@@ -11042,15 +11031,8 @@ fn truncate_at_utf8_boundary(s: &str, max_bytes: usize) -> String {
     crate::text::truncate_bytes(s, max_bytes)
 }
 
-/// Undo every side-effect `cs tackle` has taken on the filesystem before
-/// the fleet write lands. Used on the error paths between
-/// `create_worktree` and the `with_fleet_lock` block where the spawn
-/// itself failed (`spawn_and_prompt` returned `Err`) or the post-spawn
-/// liveness re-check found a dead worker — i.e. the molecule never
-/// produced any usable artefact and the on-disk side-effects are
-/// strictly orphan state the operator would have to clean up by hand.
-/// Symmetry on the failed-spawn path: tackle either commits everything
-/// or nothing.
+/// Tear down the failed session and undo only this dispatch's Git allocations.
+/// A reused checkout may contain the previous worker's uncommitted files.
 ///
 /// **Not** invoked when `install_harvest_hook` fails post-spawn — the
 /// worker is alive and its work is real; see
@@ -11067,44 +11049,28 @@ fn cleanup_partial_tackle(
     repo_root: &Path,
     worktree_path: &Path,
     branch_name: &str,
-    no_worktree: bool,
+    receipt: Option<WorktreeOwnership>,
 ) {
     // Failure cleanup must also reach dead or unlisted sessions. Keep the
     // backend's exact-name / bound-identity teardown authority intact.
     if !spawn_no_teardown(|k| std::env::var(k).ok()) {
         let _ = backend.terminate_session(wid.as_str());
     }
-    cleanup_partial_worktree(repo_root, worktree_path, branch_name, no_worktree);
+    rollback_worktree(repo_root, worktree_path, branch_name, receipt);
 }
 
-fn cleanup_partial_worktree(
+/// Report preservation separately so every adapter returns its original error.
+fn rollback_worktree(
     repo_root: &Path,
     worktree_path: &Path,
     branch_name: &str,
-    no_worktree: bool,
+    receipt: Option<WorktreeOwnership>,
 ) {
-    if no_worktree {
-        return;
+    if let Some(kept) = receipt.and_then(|ownership| {
+        remove_worktree_and_branch(repo_root, worktree_path, branch_name, ownership)
+    }) {
+        eprintln!("cs tackle: rollback preserved pre-existing {kept}");
     }
-    let _ = std::process::Command::new("git")
-        .args([
-            "-C",
-            &repo_root.to_string_lossy(),
-            "worktree",
-            "remove",
-            "--force",
-            &worktree_path.to_string_lossy(),
-        ])
-        .output();
-    let _ = std::process::Command::new("git")
-        .args([
-            "-C",
-            &repo_root.to_string_lossy(),
-            "branch",
-            "-D",
-            branch_name,
-        ])
-        .output();
 }
 
 /// Default proof-of-life window for the spawn postcondition.
@@ -17512,7 +17478,7 @@ prompt = "Custom fleet prompt."
             Path::new("."),
             Path::new("."),
             "unused",
-            true,
+            None,
         );
         assert!(
             !fixture.backend.session_exists(fixture.worker.as_str())?,
@@ -17524,7 +17490,7 @@ prompt = "Custom fleet prompt."
             Path::new("."),
             Path::new("."),
             "unused",
-            true,
+            None,
         );
         assert!(fixture.backend.session_exists("failed-spawn-neighbor")?);
         eprintln!(
@@ -17547,7 +17513,7 @@ prompt = "Custom fleet prompt."
                 Path::new("."),
                 Path::new("."),
                 "unused",
-                true,
+                None,
             );
             assert!(
                 fixture.backend.session_exists(fixture.worker.as_str())?,

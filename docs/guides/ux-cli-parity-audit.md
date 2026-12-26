@@ -6,7 +6,7 @@
 
 `cs tackle --force` help explains that the dispatch claim outlives a dead or
 purged worker, so re-dispatching its non-collapsed molecule requires the flag.
-This changes help text only; tackle, purge and native UI behavior are unchanged.
+On failure, `cs tackle` reports which pre-existing worktree or branch it kept on stderr, with no change to the native UI.
 
 ## Formula executor failures
 
