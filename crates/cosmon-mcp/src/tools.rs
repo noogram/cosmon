@@ -1602,7 +1602,8 @@ impl CosmonService {
     ///
     /// Closes the `cs tackle` / `cosmon_wait` / `cs done` canonical trinity.
     /// Stateless, idempotent, and bounded: exits as soon as the condition
-    /// is met or the timeout expires. See `cosmon-state::wait` for the
+    /// is met, the molecule ends in another terminal status, or the timeout
+    /// expires. See `cosmon-state::wait` for the
     /// shared kernel.
     #[tool(
         description = "USE THIS to wait for tackle workers to finish. Blocks until a \
@@ -1620,7 +1621,9 @@ impl CosmonService {
         Inspect these metrics to build intuition about what your requests cost and how \
         healthy the molecule actually was (transitions flapping between states is a \
         useful unhealth signal). Errors with `timeout` if the deadline passes before \
-        the condition is met."
+        the condition is met. Errors at once, naming the status and the recorded reason, \
+        if the molecule ended in a terminal status outside `for` (e.g. `collapsed` when \
+        waiting for `completed`): it will not move again, so do not retry the wait."
     )]
     fn cosmon_wait(
         &self,
@@ -1695,6 +1698,21 @@ impl CosmonService {
                     elapsed.as_secs_f64(),
                     mol_id,
                     last_status,
+                ),
+                None,
+            )),
+            Err(WaitError::OtherTerminal {
+                elapsed,
+                last_status,
+                reason,
+            }) => Err(McpError::internal_error(
+                format!(
+                    "cosmon_wait stopped after {:.1}s — {} ended as `{}`, outside `for`; \
+                     it will not move again (reason: {})",
+                    elapsed.as_secs_f64(),
+                    mol_id,
+                    last_status,
+                    reason.as_deref().unwrap_or("none recorded"),
                 ),
                 None,
             )),
@@ -4047,6 +4065,40 @@ description = "do it"
         .expect_err("should time out");
         assert!(matches!(err, WaitError::Timeout { .. }));
         drop(tmp);
+    }
+
+    /// A molecule that ended in a status the caller did not ask for is not a
+    /// timeout: the tool names the status and the recorded reason, so an
+    /// agent does not wait again on a molecule that will never move.
+    #[test]
+    fn test_cosmon_wait_names_the_terminal_status_it_was_not_asked_for() {
+        let (tmp, store) = make_store();
+        let service = CosmonService {
+            store_dir: Arc::new(tmp.path().to_path_buf()),
+            formulas_dir: Arc::new(tmp.path().join("formulas")),
+            tool_router: CosmonService::tool_router(),
+        };
+        let mut mol = sample_mol("task-20260409-woth");
+        mol.status = MoleculeStatus::Collapsed;
+        mol.collapse_reason = Some("the gate refused the patch".to_owned());
+        store.save_molecule(&mol.id, &mol).unwrap();
+
+        let err = service
+            .cosmon_wait(Parameters(WaitParams {
+                molecule: mol.id.as_str().to_owned(),
+                r#for: Some(vec!["completed".to_owned()]),
+                timeout_seconds: Some(1),
+                poll_interval_seconds: Some(1),
+                cwd: None,
+            }))
+            .expect_err("a collapsed molecule never completes");
+        assert!(err.message.contains("collapsed"), "{}", err.message);
+        assert!(
+            err.message.contains("the gate refused the patch"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("timed out"), "{}", err.message);
     }
 
     /// Missing molecule path: the wait kernel must surface

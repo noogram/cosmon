@@ -18,6 +18,7 @@ this stage.
 > tagged release.
 
 ## [Unreleased]
+- fix: `cs wait <id> --for completed` on a collapsed molecule waited until `--timeout` (600 s by default) and exited 124, as if the molecule were still working. A molecule that ends in a terminal status outside `--for` now ends the wait at once with exit 125, as `cosmon-remote wait` does, and the output gives the status and the collapse reason (`"error": "other_terminal"` under `--json`). The `cosmon_wait` MCP tool reports the same case instead of a timeout.
 - fix: **Work could be lost.** When a re-dispatch failed to start (for instance `cs tackle --force` after a worker died), `cs tackle` deleted the previous worker's worktree and branch: its commits were left to `git fsck` and its uncommitted files were lost. The same happened to a worktree passed with `--workdir`, and could happen when `cs patrol --dialogue-scan` restarted a worker after a Codex update. A failed dispatch now deletes only what it created. Affects every version since 0.1.0.
 
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
