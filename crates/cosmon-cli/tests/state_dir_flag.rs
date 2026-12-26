@@ -16,13 +16,10 @@ fn galaxy(root: &Path, name: &str) -> PathBuf {
     let dir = root.join(name).join(".cosmon");
     let formulas = dir.join("formulas");
     fs::create_dir_all(&formulas).unwrap();
-    fs::write(
-        dir.join("config.toml"),
-        format!(
+    let config = format!(
         "[project]\nproject_id = 'fixture-{name}'\n[gates]\nbuild_command = 'echo gate-{name}'\n"
-    ),
-    )
-    .unwrap();
+    );
+    fs::write(dir.join("config.toml"), config).unwrap();
     fs::write(
         formulas.join("spark.formula.toml"),
         format!(
@@ -264,6 +261,43 @@ fn formula_overrides_and_flat_stores_keep_their_precedence() {
 }
 
 #[test]
+fn explicit_config_file_and_ops_directory_take_priority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let a = galaxy(home, "alpha");
+    let b = galaxy(home, "beta");
+    let out = ok(cs(home, home)
+        .env("COSMON_CONFIG", home.join("beta/.cosmon/config.toml"))
+        .arg("--config")
+        .arg(&a)
+        .args(BIRTH));
+    let task = id(&out);
+    let briefing = fs::read_to_string(
+        a.join("fleets/default/molecules")
+            .join(task.as_str())
+            .join("briefing.md"),
+    )
+    .unwrap();
+    assert!(briefing.contains("gate-beta") && !briefing.contains("gate-alpha"));
+    let run = |args: &[&str]| {
+        ok(cs(home, home)
+            .arg("--config")
+            .arg(&b)
+            .args(args)
+            .arg("--ops-dir")
+            .arg(&a))
+    };
+    run(&["collapse", task.as_str(), "--reason", "override"]);
+    assert_eq!(
+        FileStore::new(&a).load_molecule(&task).unwrap().status,
+        MoleculeStatus::Collapsed
+    );
+    for args in [&["events", "query"][..], &["errors"]] {
+        assert!(String::from_utf8_lossy(&run(args).stdout).contains(task.as_str()));
+    }
+}
+
+#[test]
 fn only_deferred_commands_bypass_selection() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cmd");
     let call = regex::Regex::new(
@@ -271,7 +305,7 @@ fn only_deferred_commands_bypass_selection() {
     )
     .unwrap();
     let mut bypasses = BTreeSet::new();
-    for path in files(&root).keys() {
+    for (path, contents) in files(&root) {
         let relative = path.strip_prefix(&root).unwrap();
         if relative == Path::new("mod.rs")
             || !path.to_string_lossy().ends_with(".rs")
@@ -280,7 +314,7 @@ fn only_deferred_commands_bypass_selection() {
         {
             continue;
         }
-        let source = fs::read_to_string(path).unwrap();
+        let source = String::from_utf8(contents).unwrap();
         let mut production = String::new();
         let mut test_module = false;
         for line in source.lines() {
