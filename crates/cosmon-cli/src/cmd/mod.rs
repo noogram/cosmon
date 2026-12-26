@@ -163,7 +163,59 @@ pub struct Context {
     pub config: Option<PathBuf>,
 }
 
-/// Resolve the state directory from the global `--config` flag.
+/// Keep the formula registry and briefing configuration tied to the same store.
+struct Selection {
+    state: PathBuf,
+    origin: cosmon_filestore::StateDirOrigin,
+    formulas: PathBuf,
+}
+
+impl Selection {
+    fn config_path(&self) -> PathBuf {
+        std::env::var("COSMON_CONFIG")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                explicit_galaxy(&self.state, self.origin).map(|dir| dir.join("config.toml"))
+            })
+            .unwrap_or_else(|| cosmon_filestore::resolve_config_path_for_state_dir(&self.state))
+    }
+}
+
+fn explicit_galaxy(state: &Path, origin: cosmon_filestore::StateDirOrigin) -> Option<&Path> {
+    state.parent().filter(|dir| {
+        origin == cosmon_filestore::StateDirOrigin::Explicit && dir.join("config.toml").is_file()
+    })
+}
+
+impl Context {
+    fn select(&self, own: Option<&Path>, formulas: Option<&Path>) -> Selection {
+        use cosmon_filestore::StateDirOrigin;
+        let (state, origin) = if let Some(path) = own {
+            (path.to_path_buf(), StateDirOrigin::Explicit)
+        } else {
+            // main stores even the global fallback in config. Preserve its
+            // warning and strict-mode semantics without warning a second time.
+            let (ambient, origin) = cosmon_filestore::classify_state_dir();
+            match &self.config {
+                Some(path) if path != &ambient => (path.clone(), StateDirOrigin::Explicit),
+                _ => (ambient, origin),
+            }
+        };
+        let formulas = formulas
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var("COSMON_FORMULAS_DIR").ok().map(PathBuf::from))
+            .or_else(|| explicit_galaxy(&state, origin).map(|dir| dir.join("formulas")))
+            .unwrap_or_else(|| cosmon_filestore::resolve_formulas_dir(None));
+        Selection {
+            state,
+            origin,
+            formulas,
+        }
+    }
+}
+
+/// Resolve the ambient state directory for contexts without a stored path.
 ///
 /// Delegates to [`cosmon_filestore::resolve_state_dir`] which uses
 /// walk-up discovery (like `git` finding `.git/`). See that function

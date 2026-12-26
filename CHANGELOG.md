@@ -24,6 +24,8 @@ this stage.
 
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 
+- fix: Lifecycle commands, spark, drop and event readers now honor the state directory selected by `--config`. New molecules use the selected galaxy’s formulas and briefing gates unless overridden.
+
 ## [0.12.0] — 2026-12-13
 
 - feat: With `[land_train]` configured, `cs land-train --check` and landing refuse stale generated files or unexpected writes on the assembled tip. Refs #266.

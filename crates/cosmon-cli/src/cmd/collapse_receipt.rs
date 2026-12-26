@@ -40,7 +40,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
 
     let mol_id = MoleculeId::new(&args.molecule)?;
     let key = IdempotencyKey::parse(&args.key)?;
-    let ops_dir = cosmon_filestore::resolve_state_dir(args.ops_dir.as_deref());
+    let ops_dir = ctx.select(args.ops_dir.as_deref(), None).state;
     let store = ctx.store_at(&ops_dir);
     let lookup = cosmon_state::ops::collapse::lookup_receipt(&*store, &mol_id, &key)?;
 

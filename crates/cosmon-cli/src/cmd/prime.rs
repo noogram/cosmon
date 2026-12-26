@@ -24,9 +24,9 @@ pub struct Args {
 }
 
 /// Execute the `prime` command.
-pub fn run(_ctx: &Context, args: &Args) -> anyhow::Result<()> {
-    let state_dir = cosmon_filestore::resolve_state_dir(None);
-    let store = FileStore::new(&state_dir);
+pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
+    let selection = ctx.select(None, None);
+    let store = FileStore::new(&selection.state);
 
     let mol = if let Some(ref mol_str) = args.molecule {
         let mol_id = MoleculeId::new(mol_str)?;
@@ -46,7 +46,7 @@ pub fn run(_ctx: &Context, args: &Args) -> anyhow::Result<()> {
         ));
     };
 
-    let formulas_dir = cosmon_filestore::resolve_formulas_dir(None);
+    let formulas_dir = selection.formulas;
     match prime(&store, &formulas_dir, &mol.id)? {
         PrimeView::Terminal { .. } => {}
         PrimeView::Context(ctx) => print!("{}", ctx.render()),

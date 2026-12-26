@@ -81,7 +81,7 @@ pub fn run_decay(ctx: &Context, args: &DecayArgs) -> anyhow::Result<()> {
         .iter()
         .map(MoleculeId::new)
         .collect::<Result<Vec<_>, _>>()?;
-    let formulas_dir = cosmon_filestore::resolve_formulas_dir(None);
+    let formulas_dir = ctx.select(None, None).formulas;
     let view = ops::decay(
         &*store,
         &state_dir,
@@ -141,7 +141,7 @@ pub fn run_merge(ctx: &Context, args: &MergeArgs) -> anyhow::Result<()> {
     let state_dir = ctx.config.clone().unwrap_or_else(super::default_state_dir);
     let store = ctx.store_at(&state_dir);
     let source_ids = parse_ids(&args.sources)?;
-    let formulas_dir = cosmon_filestore::resolve_formulas_dir(None);
+    let formulas_dir = ctx.select(None, None).formulas;
     let view = ops::merge(
         &*store,
         &state_dir,

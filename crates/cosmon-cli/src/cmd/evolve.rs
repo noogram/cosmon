@@ -567,7 +567,7 @@ pub struct Args {
 #[allow(clippy::unnecessary_wraps, clippy::too_many_lines)]
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     let mol_id = MoleculeId::new(&args.molecule)?;
-    let ops_dir = cosmon_filestore::resolve_state_dir(args.ops_dir.as_deref());
+    let ops_dir = ctx.select(args.ops_dir.as_deref(), None).state;
     let store = FileStore::new(&ops_dir);
 
     // ADR-168 §D6 — authority guard, before any write. On a mission under

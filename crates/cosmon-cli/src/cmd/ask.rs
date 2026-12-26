@@ -137,7 +137,7 @@ fn handle_state(ctx: &Context, args: &Args, state: AskState) -> anyhow::Result<(
                 mol_id,
                 outcome,
             };
-            append_audit(&record);
+            append_audit(ctx, &record);
             Ok(())
         }
 
@@ -153,7 +153,7 @@ fn handle_state(ctx: &Context, args: &Args, state: AskState) -> anyhow::Result<(
                 mol_id: None,
                 outcome: Outcome::Aborted,
             };
-            append_audit(&record);
+            append_audit(ctx, &record);
             Ok(())
         }
 
@@ -280,8 +280,8 @@ fn tokens_stub(topic: &str, formula: &str) -> cosmon_ask::AskTokens {
     }
 }
 
-fn append_audit(record: &AuditRecord) {
-    let path = super::default_state_dir().join("ask.jsonl");
+fn append_audit(ctx: &Context, record: &AuditRecord) {
+    let path = ctx.select(None, None).state.join("ask.jsonl");
     // Best-effort: never block the hot path. Mirror the briefing-seal
     // discipline from CLAUDE.md — propose verification, don't impose.
     let _ = record.append(&path);

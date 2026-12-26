@@ -125,17 +125,22 @@ pub fn resolve_state_dir_with_origin(explicit: Option<&Path>) -> (PathBuf, State
         return (path.to_path_buf(), StateDirOrigin::Explicit);
     }
 
-    // 2. Environment variable. Still wins over a galaxy found in cwd (an
-    // explicit ops override stays authoritative), but issue #106: winning
-    // silently is what let an operator inside a tenant galaxy read and write
-    // a different fleet with no indication why. Warn, naming both paths, when
-    // walk-up from the process cwd would have found a different galaxy.
-    if let Ok(dir) = std::env::var("COSMON_STATE_DIR") {
-        let env_dir = PathBuf::from(dir);
+    let (state, origin) = classify_state_dir();
+    if origin == StateDirOrigin::Env {
         if let Ok(cwd) = std::env::current_dir() {
-            warn_if_env_shadows_project(&env_dir, &cwd);
+            warn_if_env_shadows_project(&state, &cwd);
         }
-        return (env_dir, StateDirOrigin::Env);
+    }
+    (state, origin)
+}
+
+/// Classify ambient state without reporting a shadowed galaxy. Commands use
+/// this to recover the origin of a previously resolved path, even when an
+/// explicit override made the environment irrelevant to the invocation.
+#[must_use]
+pub fn classify_state_dir() -> (PathBuf, StateDirOrigin) {
+    if let Ok(dir) = std::env::var("COSMON_STATE_DIR") {
+        return (PathBuf::from(dir), StateDirOrigin::Env);
     }
 
     // 3. Walk-up discovery — returns .cosmon/state/ for FileStore compatibility.

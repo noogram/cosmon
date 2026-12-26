@@ -2,6 +2,18 @@
 
 # CLI and UI parity audit
 
+## State directory selection
+
+A command’s `--store-dir` or `--ops-dir` takes precedence over the global
+`--config` state directory. Next come `COSMON_STATE_DIR`, discovery from the
+current directory up through its ancestors, and finally `$HOME/.cosmon/state`.
+For `cs drop`, `--galaxy` ranks between `--store-dir` and `--config`.
+
+Formula lookup uses `--formulas-dir` first, then `COSMON_FORMULAS_DIR`. For an
+explicitly selected state directory with a sibling `config.toml` file, the
+sibling `formulas/` directory comes next. Otherwise discovery starts in the
+current directory and falls back to `$HOME/.cosmon/formulas`.
+
 ## Tackle recovery help
 
 `cs tackle --force` help explains that the dispatch claim outlives a dead or
