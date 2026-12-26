@@ -139,10 +139,8 @@ fn cs_complete_refuses_on_surface_touched_without_verify() {
         .output()
         .expect("cs complete");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // The CLI itself returns 0 (per-molecule errors are reported on the
-    // stderr/JSON channel, the outer Ok is unchanged) — we assert the
-    // gate fired by checking the stderr banner and confirming the
-    // molecule did NOT transition to Completed.
+    // A refusal fails the command and leaves the molecule untouched.
+    assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr.contains("mindguard")
             && (stderr.contains("refused") || stderr.contains("verify-surface")),
@@ -175,7 +173,7 @@ fn cs_complete_missing_formula_installs_before_nucleating() {
         .current_dir(tmp.path())
         .output()
         .expect("cs complete");
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -196,8 +194,12 @@ fn cs_complete_missing_formula_installs_before_nucleating() {
         .current_dir(tmp.path())
         .output()
         .expect("cs --json complete");
-    assert_eq!(json_out.status.code(), Some(0));
-    assert!(json_out.stderr.is_empty());
+    assert_eq!(json_out.status.code(), Some(1));
+    let summary: serde_json::Value = serde_json::from_slice(&json_out.stderr).expect("JSON error");
+    assert_eq!(
+        summary["error"],
+        format!("cs complete failed for 1 of 1 molecule(s): {mol_id}")
+    );
     let refusal: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("JSON");
     assert_eq!(refusal["mindguard"], "refused");
     let error = refusal["error"].as_str().expect("refusal error");
@@ -281,7 +283,7 @@ fn cs_complete_installed_formula_keeps_existing_remedy() {
         .current_dir(tmp.path())
         .output()
         .expect("cs complete");
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
@@ -290,7 +292,8 @@ fn cs_complete_installed_formula_keeps_existing_remedy() {
              verify-surface molecule landed GREEN in the last 60 minutes. \
              Remedy: cs nucleate verify-surface --var target={mol_id}\n  \
              note: this is NOT an override case — the gate fired intentionally. \
-             Land the missing verify-surface evidence.\n"
+             Land the missing verify-surface evidence.\n\
+             cs: cs complete failed for 1 of 1 molecule(s): {mol_id}\n"
         )
     );
 }

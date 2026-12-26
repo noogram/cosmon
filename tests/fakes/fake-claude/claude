@@ -166,12 +166,8 @@ EOF
             fi
         fi
 
-        # One shot, then CHECK. The exit code alone is not enough:
-        # `cs complete` on an id it cannot find prints
-        # "error completing <id>: molecule not found" and still exits 0,
-        # so a fake that trusted the status would report success for a
-        # molecule it never touched — and the e2e would then blame the
-        # spawn for a completion that never happened.
+        # A log or briefing write can fail after the status was saved.
+        # Check the completed state directly even when cs complete exits 1.
         cs complete "$id" --reason "fake-claude complete-molecule" || true
         if ! cs --json observe "$id" | grep -q '"status": *"completed"'; then
             echo "fake-claude: $id is not completed after cs complete" >&2

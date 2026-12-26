@@ -21,6 +21,7 @@ this stage.
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 
+- fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 
 ## [0.12.0] — 2026-12-13

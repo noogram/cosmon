@@ -99,6 +99,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     }
 
     let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut failed = Vec::new();
 
     for mol_id in &ids {
         if !args.ignore_mindguard {
@@ -113,6 +114,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                         },
                     }));
                 }
+                failed.push(mol_id.as_str());
                 continue;
             }
         }
@@ -163,6 +165,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                 }
             }
             Err(e) => {
+                failed.push(mol_id.as_str());
                 if ctx.json {
                     results.push(serde_json::json!({
                         "molecule": mol_id.as_str(),
@@ -179,6 +182,15 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         for r in &results {
             println!("{}", serde_json::to_string(r).unwrap_or_default());
         }
+    }
+
+    if !failed.is_empty() {
+        anyhow::bail!(
+            "cs complete failed for {} of {} molecule(s): {}",
+            failed.len(),
+            ids.len(),
+            failed.join(", ")
+        );
     }
 
     Ok(())
