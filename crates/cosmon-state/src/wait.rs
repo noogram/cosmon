@@ -1002,7 +1002,7 @@ mod tests {
             &store,
             &store.id.clone(),
             &[MoleculeStatus::Completed],
-            Duration::from_secs(3600),
+            Duration::from_secs(60),
             Duration::from_secs(5),
             |_| *sleep_calls.borrow_mut() += 1,
             || (),
