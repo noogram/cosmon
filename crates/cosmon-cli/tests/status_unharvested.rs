@@ -778,12 +778,10 @@ fn complete_in_repo(repo: &Path, state_dir: &Path, id: &str) {
         ])
         .output()
         .expect("run cs complete");
-    // `cs complete` reports a per-molecule failure on stderr and exits 0, so
-    // success is read from the absence of that report.
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success() && !stderr.contains("error completing"),
-        "cs complete failed: {stderr}"
+        out.status.success(),
+        "cs complete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

@@ -2433,6 +2433,7 @@ pub fn git_config_value(repo_root: &Path, key: &str) -> Option<String> {
 /// Returns the note naming what was deliberately preserved, or `None` when
 /// nothing was kept. Pass the receipt from [`create_worktree`] for these
 /// exact paths and branch so a retry never claims a previous attempt's work.
+#[must_use]
 pub fn remove_worktree_and_branch(
     repo_root: &Path,
     worktree_path: &Path,

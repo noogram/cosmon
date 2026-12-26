@@ -173,7 +173,7 @@ drop_msg() { # <msg>
     log "DRY fallback → cs drop"
     return 0
   fi
-  if "$CS" drop --config "$STATE_DIR" --tag source:telegram "$msg" >/dev/null; then
+  if "$CS" drop --store-dir "$STATE_DIR" --formulas-dir "${STATE_DIR%/state}/formulas" --tag source:telegram "$msg" >/dev/null; then
     log "fallback → cs drop (no live session)"
   else
     log "FAILED fallback → cs drop"
@@ -250,7 +250,7 @@ tick() {
   # Lexical sort == chronological (filenames are <ts>-<update_id>.txt).
   for f in "$INBOX"/*.txt; do
     [ -e "$f" ] || continue
-    base="$(basename "$f")"
+    base="${f##*/}"
     # Skip anything at-or-before the marker.
     if [ -n "$last" ] && [ ! "$base" \> "$last" ]; then
       continue
