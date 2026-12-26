@@ -508,10 +508,12 @@ pub fn run_with_stop(
 }
 
 /// Check for shutdown even when no child or terminal activity wakes the driver.
-pub(crate) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+/// The driver wakes this often for as long as the agent lives, so the period
+/// is as long as a stop can bear, not as short as it could be.
+pub(crate) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// One owner checks, signals and reaps the child. A child that exits between
-/// try_wait and kill still owns its PID until this thread reaps it.
+/// `try_wait` and `kill` still owns its PID until this thread reaps it.
 pub(crate) fn wait_for_child(
     mut child: std::process::Child,
     readers: &[std::thread::JoinHandle<()>],
