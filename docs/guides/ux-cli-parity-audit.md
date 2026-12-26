@@ -2,6 +2,12 @@
 
 # CLI and UI parity audit
 
+## Tackle recovery help
+
+`cs tackle --force` help explains that the dispatch claim outlives a dead or
+purged worker, so re-dispatching its non-collapsed molecule requires the flag.
+On failure, `cs tackle` reports which pre-existing worktree or branch it kept on stderr, with no change to the native UI.
+
 ## State directory selection
 
 A command’s `--store-dir` or `--ops-dir` takes precedence over the global
@@ -13,12 +19,6 @@ Formula lookup uses `--formulas-dir` first, then `COSMON_FORMULAS_DIR`. For an
 explicitly selected state directory with a sibling `config.toml` file, the
 sibling `formulas/` directory comes next. Otherwise discovery starts in the
 current directory and falls back to `$HOME/.cosmon/formulas`.
-
-## Tackle recovery help
-
-`cs tackle --force` help explains that the dispatch claim outlives a dead or
-purged worker, so re-dispatching its non-collapsed molecule requires the flag.
-On failure, `cs tackle` reports which pre-existing worktree or branch it kept on stderr, with no change to the native UI.
 
 ## Formula executor failures
 
