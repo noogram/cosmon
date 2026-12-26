@@ -146,7 +146,8 @@ worktree persists.
 
 `--if-completed` is the hook-friendly gate: exits success without
 touching state when the molecule is not `Completed` or already merged;
-behaves identically to plain `cs done` otherwise. Supersedes the
+otherwise behaves like plain `cs done`, except that a held molecule is
+answered `reserved`. Supersedes the
 former `cs harvest` verb (ADR-052 §D3).
 
 BASE BRANCH — the branch this merge lands on is resolved once per run,
@@ -180,7 +181,7 @@ SEE ALSO: cs complete (state transition only), cs tackle (counterpart).
 * `--force` — Proceed even if the molecule is not in a terminal state
 * `--if-completed` — Silent no-op when the molecule is not `Completed` or already merged.
 
-   Hook-friendly gate for callers that do not know whether the molecule is ready for teardown — tmux `pane-died` hooks, patrol sweeps, and the legacy `cs harvest` alias. Exits success without touching state when the precondition is not met; otherwise, behaves exactly like `cs done`. Supersedes the stand-alone `cs harvest` verb (ADR-052).
+   Hook-friendly gate for callers that do not know whether the molecule is ready for teardown — tmux `pane-died` hooks and patrol sweeps. Exits success without touching state when the precondition is not met; otherwise, behaves like `cs done`. Supersedes the stand-alone `cs harvest` verb (ADR-052).
 
    This is the automatic entry of `cs done`. A molecule tagged `no-auto-harvest` (or `harvest_to:*`) is answered `reserved`: nothing is merged, closed or changed, and the exit is success. Such a molecule lands only through an explicit `cs done <id>` or `cs land-train` (ADR-192 I9).
 * `--dry-run` — Compute and display the teardown plan without executing any steps.
@@ -312,13 +313,16 @@ Harvest — close a completed-but-unmerged molecule by invoking `cs done`
 EXAMPLES:
   cs harvest --molecule task-example-0001      # DEPRECATED — see below
 
-DEPRECATED (ADR-052 §D3): use `cs done --if-completed <mol>` instead.
-The canonical path carries byte-identical semantics: silent no-op when
-the molecule is not `Completed` or already merged; full teardown
-otherwise. This alias will be removed after one release cycle.
+DEPRECATED (ADR-052 §D3): this alias will be removed after one release
+cycle. In scripts and hooks, use `cs done --if-completed <mol>`.
 
-SEE ALSO: cs done --if-completed (canonical), cs patrol --harvest
-(belt-and-suspenders sweep).
+The two differ. When `cs harvest --molecule <mol>` typed by hand lands a
+molecule, it runs plain `cs done`, so it also merges one held for a train
+(`no-auto-harvest`, `harvest_to:<branch>`). `cs done --if-completed`
+answers `reserved` and changes nothing. With `--from-pane-died`, harvest
+answers `reserved` too.
+
+SEE ALSO: cs done, cs patrol --harvest (belt-and-suspenders sweep).
 
 ###### **Options:**
 

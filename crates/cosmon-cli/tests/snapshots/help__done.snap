@@ -32,7 +32,7 @@ Options:
       --if-completed
           Silent no-op when the molecule is not `Completed` or already merged.
           
-          Hook-friendly gate for callers that do not know whether the molecule is ready for teardown — tmux `pane-died` hooks, patrol sweeps, and the legacy `cs harvest` alias. Exits success without touching state when the precondition is not met; otherwise, behaves exactly like `cs done`. Supersedes the stand-alone `cs harvest` verb (ADR-052).
+          Hook-friendly gate for callers that do not know whether the molecule is ready for teardown — tmux `pane-died` hooks and patrol sweeps. Exits success without touching state when the precondition is not met; otherwise, behaves like `cs done`. Supersedes the stand-alone `cs harvest` verb (ADR-052).
           
           This is the automatic entry of `cs done`. A molecule tagged `no-auto-harvest` (or `harvest_to:*`) is answered `reserved`: nothing is merged, closed or changed, and the exit is success. Such a molecule lands only through an explicit `cs done <id>` or `cs land-train` (ADR-192 I9).
 
@@ -133,7 +133,8 @@ worktree persists.
 
 `--if-completed` is the hook-friendly gate: exits success without
 touching state when the molecule is not `Completed` or already merged;
-behaves identically to plain `cs done` otherwise. Supersedes the
+otherwise behaves like plain `cs done`, except that a held molecule is
+answered `reserved`. Supersedes the
 former `cs harvest` verb (ADR-052 §D3).
 
 BASE BRANCH — the branch this merge lands on is resolved once per run,

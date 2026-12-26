@@ -183,6 +183,28 @@ fn tackle_force_help_is_boolean() {
     assert!(stdout.contains("Boolean flag: reclaim"));
 }
 
+/// The deprecated `harvest` alias must not claim to equal `done --if-completed`:
+/// a hand-typed harvest merges a molecule held for a train, which
+/// `--if-completed` answers `reserved`. The help has to state that difference.
+#[test]
+fn harvest_help_states_the_held_molecule_difference() {
+    let (stdout, code) = run_cs(&["harvest", "--help"]);
+    assert_eq!(code, 0);
+    let flat = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("no-auto-harvest"),
+        "harvest help must name the held tag: {flat}"
+    );
+    assert!(
+        flat.contains("reserved"),
+        "harvest help must say --if-completed answers reserved: {flat}"
+    );
+    assert!(
+        !flat.contains("byte-identical"),
+        "harvest help must not claim byte-identical semantics: {flat}"
+    );
+}
+
 /// Recovery help must distinguish the durable dispatch claim from the
 /// worker's tmux session, so an operator knows how to re-dispatch after purge.
 #[test]
