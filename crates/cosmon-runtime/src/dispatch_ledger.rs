@@ -356,7 +356,7 @@ pub fn commit_dispatch(
 ///
 /// # Errors
 ///
-/// Returns [`DispatchLedgerError`] when the fleet cannot be saved or the
+/// Returns [`DispatchLedgerError`] when the fleet cannot be read or saved or the
 /// `WorkerSpawned` event cannot be appended — the caller
 /// ([`commit_dispatch`]) then undoes its own writes and refuses the
 /// dispatch.
@@ -369,7 +369,7 @@ pub fn register_tackle_worker(
     adapter: &ValidatedAdapterName,
     loop_ownership: LoopOwnership,
 ) -> Result<(), DispatchLedgerError> {
-    let mut fleet = store.load_fleet().unwrap_or_default();
+    let mut fleet = store.load_fleet_for_update()?;
     let agent_id = AgentId::new("tackle")?;
     let role = mol.assigned_role.unwrap_or(AgentRole::Implementation);
     let mut worker = WorkerData::new(
@@ -588,7 +588,7 @@ fn rollback_dispatch_incarnation_with_fleet_save(
     {
         return DispatchRollbackResult::NotUndone;
     }
-    let cleanup = store.load_fleet().and_then(|mut fleet| {
+    let cleanup = store.load_fleet_for_update().and_then(|mut fleet| {
         fleet.workers.remove(&expected.worker_id);
         save_fleet(&fleet)
     });
@@ -611,9 +611,10 @@ fn rollback_dispatch_incarnation_with_fleet_save(
 /// ever runs on a path already returning an error, and a failed undo must
 /// not mask the original cause.
 fn undo_committed_writes(store: &FileStore, prior: &MoleculeData, worker: &WorkerId) {
-    let mut fleet = store.load_fleet().unwrap_or_default();
-    fleet.workers.remove(worker);
-    let _ = store.save_fleet(&fleet);
+    if let Ok(mut fleet) = store.load_fleet_for_update() {
+        fleet.workers.remove(worker);
+        let _ = store.save_fleet(&fleet);
+    }
     if let Ok(mut current) = store.load_molecule(&prior.id) {
         // A collapse may already have released the process, or a new
         // dispatch may have replaced it. Neither state belongs to this undo.
