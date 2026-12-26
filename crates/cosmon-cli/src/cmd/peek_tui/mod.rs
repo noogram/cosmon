@@ -229,6 +229,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> an
 /// and `role_glyphs` advertises whether the molecule has a runtime, a
 /// cognition worker, or both.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct RowView {
     pub(crate) mol_id: String,
     /// Functional slug derived from the tmux session name (e.g.
@@ -1268,6 +1269,7 @@ struct App {
     /// background reload thread: each refresh reads only what `events.jsonl`
     /// gained since the last one (issue #116).
     journal_folds: crate::energy_probe::SharedJournalFolds,
+    listings: SharedListings,
 
     /// Formula TOML cache: `path -> (mtime, parsed)`. Formulas rarely
     /// change mid-session, but when the operator edits one (e.g. bumping a
@@ -1394,6 +1396,7 @@ impl App {
             status_msg: String::new(),
             enrichment_cache: std::collections::HashMap::new(),
             journal_folds: crate::energy_probe::SharedJournalFolds::default(),
+            listings: SharedListings::default(),
             formula_cache: std::collections::HashMap::new(),
             idle_ticks: 0,
             bg_rx,
@@ -1430,6 +1433,7 @@ impl App {
             self.project_id.as_ref(),
             self.all_projects,
             &self.journal_folds,
+            Some(&self.listings),
         )?;
         let rows = snapshot_to_rows(&snapshot);
         let census = worker_census(&snapshot);
@@ -1822,6 +1826,7 @@ impl App {
         let all_projects = self.all_projects;
         let tx = self.bg_tx.clone();
         let folds = self.journal_folds.clone();
+        let listings = self.listings.clone();
         std::thread::spawn(move || {
             if let Ok((snapshot, state_dirs)) = build_snapshot_with_folds(
                 &state_dir,
@@ -1829,6 +1834,7 @@ impl App {
                 project_id.as_ref(),
                 all_projects,
                 &folds,
+                Some(&listings),
             ) {
                 let rows = snapshot_to_rows(&snapshot);
                 let census = worker_census(&snapshot);
@@ -5067,7 +5073,32 @@ pub(crate) fn build_snapshot(
         project_id,
         all,
         &crate::energy_probe::SharedJournalFolds::default(),
+        None,
     )
+}
+
+type SharedListings = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, cosmon_filestore::MoleculeCache>,
+    >,
+>;
+
+fn snapshot_molecules(
+    store: &FileStore,
+    filter: &cosmon_state::MoleculeFilter,
+    listings: Option<&SharedListings>,
+) -> anyhow::Result<Vec<cosmon_state::MoleculeData>> {
+    let Some(listings) = listings else {
+        return Ok(store.list_molecules(filter)?);
+    };
+    let mut guard = listings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(guard
+        .entry(store.state_root().to_owned())
+        .or_default()
+        .refresh(store, filter)?
+        .molecules)
 }
 
 /// [`build_snapshot`] reading adapter routing from `folds`, which the TUI
@@ -5080,6 +5111,7 @@ pub(crate) fn build_snapshot_with_folds(
     project_id: Option<&cosmon_core::id::ProjectId>,
     all: bool,
     folds: &crate::energy_probe::SharedJournalFolds,
+    listings: Option<&SharedListings>,
 ) -> anyhow::Result<(
     FleetSnapshot,
     std::collections::HashMap<String, std::path::PathBuf>,
@@ -5156,7 +5188,8 @@ pub(crate) fn build_snapshot_with_folds(
             let Ok(fleet) = store.load_fleet() else {
                 continue;
             };
-            let Ok(molecules) = store.list_molecules(&cosmon_state::MoleculeFilter::default())
+            let Ok(molecules) =
+                snapshot_molecules(&store, &cosmon_state::MoleculeFilter::default(), listings)
             else {
                 continue;
             };
@@ -5195,7 +5228,7 @@ pub(crate) fn build_snapshot_with_folds(
             project: project_id.cloned(),
             ..cosmon_state::MoleculeFilter::default()
         };
-        let molecules = store.list_molecules(&filter)?;
+        let molecules = snapshot_molecules(&store, &filter, listings)?;
         for m in &molecules {
             state_dirs.insert(m.id.to_string(), state_dir.to_path_buf());
         }
@@ -5559,6 +5592,7 @@ impl App {
             status_msg: String::new(),
             enrichment_cache: std::collections::HashMap::new(),
             journal_folds: crate::energy_probe::SharedJournalFolds::default(),
+            listings: SharedListings::default(),
             formula_cache: std::collections::HashMap::new(),
             idle_ticks: 0,
             bg_rx,
@@ -8263,6 +8297,28 @@ mod tests {
         assert_eq!(att.compact_cell(), "claude/claude-opus-4-8 [cli] ?");
         // Honest silence: the disk record carried no effort, so none surfaces.
         assert_eq!(att.reasoning_effort, None);
+    }
+
+    #[test]
+    fn listing_cache_idle_reload_keeps_rows_without_state_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::for_test(Vec::new(), Default::default());
+        app.state_dir = root.path().join(".cosmon/state");
+        std::fs::create_dir_all(&app.state_dir).unwrap();
+        app.socket = format!(
+            "peek-test-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        );
+        let id = cosmon_core::id::MoleculeId::new("task-20261226-abcd").unwrap();
+        crate::energy_probe::test_support::seed_running_molecule(&app.state_dir, &id);
+        app.reload().unwrap();
+        let first = app.rows.clone();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].mol_id, id.as_str());
+        assert_eq!(app.listings.lock().unwrap()[&app.state_dir].reads(), 1);
+        app.reload().unwrap();
+        assert_eq!(app.listings.lock().unwrap()[&app.state_dir].reads(), 0);
+        assert_eq!(first, app.rows);
     }
 
     /// Issue #116: a peek refresh reads only what the journal **gained**.
