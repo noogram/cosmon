@@ -22,6 +22,7 @@ this stage.
 - fix: **Work could be lost.** When a re-dispatch failed to start (for instance `cs tackle --force` after a worker died), `cs tackle` deleted the previous worker's worktree and branch: its commits were left to `git fsck` and its uncommitted files were lost. The same happened to a worktree passed with `--workdir`, and could happen when `cs patrol --dialogue-scan` restarted a worker after a Codex update. A failed dispatch now deletes only what it created. Affects every version since 0.1.0.
 
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
+- fix: Interactive `cs peek` reuses unchanged molecule state across refreshes and skips presence files older than 24 hours. An idle dashboard over 2,000 finished molecules now uses 0.55 s of processor time in 25 s, down from 2.55 s.
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 - fix: The provenance gate (`scripts/check-provenance.sh`) looks a merge up in `docs/provenance-waivers.tsv` before reading its subject, and accepts a waived merge inside the pull request that carries it; five merges already on main get a line.
 

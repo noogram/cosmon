@@ -229,6 +229,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> an
 /// and `role_glyphs` advertises whether the molecule has a runtime, a
 /// cognition worker, or both.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct RowView {
     pub(crate) mol_id: String,
     /// Functional slug derived from the tmux session name (e.g.
@@ -367,7 +368,7 @@ pub(crate) fn whisper_fresh_within(
 }
 
 /// Cached enrichment fields for a molecule row, invalidated by state.json
-/// mtime change. Avoids re-reading molecule state and formula TOML on every
+/// replacement or modification. Avoids re-reading molecule state and formula TOML on every
 /// reload tick when nothing changed (Phase 3).
 #[derive(Clone)]
 struct CachedEnrichment {
@@ -383,12 +384,8 @@ struct CachedEnrichment {
     last_progress_at: Option<DateTime<Utc>>,
     energy_budget: Option<(u32, u32)>,
     trust_score: Option<u8>,
-    /// Index of the molecule's active step. Not rendered directly — it is
-    /// the input the unconditional stall evaluation needs to look up the
-    /// step's wall-clock budget in `formula_cache`. Cached so that a
-    /// cache-hit tick can still decide the heartbeat without re-reading
-    /// `state.json` (delib-20260716-a2f1 C2).
-    current_step: usize,
+    /// Identify the exact parsed state without retaining its contents after removal.
+    source: std::sync::Weak<cosmon_state::MoleculeData>,
 }
 
 /// Fleet-level tally of the worker roster versus live tmux ground truth.
@@ -1261,13 +1258,13 @@ struct App {
     status_msg: String,
 
     // --- Phase 3: mtime-gated reload, background reload, adaptive polling ---
-    /// Mtime-gated enrichment cache: `mol_id -> (mtime, cached)`.
-    /// Skips re-reading state.json + formula TOML for unchanged molecules.
-    enrichment_cache: std::collections::HashMap<String, (SystemTime, CachedEnrichment)>,
+    /// Reuse derived fields while the listing retains the same parsed state.
+    enrichment_cache: std::collections::HashMap<String, CachedEnrichment>,
     /// Incremental journal folds, one per state dir, shared with the
     /// background reload thread: each refresh reads only what `events.jsonl`
     /// gained since the last one (issue #116).
     journal_folds: crate::energy_probe::SharedJournalFolds,
+    listings: SharedListings,
 
     /// Formula TOML cache: `path -> (mtime, parsed)`. Formulas rarely
     /// change mid-session, but when the operator edits one (e.g. bumping a
@@ -1394,6 +1391,7 @@ impl App {
             status_msg: String::new(),
             enrichment_cache: std::collections::HashMap::new(),
             journal_folds: crate::energy_probe::SharedJournalFolds::default(),
+            listings: SharedListings::default(),
             formula_cache: std::collections::HashMap::new(),
             idle_ticks: 0,
             bg_rx,
@@ -1430,6 +1428,7 @@ impl App {
             self.project_id.as_ref(),
             self.all_projects,
             &self.journal_folds,
+            Some(&self.listings),
         )?;
         let rows = snapshot_to_rows(&snapshot);
         let census = worker_census(&snapshot);
@@ -1450,7 +1449,7 @@ impl App {
         }
     }
 
-    /// Apply a reload result: enrich rows (with mtime + formula caches),
+    /// Apply a reload result: enrich rows (with listing + formula caches),
     /// sort, and restore selection. Shared by sync and background paths.
     fn apply_reload(
         &mut self,
@@ -1468,7 +1467,7 @@ impl App {
             .selected()
             .and_then(|i| self.rows.get(i).map(|r| r.mol_id.clone()));
 
-        // Enrich each row with detail fields, using the mtime + formula
+        // Enrich each row with detail fields, using the listing + formula
         // caches to skip re-reading unchanged molecules (Phase 3, items 8/S3).
         self.enrich_rows(&mut rows);
 
@@ -1510,7 +1509,10 @@ impl App {
         self.presence = scanned
             .into_iter()
             .filter(|p| p.heartbeat_at.is_some())
-            .filter(|p| p.age(now).is_some_and(|s| s < 24 * 3600))
+            .filter(|p| {
+                p.age(now)
+                    .is_some_and(|s| s < presence_reader::RETENTION.num_seconds())
+            })
             .collect();
     }
 
@@ -1581,9 +1583,6 @@ impl App {
         });
     }
 
-    /// Enrich rows with detail fields from disk, using mtime-gated caching
-    /// to skip unchanged molecules and a formula cache for TOML reads that
-    /// never change at runtime.
     /// Fold every visible molecule's adapter/model selection out of the
     /// fleet event logs into a `mol_id -> AdapterAttribution` map.
     ///
@@ -1642,6 +1641,12 @@ impl App {
         // zero-I/O core — keeps the fold pure and shared; the reasoning
         // effort is never back-filled from the current config.
         let adapter_map = self.fold_adapter_attributions(rows);
+        self.enrichment_cache
+            .retain(|_, cached| cached.source.strong_count() > 0);
+        let listings = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for row in rows.iter_mut() {
             if let Some(att) = adapter_map.get(&row.mol_id) {
                 row.adapter = att.clone();
@@ -1655,125 +1660,103 @@ impl App {
             let Some(sd) = self.row_state_dirs.get(&row.mol_id) else {
                 continue;
             };
-            let Ok(mid) = cosmon_core::id::MoleculeId::new(row.mol_id.clone()) else {
+            let Some(listing) = listings.get(sd) else {
                 continue;
             };
-            let store = FileStore::new(sd);
-            let mol_dir = store.molecule_dir(&mid);
+            let Some((mol_dir, mol)) = listing.get(&row.mol_id) else {
+                continue;
+            };
             row.whisper_fresh = whisper_fresh_within(
                 &mol_dir.join("whispers.jsonl"),
                 Utc::now(),
                 WHISPER_FRESH_WINDOW,
             );
-            let state_path = mol_dir.join("state.json");
-
-            // Mtime-gated cache: skip re-reading state.json if unchanged.
-            let current_mtime = std::fs::metadata(&state_path)
-                .and_then(|m| m.modified())
-                .ok();
-            // `current_step` is threaded out of both branches (fresh read or
-            // cache) so the stall evaluation below runs on every tick, not
-            // only on cache misses (delib-20260716-a2f1 C2).
-            let mut current_step: Option<usize> = None;
-            if let Some(mtime) = current_mtime {
-                if let Some((cached_mtime, cached)) = self.enrichment_cache.get(&row.mol_id) {
-                    if *cached_mtime == mtime {
-                        apply_cached_enrichment(row, cached);
-                        current_step = Some(cached.current_step);
-                    }
+            let source = std::sync::Arc::downgrade(mol);
+            if let Some(cached) = self
+                .enrichment_cache
+                .get(&row.mol_id)
+                .filter(|cached| cached.source.ptr_eq(&source))
+            {
+                apply_cached_enrichment(row, cached);
+            } else {
+                row.last_progress_at = mol.last_progress_at;
+                row.topic = mol.display_topic().map(ToString::to_string);
+                row.mission_description = mol
+                    .variables
+                    .get("description")
+                    .filter(|description| !description.is_empty())
+                    .cloned();
+                row.formula = mol.formula_id.to_string();
+                row.kind = mol
+                    .kind
+                    .as_ref()
+                    .map(|k| format!("{k:?}").to_lowercase())
+                    .unwrap_or_default();
+                row.blocked_by = mol
+                    .blocked_by()
+                    .into_iter()
+                    .map(|bid| {
+                        let status = listing
+                            .get(bid.as_str())
+                            .map(|(_, m)| format!("{:?}", m.status).to_lowercase())
+                            .unwrap_or_else(|| "?".to_owned());
+                        (bid.to_string(), status)
+                    })
+                    .collect();
+                if row.worker_name.is_none() {
+                    row.worker_name = mol.assigned_worker.as_ref().map(|w| w.as_str().to_owned());
                 }
-            }
-
-            // Cache miss — read from disk and cache the result.
-            if current_step.is_none() {
-                if let Ok(mol) = store.load_molecule(&mid) {
-                    current_step = Some(mol.current_step);
-                    row.last_progress_at = mol.last_progress_at;
-                    row.topic = mol.display_topic().map(ToString::to_string);
-                    row.mission_description = mol
-                        .variables
-                        .get("description")
-                        .filter(|description| !description.is_empty())
-                        .cloned();
-                    row.formula = mol.formula_id.to_string();
-                    row.kind = mol
-                        .kind
-                        .as_ref()
-                        .map(|k| format!("{k:?}").to_lowercase())
-                        .unwrap_or_default();
-                    row.blocked_by = mol
-                        .blocked_by()
-                        .into_iter()
-                        .map(|bid| {
-                            let status = store
-                                .load_molecule(bid)
-                                .map(|m| format!("{:?}", m.status).to_lowercase())
-                                .unwrap_or_else(|_| "?".to_owned());
-                            (bid.to_string(), status)
-                        })
-                        .collect();
-                    if row.worker_name.is_none() {
-                        row.worker_name =
-                            mol.assigned_worker.as_ref().map(|w| w.as_str().to_owned());
+                row.tags = mol.tags.iter().map(ToString::to_string).collect();
+                row.created_at_utc = Some(mol.created_at);
+                row.energy_budget = mol.energy_budget.map(|b| (b.remaining, b.cap));
+                // Read lineage-coverage score from `verify-report.md`
+                // (task-20260412-b606). The file is tiny (a few KB at
+                // most), so a fresh read per reload is cheap and keeps
+                // the TRUST column honest when the operator re-runs
+                // `cs verify` between ticks.
+                row.trust_score = trust::load_report(mol_dir).and_then(|r| r.coverage_pct());
+                // Formula cache: read once, reload on mtime change
+                // (delib-b8c6 P1/C5). The cost of a stat() call per row is
+                // negligible compared to a full TOML parse, and it keeps
+                // `cs peek` honest when a formula is edited live.
+                let formulas_dir = cosmon_filestore::resolve_formulas_dir_from(sd);
+                let fp = formulas_dir.join(format!("{}.formula.toml", mol.formula_id));
+                let fp_mtime = std::fs::metadata(&fp).and_then(|m| m.modified()).ok();
+                let cache_hit = matches!(
+                    (self.formula_cache.get(&fp), fp_mtime),
+                    (Some((cached_mtime, _)), Some(cur)) if *cached_mtime == cur
+                );
+                if cache_hit {
+                    if let Some((_, formula)) = self.formula_cache.get(&fp) {
+                        formula.tier.badge().clone_into(&mut row.tier_badge);
                     }
-                    row.tags = mol.tags.iter().map(ToString::to_string).collect();
-                    row.created_at_utc = Some(mol.created_at);
-                    row.energy_budget = mol.energy_budget.map(|b| (b.remaining, b.cap));
-                    // Read lineage-coverage score from `verify-report.md`
-                    // (task-20260412-b606). The file is tiny (a few KB at
-                    // most), so a fresh read per reload is cheap and keeps
-                    // the TRUST column honest when the operator re-runs
-                    // `cs verify` between ticks.
-                    row.trust_score = trust::load_report(&store.molecule_dir(&mid))
-                        .and_then(|r| r.coverage_pct());
-                    // Formula cache: read once, reload on mtime change
-                    // (delib-b8c6 P1/C5). The cost of a stat() call per row is
-                    // negligible compared to a full TOML parse, and it keeps
-                    // `cs peek` honest when a formula is edited live.
-                    let formulas_dir = cosmon_filestore::resolve_formulas_dir_from(sd);
-                    let fp = formulas_dir.join(format!("{}.formula.toml", mol.formula_id));
-                    let fp_mtime = std::fs::metadata(&fp).and_then(|m| m.modified()).ok();
-                    let cache_hit = matches!(
-                        (self.formula_cache.get(&fp), fp_mtime),
-                        (Some((cached_mtime, _)), Some(cur)) if *cached_mtime == cur
-                    );
-                    if cache_hit {
-                        if let Some((_, formula)) = self.formula_cache.get(&fp) {
-                            formula.tier.badge().clone_into(&mut row.tier_badge);
-                        }
-                    } else if let Ok(toml_text) = std::fs::read_to_string(&fp) {
-                        if let Ok(formula) = cosmon_core::formula::Formula::parse(&toml_text) {
-                            formula.tier.badge().clone_into(&mut row.tier_badge);
-                            if let Some(m) = fp_mtime {
-                                self.formula_cache.insert(fp.clone(), (m, formula));
-                            }
+                } else if let Ok(toml_text) = std::fs::read_to_string(&fp) {
+                    if let Ok(formula) = cosmon_core::formula::Formula::parse(&toml_text) {
+                        formula.tier.badge().clone_into(&mut row.tier_badge);
+                        if let Some(m) = fp_mtime {
+                            self.formula_cache.insert(fp.clone(), (m, formula));
                         }
                     }
-                    // Cache the enrichment for next tick.
-                    if let Some(mtime) = current_mtime {
-                        self.enrichment_cache.insert(
-                            row.mol_id.clone(),
-                            (
-                                mtime,
-                                CachedEnrichment {
-                                    topic: row.topic.clone(),
-                                    mission_description: row.mission_description.clone(),
-                                    formula: row.formula.clone(),
-                                    tier_badge: row.tier_badge.clone(),
-                                    kind: row.kind.clone(),
-                                    blocked_by: row.blocked_by.clone(),
-                                    worker_name: row.worker_name.clone(),
-                                    tags: row.tags.clone(),
-                                    created_at_utc: row.created_at_utc,
-                                    last_progress_at: row.last_progress_at,
-                                    energy_budget: row.energy_budget,
-                                    trust_score: row.trust_score,
-                                    current_step: mol.current_step,
-                                },
-                            ),
-                        );
-                    }
                 }
+                // Cache the enrichment for next tick.
+                self.enrichment_cache.insert(
+                    row.mol_id.clone(),
+                    CachedEnrichment {
+                        source,
+                        topic: row.topic.clone(),
+                        mission_description: row.mission_description.clone(),
+                        formula: row.formula.clone(),
+                        tier_badge: row.tier_badge.clone(),
+                        kind: row.kind.clone(),
+                        blocked_by: row.blocked_by.clone(),
+                        worker_name: row.worker_name.clone(),
+                        tags: row.tags.clone(),
+                        created_at_utc: row.created_at_utc,
+                        last_progress_at: row.last_progress_at,
+                        energy_budget: row.energy_budget,
+                        trust_score: row.trust_score,
+                    },
+                );
             }
 
             // delib-1b02 (M2): promote the heartbeat to `Stalled` when the
@@ -1791,17 +1774,15 @@ impl App {
             // (`last_progress_at`, `current_step`) and `formula_cache` is keyed
             // by path, so this costs no new I/O.
             if row.status == "running" {
-                if let Some(step_idx) = current_step {
-                    let fp = cosmon_filestore::resolve_formulas_dir_from(sd)
-                        .join(format!("{}.formula.toml", row.formula));
-                    if let Some((_, formula)) = self.formula_cache.get(&fp) {
-                        let budget = formula
-                            .steps
-                            .get(step_idx)
-                            .map(cosmon_core::formula::Step::stall_timeout_minutes);
-                        if is_stalled_by_progress(row.last_progress_at, budget, Utc::now()) {
-                            row.heartbeat = HeartbeatTier::Stalled;
-                        }
+                let fp = cosmon_filestore::resolve_formulas_dir_from(sd)
+                    .join(format!("{}.formula.toml", row.formula));
+                if let Some((_, formula)) = self.formula_cache.get(&fp) {
+                    let budget = formula
+                        .steps
+                        .get(mol.current_step)
+                        .map(cosmon_core::formula::Step::stall_timeout_minutes);
+                    if is_stalled_by_progress(row.last_progress_at, budget, Utc::now()) {
+                        row.heartbeat = HeartbeatTier::Stalled;
                     }
                 }
             }
@@ -1822,6 +1803,7 @@ impl App {
         let all_projects = self.all_projects;
         let tx = self.bg_tx.clone();
         let folds = self.journal_folds.clone();
+        let listings = self.listings.clone();
         std::thread::spawn(move || {
             if let Ok((snapshot, state_dirs)) = build_snapshot_with_folds(
                 &state_dir,
@@ -1829,6 +1811,7 @@ impl App {
                 project_id.as_ref(),
                 all_projects,
                 &folds,
+                Some(&listings),
             ) {
                 let rows = snapshot_to_rows(&snapshot);
                 let census = worker_census(&snapshot);
@@ -5067,7 +5050,32 @@ pub(crate) fn build_snapshot(
         project_id,
         all,
         &crate::energy_probe::SharedJournalFolds::default(),
+        None,
     )
+}
+
+type SharedListings = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, cosmon_filestore::MoleculeCache>,
+    >,
+>;
+
+fn snapshot_molecules(
+    store: &FileStore,
+    filter: &cosmon_state::MoleculeFilter,
+    listings: Option<&SharedListings>,
+) -> anyhow::Result<Vec<cosmon_state::MoleculeData>> {
+    let Some(listings) = listings else {
+        return Ok(store.list_molecules(filter)?);
+    };
+    let mut guard = listings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(guard
+        .entry(store.state_root().to_owned())
+        .or_default()
+        .refresh(store, filter)?
+        .molecules)
 }
 
 /// [`build_snapshot`] reading adapter routing from `folds`, which the TUI
@@ -5080,6 +5088,7 @@ pub(crate) fn build_snapshot_with_folds(
     project_id: Option<&cosmon_core::id::ProjectId>,
     all: bool,
     folds: &crate::energy_probe::SharedJournalFolds,
+    listings: Option<&SharedListings>,
 ) -> anyhow::Result<(
     FleetSnapshot,
     std::collections::HashMap<String, std::path::PathBuf>,
@@ -5156,7 +5165,8 @@ pub(crate) fn build_snapshot_with_folds(
             let Ok(fleet) = store.load_fleet() else {
                 continue;
             };
-            let Ok(molecules) = store.list_molecules(&cosmon_state::MoleculeFilter::default())
+            let Ok(molecules) =
+                snapshot_molecules(&store, &cosmon_state::MoleculeFilter::default(), listings)
             else {
                 continue;
             };
@@ -5195,7 +5205,7 @@ pub(crate) fn build_snapshot_with_folds(
             project: project_id.cloned(),
             ..cosmon_state::MoleculeFilter::default()
         };
-        let molecules = store.list_molecules(&filter)?;
+        let molecules = snapshot_molecules(&store, &filter, listings)?;
         for m in &molecules {
             state_dirs.insert(m.id.to_string(), state_dir.to_path_buf());
         }
@@ -5559,6 +5569,7 @@ impl App {
             status_msg: String::new(),
             enrichment_cache: std::collections::HashMap::new(),
             journal_folds: crate::energy_probe::SharedJournalFolds::default(),
+            listings: SharedListings::default(),
             formula_cache: std::collections::HashMap::new(),
             idle_ticks: 0,
             bg_rx,
@@ -6865,6 +6876,13 @@ mod tests {
         state_dirs.insert(mol_id.to_owned(), state_dir.clone());
         let mut app = App::for_test(Vec::new(), state_dirs);
 
+        super::snapshot_molecules(
+            &FileStore::new(&state_dir),
+            &Default::default(),
+            Some(&app.listings),
+        )
+        .unwrap();
+
         // The tmux-derived heartbeat every tick starts from — `snapshot_to_rows`
         // rebuilds it fresh from the session, and it reads `Active` because
         // attaching to the pane bumps it. This is precisely the lie the stall
@@ -7244,7 +7262,7 @@ mod tests {
             last_progress_at: None,
             energy_budget: Some((42, 100)),
             trust_score: Some(87),
-            current_step: 1,
+            source: std::sync::Weak::new(),
         };
         super::apply_cached_enrichment(&mut row, &cached);
         assert_eq!(row.topic, Some("test topic".into()));
@@ -8263,6 +8281,92 @@ mod tests {
         assert_eq!(att.compact_cell(), "claude/claude-opus-4-8 [cli] ?");
         // Honest silence: the disk record carried no effort, so none surfaces.
         assert_eq!(att.reasoning_effort, None);
+    }
+
+    #[test]
+    fn listing_cache_idle_reload_keeps_rows_without_state_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::for_test(Vec::new(), Default::default());
+        app.state_dir = root.path().join(".cosmon/state");
+        std::fs::create_dir_all(&app.state_dir).unwrap();
+        app.socket = format!(
+            "peek-test-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        );
+        let id = cosmon_core::id::MoleculeId::new("task-20261226-abcd").unwrap();
+        crate::energy_probe::test_support::seed_running_molecule(&app.state_dir, &id);
+        app.reload().unwrap();
+        let first = app.rows.clone();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].mol_id, id.as_str());
+        assert_eq!(app.listings.lock().unwrap()[&app.state_dir].reads(), 1);
+        app.reload().unwrap();
+        assert_eq!(app.listings.lock().unwrap()[&app.state_dir].reads(), 0);
+        assert_eq!(first, app.rows);
+    }
+
+    /// An `App` on an empty private store, with a socket no real tmux uses.
+    fn isolated_app(root: &std::path::Path) -> App {
+        let mut app = App::for_test(Vec::new(), Default::default());
+        app.state_dir = root.join(".cosmon/state");
+        std::fs::create_dir_all(&app.state_dir).unwrap();
+        app.socket = format!("peek-test-{}", root.file_name().unwrap().to_string_lossy());
+        app
+    }
+
+    /// Guards against derived row fields reused after their record changed.
+    #[test]
+    fn listing_cache_reload_shows_a_changed_molecule() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(root.path());
+        let id = cosmon_core::id::MoleculeId::new("task-20261226-abcd").unwrap();
+        let store = crate::energy_probe::test_support::seed_running_molecule(&app.state_dir, &id);
+        app.reload().unwrap();
+        assert_eq!(app.rows[0].topic, None);
+        // Hold the old record, or dropping it would purge the row's cache
+        // entry before the identity check could reject it.
+        let _held = std::sync::Arc::clone(
+            app.listings.lock().unwrap()[&app.state_dir]
+                .get(id.as_str())
+                .unwrap()
+                .1,
+        );
+        let mut data = store.load_molecule(&id).unwrap();
+        data.variables.insert("topic".into(), "renamed".into());
+        store.save_molecule(&id, &data).unwrap();
+        app.reload().unwrap();
+        assert_eq!(app.rows[0].topic.as_deref(), Some("renamed"));
+        assert_eq!(app.listings.lock().unwrap()[&app.state_dir].reads(), 1);
+    }
+
+    /// Guards against a blocker shown as `?` because the project filter hid it.
+    #[test]
+    fn listing_cache_names_the_status_of_a_blocker_outside_the_project() {
+        use crate::energy_probe::test_support::seed_running_molecule;
+        let root = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(root.path());
+        let ours = cosmon_core::id::ProjectId::new("alpha-0001").unwrap();
+        let id = cosmon_core::id::MoleculeId::new("task-20261226-abcd").unwrap();
+        let blocker = cosmon_core::id::MoleculeId::new("task-20261226-ef01").unwrap();
+        let store = seed_running_molecule(&app.state_dir, &id);
+        let mut data = store.load_molecule(&id).unwrap();
+        data.project_id = Some(ours.clone());
+        data.typed_links
+            .push(cosmon_core::interaction::MoleculeLink::BlockedBy {
+                source: blocker.clone(),
+            });
+        store.save_molecule(&id, &data).unwrap();
+        seed_running_molecule(&app.state_dir, &blocker);
+        let mut other = store.load_molecule(&blocker).unwrap();
+        other.project_id = Some(cosmon_core::id::ProjectId::new("beta-0002").unwrap());
+        other.status = cosmon_core::molecule::MoleculeStatus::Completed;
+        store.save_molecule(&blocker, &other).unwrap();
+        app.project_id = Some(ours);
+        app.reload().unwrap();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].mol_id, id.as_str());
+        let expected = vec![(blocker.to_string(), "completed".to_owned())];
+        assert_eq!(app.rows[0].blocked_by, expected);
     }
 
     /// Issue #116: a peek refresh reads only what the journal **gained**.

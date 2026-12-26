@@ -58,15 +58,27 @@ impl PresenceEntry {
     }
 }
 
-/// Scan the presence directory and return every parseable entry.
+/// Presence writers stamp the heartbeat at write time. Use the same
+/// horizon for the cheap file check and the authoritative heartbeat check.
+pub(super) const RETENTION: Duration = Duration::hours(24);
+
+/// Scan recent presence files and return every parseable entry.
 ///
 /// Returns an empty vector if the directory does not exist. Never errors:
 /// presence is advisory and must not block the TUI.
 pub(crate) fn scan(state_dir: &Path) -> Vec<PresenceEntry> {
+    scan_with(state_dir, parse_file)
+}
+
+fn scan_with(
+    state_dir: &Path,
+    mut parse: impl FnMut(&Path) -> Option<PresenceEntry>,
+) -> Vec<PresenceEntry> {
     let dir = state_dir.join("presence");
     let Ok(read) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let cutoff = std::time::SystemTime::from(Utc::now() - RETENTION);
     let mut out = Vec::new();
     for entry in read.flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -76,7 +88,14 @@ pub(crate) fn scan(state_dir: &Path) -> Vec<PresenceEntry> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        if let Some(p) = parse_file(&path) {
+        if entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|mtime| mtime < cutoff)
+        {
+            continue;
+        }
+        if let Some(p) = parse(&path) {
             out.push(p);
         }
     }
@@ -146,6 +165,45 @@ fn parse_file(path: &Path) -> Option<PresenceEntry> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn listing_cache_presence_skips_old_files_before_parsing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("presence");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        for (name, heartbeat) in [
+            ("old", now),
+            ("live", now),
+            ("expired", now - Duration::hours(25)),
+        ] {
+            let path = dir.join(format!("{name}.json"));
+            std::fs::write(
+                &path,
+                serde_json::json!({"heartbeat_at": heartbeat}).to_string(),
+            )
+            .unwrap();
+            if name == "old" {
+                std::fs::File::open(path)
+                    .unwrap()
+                    .set_modified((now - Duration::hours(25)).into())
+                    .unwrap();
+            }
+        }
+        let mut opened = Vec::new();
+        let entries = scan_with(tmp.path(), |path| {
+            opened.push(path.to_owned());
+            parse_file(path)
+        });
+        opened.sort();
+        assert_eq!(opened, [dir.join("expired.json"), dir.join("live.json")]);
+        let mut app = super::super::App::for_test(Vec::new(), Default::default());
+        app.state_dir = tmp.path().to_owned();
+        app.refresh_presence();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(app.presence.len(), 1);
+        assert_eq!(app.presence[0].sid, "live");
+    }
 
     #[test]
     fn scan_returns_empty_when_dir_missing() {
