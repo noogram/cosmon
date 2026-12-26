@@ -35,7 +35,7 @@ use cosmon_core::collaboration::{
 };
 use rand::RngCore;
 
-use crate::work_message::{private_dir, private_options, reject_symlink, write_atomic};
+use crate::work_message::{private_dir, private_options, reject_symlink, write_atomic, WriteMode};
 
 /// Upper bound on stored bindings; a larger directory is treated as corrupt
 /// rather than read without limit.
@@ -189,7 +189,7 @@ impl CollaborationBindingStore {
         bytes.push(b'\n');
         let path = bindings_dir(&self.state_root).join(format!("{}.json", binding.id));
         reject_symlink(&path)?;
-        write_atomic(&path, &bytes)?;
+        write_atomic(&path, &bytes, WriteMode::Private)?;
         Ok(())
     }
 
@@ -444,7 +444,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let path = bindings_dir(dir.path()).join(format!("{}.json", binding.id));
+            let directory = bindings_dir(dir.path());
+            let mode = fs::metadata(&directory).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let path = directory.join(format!("{}.json", binding.id));
             let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
