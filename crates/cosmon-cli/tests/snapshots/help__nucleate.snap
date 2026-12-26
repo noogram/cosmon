@@ -86,7 +86,7 @@ Options:
           The file contents are passed verbatim, including trailing newlines. Explicit `--var` bindings override a same-named `--var-file` binding.
 
       --formulas-dir <DIR>
-          Path to the formulas directory (default: ./formulas)
+          Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set, use `formulas/` beside the explicit state directory when `config.toml` is present there. Otherwise search ancestors, then the global registry
 
       --role <ROLE>
           Agent role for the worker that will tackle this molecule.
@@ -94,7 +94,7 @@ Options:
           Valid roles: orchestration, research, implementation, infrastructure, advisory, validation. When set, `cs tackle` uses this role instead of the default `implementation`.
 
       --store-dir <DIR>
-          Path to the state store root (default: .cosmon)
+          State directory. Overrides `--config`
 
       --tag <TAG>
           Typed label to attach to the new molecule (repeatable).

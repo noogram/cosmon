@@ -124,7 +124,7 @@ fn run_with_seats(ctx: &Context, args: &Args) -> anyhow::Result<()> {
 
     let named = MoleculeId::new(&args.molecule)?;
     let roster = resolve_roster(ctx, &named)?;
-    let ops_dir = cosmon_filestore::resolve_state_dir(args.ops_dir.as_deref());
+    let ops_dir = ctx.select(args.ops_dir.as_deref(), None).state;
     let store = ctx.store_at(&ops_dir);
     let owner_state = store.load_molecule(&roster.owner)?;
     let inherited = match (
@@ -210,7 +210,7 @@ fn collapse_molecule(
         .reason_kind
         .as_deref()
         .map(|s| CollapseReason::from(s.to_owned()));
-    let ops_dir = cosmon_filestore::resolve_state_dir(args.ops_dir.as_deref());
+    let ops_dir = ctx.select(args.ops_dir.as_deref(), None).state;
     let store = ctx.store_at(&ops_dir);
     let condition = args.condition.parse()?;
 

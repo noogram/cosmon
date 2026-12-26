@@ -75,7 +75,7 @@ pub struct Args {
 /// Execute the `complete` command.
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     let ids = collect_ids(args)?;
-    let ops_dir = cosmon_filestore::resolve_state_dir(args.ops_dir.as_deref());
+    let ops_dir = ctx.select(args.ops_dir.as_deref(), None).state;
     let store = FileStore::new(&ops_dir);
 
     if args.override_mindguard_down && args.justification.is_none() {

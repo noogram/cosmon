@@ -125,7 +125,7 @@ struct Summary {
 /// cannot be read; a missing log is treated as "no events yet".
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     let cutoff = parse_since(&args.since)?;
-    let path = resolve_events_path(args.ops_dir.as_ref());
+    let path = resolve_events_path(ctx, args.ops_dir.as_deref());
 
     let envelopes = if path.exists() {
         event_log::read_all(&path)?
@@ -152,9 +152,9 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve `events.jsonl` from `--ops-dir` or walk-up discovery.
-fn resolve_events_path(ops_dir: Option<&PathBuf>) -> PathBuf {
-    let state_dir = cosmon_filestore::resolve_state_dir(ops_dir.map(PathBuf::as_path));
+/// Resolve `events.jsonl` from `--ops-dir` or the global state selection.
+fn resolve_events_path(ctx: &Context, ops_dir: Option<&std::path::Path>) -> PathBuf {
+    let state_dir = ctx.select(ops_dir, None).state;
     state_dir.join("events.jsonl")
 }
 

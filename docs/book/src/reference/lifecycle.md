@@ -58,8 +58,8 @@ SEE ALSO: cs inbox (where sparks land), cs tackle (promote to work),
 * `--formula <FORMULA>` — Override the formula name (defaults to `spark`). Exists for tests and for exotic deployments that vendor their own capture formula; normal callers leave this unset
 
   Default value: `spark`
-* `--formulas-dir <DIR>` — Path to the formulas directory (defaults to walk-up discovery)
-* `--store-dir <DIR>` — Path to the state store root (defaults to walk-up discovery)
+* `--formulas-dir <DIR>` — Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set, use `formulas/` beside the explicit state directory when `config.toml` is present there. Otherwise search ancestors, then the global registry
+* `--store-dir <DIR>` — State directory. Overrides `--config`
 
 
 
@@ -86,7 +86,7 @@ SEE ALSO: cs spark (canonical), cs nucleate spark (formula form).
 
 * `--galaxy <NAME>` — Galaxy name to drop into. Resolved via `~/.config/cosmon/galaxies.toml` ([`TomlGalaxyIndex`]).
 
-   When set, the resolved `Galaxy.path` becomes the store root (`<path>/.cosmon/state/`) for this nucleation. Without it, cosmon's usual walk-up discovery picks the galaxy from the current working directory.
+   When set, the resolved `Galaxy.path` becomes the store root (`<path>/.cosmon/state/`) for this nucleation. This overrides `--config` unless `--store-dir` is set.
 * `--kind <KIND>` — Molecule kind override. Defaults to `idea` — same as `cs spark`.
 
    The briefing names `spark | idea | task` as common choices; any valid [`cosmon_core::kind::MoleculeKind`] token is accepted (validated in `nucleate`).
@@ -103,8 +103,8 @@ SEE ALSO: cs spark (canonical), cs nucleate spark (formula form).
 * `--formula <FORMULA>` — Override the formula name (defaults to `spark`). Exists for tests and exotic deployments; normal callers leave this unset
 
   Default value: `spark`
-* `--formulas-dir <DIR>` — Path to the formulas directory (default: walk-up discovery)
-* `--store-dir <DIR>` — Path to the state store root (default: walk-up discovery, or the galaxy-registry lookup when `--galaxy` is set)
+* `--formulas-dir <DIR>` — Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set, use `formulas/` beside the explicit state directory when `config.toml` is present there. Otherwise search ancestors, then the global registry
+* `--store-dir <DIR>` — State directory. Overrides `--galaxy` and `--config`
 
 
 
@@ -248,11 +248,11 @@ SEE ALSO: cs tackle (launch a worker on the molecule you just nucleated).
 * `--var-file <KEY=PATH>` — Read a variable value from a UTF-8 file (repeatable: --var-file key=path).
 
    The file contents are passed verbatim, including trailing newlines. Explicit `--var` bindings override a same-named `--var-file` binding.
-* `--formulas-dir <DIR>` — Path to the formulas directory (default: ./formulas)
+* `--formulas-dir <DIR>` — Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set, use `formulas/` beside the explicit state directory when `config.toml` is present there. Otherwise search ancestors, then the global registry
 * `--role <ROLE>` — Agent role for the worker that will tackle this molecule.
 
    Valid roles: orchestration, research, implementation, infrastructure, advisory, validation. When set, `cs tackle` uses this role instead of the default `implementation`.
-* `--store-dir <DIR>` — Path to the state store root (default: .cosmon)
+* `--store-dir <DIR>` — State directory. Overrides `--config`
 * `--tag <TAG>` — Typed label to attach to the new molecule (repeatable).
 
    Format: `key` or `key:value`. Keys are kebab-case; values exclude whitespace and `:`. Duplicate tags are deduplicated.

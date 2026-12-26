@@ -26,6 +26,7 @@ this stage.
 - fix: The provenance gate (`scripts/check-provenance.sh`) looks a merge up in `docs/provenance-waivers.tsv` before reading its subject, and accepts a waived merge inside the pull request that carries it; five merges already on main get a line.
 
 - fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
+- fix: Lifecycle commands, spark, drop and event readers now honor the state directory selected by `--config`. New molecules use the selected galaxy’s formulas and briefing gates unless overridden.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 - chore: Extend the RUSTSEC-2026-0543 (chrono, unmaintained) exception in `deny.toml` to 2027-03-31; no patched version exists.
 

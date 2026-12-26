@@ -51,10 +51,10 @@ Options:
           [default: spark]
 
       --formulas-dir <DIR>
-          Path to the formulas directory (defaults to walk-up discovery)
+          Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set, use `formulas/` beside the explicit state directory when `config.toml` is present there. Otherwise search ancestors, then the global registry
 
       --store-dir <DIR>
-          Path to the state store root (defaults to walk-up discovery)
+          State directory. Overrides `--config`
 
   -h, --help
           Print help (see a summary with '-h')

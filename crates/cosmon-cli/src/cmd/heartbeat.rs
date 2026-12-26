@@ -52,7 +52,8 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         ),
     };
 
-    let events_path = super::default_state_dir().join("events.jsonl");
+    let state = ctx.select(None, None).state;
+    let events_path = state.join("events.jsonl");
     let seq = cosmon_state::event_log::emit_one(
         &events_path,
         EventV2::WorkerHeartbeat {
@@ -67,7 +68,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     if let Some(raw) = args.molecule.as_deref() {
         let mol_id = MoleculeId::new(raw)
             .map_err(|e| anyhow::anyhow!("invalid molecule id '{raw}': {e}"))?;
-        let store = FileStore::new(super::default_state_dir());
+        let store = FileStore::new(state);
         {
             // ADR-131 Decision 2: RAII guard replaces the lock-bounding closure.
             let _g = store.lock_fleet()?;

@@ -60,10 +60,7 @@ pub(crate) fn enumerate_galaxies(
     cluster_root: Option<&Path>,
 ) -> Vec<GalaxySource> {
     if !all_galaxies {
-        let state_dir = ctx
-            .config
-            .clone()
-            .unwrap_or_else(|| cosmon_filestore::resolve_state_dir(None));
+        let state_dir = ctx.state_dir();
         return vec![GalaxySource {
             label: galaxy_label_for(&state_dir.join("events.jsonl")),
             state_dir,
