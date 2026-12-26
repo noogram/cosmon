@@ -35,7 +35,7 @@ use cosmon_core::collaboration::{
 };
 use rand::RngCore;
 
-use crate::work_message::{private_dir, private_options, reject_symlink, write_atomic};
+use crate::work_message::{private_dir, private_options, reject_symlink, write_atomic, WriteMode};
 
 /// Upper bound on stored bindings; a larger directory is treated as corrupt
 /// rather than read without limit.
@@ -189,7 +189,7 @@ impl CollaborationBindingStore {
         bytes.push(b'\n');
         let path = bindings_dir(&self.state_root).join(format!("{}.json", binding.id));
         reject_symlink(&path)?;
-        write_atomic(&path, &bytes)?;
+        write_atomic(&path, &bytes, WriteMode::Private)?;
         Ok(())
     }
 

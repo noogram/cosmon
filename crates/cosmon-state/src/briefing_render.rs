@@ -9,6 +9,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::work_message::{write_atomic, WriteMode};
+
 const RENDER_DIGEST: &str = "briefing.md.rendered-blake3";
 
 /// Remember the bytes cosmon rendered, after all generated additions landed.
@@ -20,9 +22,10 @@ pub fn record_rendered_briefing(mol_dir: &Path) -> io::Result<()> {
     let bytes = fs::read(mol_dir.join("briefing.md"))?;
     // Atomic replacement also supports a read-only previous digest: the
     // directory owns replacement, rather than the old file's write bit.
-    crate::work_message::write_atomic(
+    write_atomic(
         &mol_dir.join(RENDER_DIGEST),
         cosmon_hash::Hash::of_bytes(&bytes).to_hex().as_bytes(),
+        WriteMode::Inherit,
     )
 }
 
@@ -107,5 +110,5 @@ fn matches_render(mol_dir: &Path, bytes: &[u8]) -> io::Result<bool> {
 ///
 /// Returns an I/O error if the replacement cannot be written and installed.
 pub fn write_generated_briefing(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    crate::work_message::write_atomic(path, contents.as_ref())
+    write_atomic(path, contents.as_ref(), WriteMode::Inherit)
 }

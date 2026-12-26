@@ -28,7 +28,7 @@ from test_harvest_profiles import (
     _git, _merged_branch_witness, _refusal, external_signer,
     harvest_scope_issued, admin_token_file,
 )
-from test_harvest_matrix import _ok, _host, _snapshot
+from test_harvest_matrix import _ok, _host, _snapshot, _write_project_config
 
 #: Frozen W1 identities (crates/cosmon-harvest/tests/grant_identity.rs): the
 #: molecule-scope permit, and the v1 unsigned-variant alias derived from it for
@@ -113,7 +113,7 @@ def _crash_at(stack, cfg, cli, molecule, config_toml, name):
     config = cfg.galaxy / ".cosmon/config.toml"
     original = config.read_bytes()
     _hold_script(cfg, name)
-    config.write_bytes(original + config_toml.encode())
+    _write_project_config(stack, original + config_toml.encode())
     _host(stack, "trust")
     before = _snapshot(cfg)
     base_before = _git(cfg.galaxy, "rev-parse", cfg.base_branch)
@@ -195,7 +195,7 @@ class TestCrashRecovery:
         try:
             self._retry(cfg, cli, molecule, crash, "gate", ["prepared"], admitted=False)
         finally:
-            (cfg.galaxy / ".cosmon/config.toml").write_bytes(crash["original_config"])
+            _write_project_config(stack, crash["original_config"])
 
     def test_crash_after_integrated_checkpoint_before_finalized(
         self, authority, worked, molecule, stack, cfg,
@@ -214,7 +214,7 @@ class TestCrashRecovery:
         try:
             self._retry(cfg, cli, second, crash, "post", ["prepared", "integrated"], admitted=True)
         finally:
-            (cfg.galaxy / ".cosmon/config.toml").write_bytes(crash["original_config"])
+            _write_project_config(stack, crash["original_config"])
 
 
 def _binding(cfg) -> Path:

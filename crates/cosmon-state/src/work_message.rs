@@ -147,7 +147,11 @@ impl FileWorkMessageStore {
                 .join("scopes")
                 .join(format!("{revision}.json"));
             write_create_only(&path, &bytes)?;
-            write_atomic(&self.work_dir().join("scope.json"), &bytes)?;
+            write_atomic(
+                &self.work_dir().join("scope.json"),
+                &bytes,
+                WriteMode::Private,
+            )?;
             Ok(revision)
         })();
         let unlock = fs2::FileExt::unlock(&lock);
@@ -521,21 +525,37 @@ fn write_create_only(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     result
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Keep private records isolated without changing access to shared molecules.
+pub(crate) enum WriteMode {
+    /// Restrict both the record and its containing directory to the owner.
+    Private,
+    /// Preserve directory permissions and let the umask govern file creation.
+    Inherit,
+}
+
+/// Replace a record durably without modifying any hard links to its old inode.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: WriteMode) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("path has no parent"))?;
-    private_dir(parent)?;
+    let mut options = match mode {
+        WriteMode::Private => {
+            private_dir(parent)?;
+            private_options()
+        }
+        WriteMode::Inherit => {
+            fs::create_dir_all(parent)?;
+            reject_symlink(parent)?;
+            OpenOptions::new()
+        }
+    };
     let pending = parent.join(format!(
         ".pending-{}-{}",
         std::process::id(),
         rand::random::<u64>()
     ));
     let result = (|| {
-        let mut file = private_options()
-            .write(true)
-            .create_new(true)
-            .open(&pending)?;
+        let mut file = options.write(true).create_new(true).open(&pending)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&pending, path)?;
