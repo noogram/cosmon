@@ -34,11 +34,16 @@
 //!
 //! The renderer is display only. Nothing reads the pane to learn usage or
 //! status; those come from the receipt.
+//!
+//! On SIGHUP or SIGTERM the CLI requests a stop. The driver sends SIGTERM
+//! to its direct child, escalates to SIGKILL after five seconds and reaps it.
+//! SIGKILL of the driver cannot be handled and may leave the child alive.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -418,6 +423,23 @@ pub fn run(
     output: impl Write + Send + 'static,
     echo: Option<Box<dyn Write + Send>>,
 ) -> Result<i32, AgyPaneError> {
+    run_with_stop(config, input, output, echo, &AtomicBool::new(false))
+}
+
+/// Like [`run`], with a one-way stop flag so the CLI can request shutdown
+/// while the terminal or a child pipe is blocked.
+///
+/// # Errors
+///
+/// As for [`run`]. During shutdown a failed status write leaves the child's
+/// exit code intact.
+pub fn run_with_stop(
+    config: &AgyPaneConfig,
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    echo: Option<Box<dyn Write + Send>>,
+    stop: &AtomicBool,
+) -> Result<i32, AgyPaneError> {
     let exit_file = config.molecule_dir.join(EXIT_CODE_FILE);
     match std::fs::remove_file(&exit_file) {
         Ok(()) => {}
@@ -463,28 +485,84 @@ pub fn run(
 
     if let Some(mut stdin) = child.stdin.take() {
         let first = user_message_line(&config.prompt);
-        let sent = first.is_none_or(|line| stdin.write_all(line.as_bytes()).is_ok());
-        if sent {
-            std::thread::spawn(move || {
-                // `ChildStdin` is unbuffered: a written message is already agy's.
+        std::thread::spawn(move || {
+            // Even the brief can fill the pipe before agy reads a byte.
+            if first.is_none_or(|line| stdin.write_all(line.as_bytes()).is_ok()) {
                 feed_messages(input, echo, |message| {
                     user_message_line(&message)
                         .is_none_or(|line| stdin.write_all(line.as_bytes()).is_ok())
                 });
-            });
-        }
+            }
+        });
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| AgyPaneError::Wait(e.to_string()))?;
-    for reader in readers {
-        let _ = reader.join();
-    }
+    let status =
+        wait_for_child(child, &readers, stop).map_err(|e| AgyPaneError::Wait(e.to_string()))?;
     let code = exit_status_code(status);
-    std::fs::write(&exit_file, format!("{code}\n"))
-        .map_err(|e| AgyPaneError::MoleculeDir(e.to_string()))?;
+    if let Err(e) = std::fs::write(&exit_file, format!("{code}\n")) {
+        if !stop.load(Ordering::Relaxed) {
+            return Err(AgyPaneError::MoleculeDir(e.to_string()));
+        }
+    }
     Ok(code)
+}
+
+/// Check for shutdown even when no child or terminal activity wakes the driver.
+pub(crate) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// One owner checks, signals and reaps the child. A child that exits between
+/// try_wait and kill still owns its PID until this thread reaps it.
+pub(crate) fn wait_for_child(
+    mut child: std::process::Child,
+    readers: &[std::thread::JoinHandle<()>],
+    stop: &AtomicBool,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::time::{Duration, Instant};
+
+    let mut kill_at = None;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if stop.load(Ordering::Relaxed) {
+            let deadline = *kill_at.get_or_insert_with(|| {
+                #[cfg(unix)]
+                {
+                    use nix::sys::signal::{kill, Signal};
+                    use nix::unistd::Pid;
+                    if let Ok(pid) = i32::try_from(child.id()) {
+                        let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+                    }
+                    Instant::now() + crate::worker_supervisor::STOP_GRACE
+                }
+                #[cfg(not(unix))]
+                Instant::now()
+            });
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                child.kill()?;
+                break child.wait()?;
+            }
+            std::thread::sleep(POLL_INTERVAL.min(remaining));
+        } else {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    };
+
+    // Preserve complete receipts on normal exits. Keep checking for a stop
+    // even after reaping: a descendant can still hold either pipe open.
+    let mut drain_until = None;
+    while readers.iter().any(|reader| !reader.is_finished()) {
+        if stop.load(Ordering::Relaxed) {
+            let deadline =
+                drain_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+            if Instant::now() >= *deadline {
+                break;
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Ok(status)
 }
 
 struct Sink {

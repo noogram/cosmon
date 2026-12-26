@@ -22,17 +22,23 @@
 //! The terminal handling (line editing with no length limit, bracketed paste)
 //! is the agy driver's, shared through `agy_pane::feed_messages`.
 //! The renderer is display only: usage and status are read from the receipt.
+//!
+//! On SIGHUP or SIGTERM the CLI requests a stop. The driver sends SIGTERM
+//! to its direct child, escalates to SIGKILL after five seconds and reaps it.
+//! Between turns dsh keeps the last status and starts no more runs.
+//! SIGKILL of the driver cannot be handled and may leave the child alive.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::agy_pane::{excerpt, exit_status_code, feed_messages};
+use crate::agy_pane::{excerpt, exit_status_code, feed_messages, wait_for_child, POLL_INTERVAL};
 
 /// File name of the append-only receipt of dsh's `--json` run events in the
 /// molecule directory. Shared with the usage reader.
@@ -263,8 +269,9 @@ fn forward(stream: Box<dyn Read + Send>, sink: &Mutex<Sink>) {
 /// Run one dsh process for `task` and return its exit status.
 fn run_turn(
     config: &DshPaneConfig,
-    task: &str,
+    task: String,
     sink: &Arc<Mutex<Sink>>,
+    stop: &AtomicBool,
 ) -> Result<i32, DshPaneError> {
     let session = sink.lock().ok().and_then(|s| s.session.clone());
     let mut child = Command::new(&config.program)
@@ -292,18 +299,14 @@ fn run_turn(
         std::thread::spawn(move || forward(stream, &sink))
     })
     .collect();
-    // Written once the readers run, so a dsh that reports before reading its
-    // task cannot fill a pipe and stall the write. Dropping stdin closes it:
-    // dsh reads the task to end of file.
+    // A blocked task write must not prevent the waiting thread from stopping dsh.
     if let Some(mut stdin) = stdin {
-        let _ = stdin.write_all(task.as_bytes());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(task.as_bytes());
+        });
     }
-    let status = child
-        .wait()
-        .map_err(|e| DshPaneError::Wait(e.to_string()))?;
-    for reader in readers {
-        let _ = reader.join();
-    }
+    let status =
+        wait_for_child(child, &readers, stop).map_err(|e| DshPaneError::Wait(e.to_string()))?;
     Ok(exit_status_code(status))
 }
 
@@ -325,6 +328,23 @@ pub fn run(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     echo: Option<Box<dyn Write + Send>>,
+) -> Result<i32, DshPaneError> {
+    run_with_stop(config, input, output, echo, &AtomicBool::new(false))
+}
+
+/// Like [`run`], with a one-way stop flag so the CLI can request shutdown
+/// while the terminal or a child pipe is blocked.
+///
+/// # Errors
+///
+/// As for [`run`]. During shutdown a failed status write leaves the child's
+/// exit code intact.
+pub fn run_with_stop(
+    config: &DshPaneConfig,
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    echo: Option<Box<dyn Write + Send>>,
+    stop: &AtomicBool,
 ) -> Result<i32, DshPaneError> {
     let exit_file = config.molecule_dir.join(EXIT_CODE_FILE);
     match std::fs::remove_file(&exit_file) {
@@ -349,14 +369,28 @@ pub fn run(
 
     let mut next = Some(config.prompt.clone()).filter(|p| !p.trim().is_empty());
     let mut code = 0;
-    while let Some(task) = next.take().or_else(|| messages.recv().ok()) {
-        code = run_turn(config, &task, &sink)?;
+    while !stop.load(Ordering::Relaxed) {
+        let task = match next.take() {
+            Some(brief) => brief,
+            None => match messages.recv_timeout(POLL_INTERVAL) {
+                Ok(message) => message,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        code = run_turn(config, task, &sink, stop)?;
         if code != 0 {
             break;
         }
     }
-    std::fs::write(&exit_file, format!("{code}\n"))
-        .map_err(|e| DshPaneError::MoleculeDir(e.to_string()))?;
+    if let Err(e) = std::fs::write(&exit_file, format!("{code}\n")) {
+        if !stop.load(Ordering::Relaxed) {
+            return Err(DshPaneError::MoleculeDir(e.to_string()));
+        }
+    }
     Ok(code)
 }
 
