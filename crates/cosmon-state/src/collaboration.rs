@@ -444,7 +444,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let path = bindings_dir(dir.path()).join(format!("{}.json", binding.id));
+            let directory = bindings_dir(dir.path());
+            let mode = fs::metadata(&directory).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let path = directory.join(format!("{}.json", binding.id));
             let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
