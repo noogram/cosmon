@@ -23,6 +23,7 @@ this stage.
 - fix: Since 0.10.0, rendering a briefing could prevent a second user of the state directory from reading the entire molecule, including `events.jsonl`. Rendering now respects the process umask for the briefing and its digest. Existing directories keep their mode. To restore access, run `chmod 755` on the affected molecule directory.
 
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
+- fix: Interactive `cs peek` reuses unchanged molecule state across refreshes and skips presence files older than 24 hours. An idle dashboard over 2,000 finished molecules now uses 0.55 s of processor time in 25 s, down from 2.55 s.
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 - fix: a dispatch no longer replaces an unreadable worker registry with an empty one. `cs tackle` now refuses and names the damaged file; workers already running stay listed.
 - fix: The provenance gate (`scripts/check-provenance.sh`) looks a merge up in `docs/provenance-waivers.tsv` before reading its subject, and accepts a waived merge inside the pull request that carries it; five merges already on main get a line.

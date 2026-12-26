@@ -2,6 +2,10 @@
 
 # CLI and UI parity audit
 
+## Peek refresh
+
+Interactive `cs peek` now reuses unchanged molecule state and skips expired presence files without changing flags, keys, refresh periods or output.
+
 ## Tackle recovery help
 
 `cs tackle --force` help explains that the dispatch claim outlives a dead or

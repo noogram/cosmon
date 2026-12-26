@@ -1143,37 +1143,7 @@ impl StateStore for FileStore {
         &self,
         filter: &MoleculeFilter,
     ) -> Result<cosmon_state::MoleculeListing, CosmonError> {
-        let mut listing = cosmon_state::MoleculeListing::default();
-
-        // Scan fleet-scoped directories: fleets/{fleet}/molecules/{id}/state.json
-        let fleets_root = self.fleets_root();
-        if fleets_root.is_dir() {
-            for fleet_entry in fs::read_dir(&fleets_root)?.flatten() {
-                let mols_dir = fleet_entry.path().join("molecules");
-                if !mols_dir.is_dir() {
-                    continue;
-                }
-                Self::scan_molecules_dir(&mols_dir, filter, &mut listing)?;
-            }
-        }
-
-        // Also scan legacy flat layout: ops/molecules/{id}/state.json
-        let legacy_root = self.molecules_root();
-        if legacy_root.is_dir() {
-            Self::scan_molecules_dir(&legacy_root, filter, &mut listing)?;
-        }
-
-        // Sort for deterministic output. `fs::read_dir` does not guarantee any
-        // ordering (POSIX is silent, and macOS HFS+/APFS returns entries in
-        // hash order). Without this sort, every `cs reconcile` would produce
-        // a spurious diff on STATUS.md, breaking idempotency and polluting
-        // git history with no-op reorderings.
-        listing
-            .molecules
-            .sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-        listing.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
-
-        Ok(listing)
+        MoleculeCache::default().list(self, filter, None)
     }
 
     fn molecule_dir(&self, id: &MoleculeId) -> PathBuf {
@@ -1462,35 +1432,167 @@ fn write_create_only(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     result
 }
 
-impl FileStore {
+#[derive(PartialEq, Eq)]
+struct StateFingerprint {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl StateFingerprint {
+    fn new(metadata: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(metadata),
+        })
+    }
+}
+
+struct CachedState {
+    fingerprint: Option<StateFingerprint>,
+    parsed: Result<std::sync::Arc<MoleculeData>, String>,
+}
+
+/// Per-store listing state for repeated reads by a long-lived observer.
+#[derive(Default)]
+pub struct MoleculeCache {
+    states: HashMap<PathBuf, CachedState>,
+    directories: HashMap<String, PathBuf>,
+    reads: usize,
+}
+
+impl MoleculeCache {
+    /// Count state file read attempts made during the latest refresh.
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        self.reads
+    }
+
+    /// Resolve a row or blocker from the last scan without searching fleets.
+    /// Unchanged files retain the same allocation across refreshes.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<(&Path, &std::sync::Arc<MoleculeData>)> {
+        let dir = self.directories.get(id)?;
+        Some((dir, self.states.get(dir)?.parsed.as_ref().ok()?))
+    }
+
+    /// List matching molecules and all unreadable entries in report order.
+    ///
+    /// # Errors
+    /// Returns directory traversal errors just like the one-shot report.
+    pub fn refresh(
+        &mut self,
+        store: &FileStore,
+        filter: &MoleculeFilter,
+    ) -> Result<cosmon_state::MoleculeListing, CosmonError> {
+        // Only visited directories enter the next generation. A vanished
+        // file cannot hit the cache if it subsequently reappears.
+        let mut previous = std::mem::take(&mut self.states);
+        self.directories.clear();
+        self.reads = 0;
+        self.list(store, filter, Some(&mut previous))
+    }
+
+    fn list(
+        &mut self,
+        store: &FileStore,
+        filter: &MoleculeFilter,
+        mut previous: Option<&mut HashMap<PathBuf, CachedState>>,
+    ) -> Result<cosmon_state::MoleculeListing, CosmonError> {
+        let mut listing = cosmon_state::MoleculeListing::default();
+
+        // Scan fleet-scoped directories: fleets/{fleet}/molecules/{id}/state.json
+        let fleets_root = store.fleets_root();
+        if fleets_root.is_dir() {
+            for fleet_entry in fs::read_dir(&fleets_root)?.flatten() {
+                let mols_dir = fleet_entry.path().join("molecules");
+                if !mols_dir.is_dir() {
+                    continue;
+                }
+                self.scan_molecules_dir(&mols_dir, filter, &mut listing, previous.as_deref_mut())?;
+            }
+        }
+
+        // Also scan legacy flat layout: ops/molecules/{id}/state.json
+        let legacy_root = store.molecules_root();
+        if legacy_root.is_dir() {
+            self.scan_molecules_dir(&legacy_root, filter, &mut listing, previous)?;
+        }
+
+        // Sort for deterministic output. `fs::read_dir` does not guarantee any
+        // ordering (POSIX is silent, and macOS HFS+/APFS returns entries in
+        // hash order). Without this sort, every `cs reconcile` would produce
+        // a spurious diff on STATUS.md, breaking idempotency and polluting
+        // git history with no-op reorderings.
+        listing
+            .molecules
+            .sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        listing.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+
+        Ok(listing)
+    }
+
     /// Scan a molecules directory and collect matching molecules.
     ///
     /// A `state.json` that cannot be read or parsed is recorded in
     /// `listing.unreadable` and skipped, so one damaged or foreign file does
     /// not hide the rest of the fleet.
     fn scan_molecules_dir(
+        &mut self,
         dir: &Path,
         filter: &MoleculeFilter,
         listing: &mut cosmon_state::MoleculeListing,
+        mut previous: Option<&mut HashMap<PathBuf, CachedState>>,
     ) -> Result<(), CosmonError> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let state_path = entry.path().join("state.json");
-            if !state_path.exists() {
+            let directory = entry.path();
+            let state_path = directory.join("state.json");
+            let Ok(metadata) = fs::metadata(&state_path) else {
                 continue;
-            }
-            let parsed = fs::read_to_string(&state_path)
-                .map_err(|e| e.to_string())
-                .and_then(|data| {
-                    serde_json::from_str::<MoleculeData>(&data).map_err(|e| e.to_string())
-                });
+            };
+            let fingerprint = StateFingerprint::new(&metadata);
+            let hit = previous
+                .as_deref_mut()
+                .and_then(|old| old.remove(&directory))
+                .filter(|old| fingerprint.is_some() && old.fingerprint == fingerprint);
+            let state = hit.unwrap_or_else(|| {
+                self.reads += 1;
+                let parsed = fs::read_to_string(&state_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|data| {
+                        serde_json::from_str::<MoleculeData>(&data).map_err(|e| e.to_string())
+                    })
+                    .map(std::sync::Arc::new);
+                CachedState {
+                    fingerprint,
+                    parsed,
+                }
+            });
+            let parsed = if previous.is_some() {
+                let parsed = state.parsed.clone();
+                if let Ok(mol) = &parsed {
+                    // Index before filtering so a blocker in another project
+                    // remains available to row enrichment.
+                    self.directories
+                        .entry(mol.id.to_string())
+                        .or_insert_with(|| directory.clone());
+                }
+                self.states.insert(directory, state);
+                parsed
+            } else {
+                state.parsed
+            };
             match parsed {
                 Ok(mol) => {
                     if matches_filter(&mol, filter) {
-                        listing.molecules.push(mol);
+                        listing.molecules.push(std::sync::Arc::unwrap_or_clone(mol));
                     }
                 }
                 Err(reason) => listing.unreadable.push(cosmon_state::UnreadableMolecule {
@@ -1780,6 +1882,130 @@ mod tests {
         assert_eq!(fleet.workers.len(), loaded.workers.len());
         assert_eq!(fleet.repos.len(), loaded.repos.len());
         assert!(loaded.workers.contains_key(&WorkerId::new("w-1").unwrap()));
+    }
+
+    #[test]
+    fn listing_cache_reads_only_changes() {
+        let (_tmp, store) = make_store();
+        let mut cache = MoleculeCache::default();
+        let filter = MoleculeFilter::default();
+        for suffix in ["aaaa", "bbbb", "cccc"] {
+            let mol = sample_molecule(suffix, MoleculeStatus::Running, None);
+            store.save_molecule(&mol.id, &mol).unwrap();
+        }
+        let mut first = cache.refresh(&store, &filter).unwrap().molecules;
+        assert_eq!(cache.reads(), 3);
+        assert_eq!(cache.refresh(&store, &filter).unwrap().molecules.len(), 3);
+        assert_eq!(cache.reads(), 0);
+
+        first[1].current_step = 1;
+        store.save_molecule(&first[1].id, &first[1]).unwrap();
+        let updated = cache.refresh(&store, &filter).unwrap();
+        assert_eq!(updated.molecules[1].current_step, 1);
+        assert_eq!(cache.reads(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_cache_sees_rename_with_identical_time_and_length() {
+        let (_tmp, store) = make_store();
+        let mut cache = MoleculeCache::default();
+        let filter = MoleculeFilter::default();
+        let mol = sample_molecule("aaaa", MoleculeStatus::Running, None);
+        store.save_molecule(&mol.id, &mol).unwrap();
+        cache.refresh(&store, &filter).unwrap();
+        let path = store.molecule_path(&mol.id);
+        let before = fs::metadata(&path).unwrap();
+        let replacement = path.with_extension("new");
+        let body = fs::read_to_string(&path)
+            .unwrap()
+            .replace("formula-1", "formula-2");
+        fs::write(&replacement, body).unwrap();
+        fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let after = fs::metadata(path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        let next = cache.refresh(&store, &filter).unwrap();
+        assert_eq!(next.molecules[0].formula_id.as_str(), "formula-2");
+        assert_eq!(cache.reads(), 1);
+    }
+
+    #[test]
+    fn listing_cache_tracks_damage_repair_and_removal() {
+        let (_tmp, store) = make_store();
+        let mut cache = MoleculeCache::default();
+        let filter = MoleculeFilter::default();
+        let mol = sample_molecule("aaaa", MoleculeStatus::Running, None);
+        assert!(cache.refresh(&store, &filter).unwrap().molecules.is_empty());
+        store.save_molecule(&mol.id, &mol).unwrap();
+        assert_eq!(cache.refresh(&store, &filter).unwrap().molecules.len(), 1);
+        let path = store.molecule_path(&mol.id);
+        let good = fs::read(&path).unwrap();
+        fs::write(&path, "{").unwrap();
+        let damaged = cache.refresh(&store, &filter).unwrap();
+        assert!(damaged.molecules.is_empty());
+        assert_eq!(damaged.unreadable.len(), 1);
+        assert_eq!(
+            cache.refresh(&store, &filter).unwrap().unreadable,
+            damaged.unreadable
+        );
+        assert_eq!(cache.reads(), 0);
+        fs::write(&path, good).unwrap();
+        let repaired = cache.refresh(&store, &filter).unwrap();
+        assert!(repaired.unreadable.is_empty());
+        assert_eq!(repaired.molecules[0].id, mol.id);
+        let away = path.with_extension("away");
+        fs::rename(&path, &away).unwrap();
+        assert!(cache.refresh(&store, &filter).unwrap().molecules.is_empty());
+        fs::rename(away, path).unwrap();
+        cache.refresh(&store, &filter).unwrap();
+        assert_eq!(cache.reads(), 1);
+    }
+
+    #[test]
+    fn listing_cache_matches_report_across_layouts_and_filters() {
+        let (tmp, store) = make_store();
+        let project = cosmon_core::id::ProjectId::new("example-a1b2").unwrap();
+        for (root, suffix, fleet) in [
+            ("fleets/default/molecules", "cccc", "default"),
+            ("fleets/other/molecules", "bbbb", "other"),
+            ("ops/molecules", "aaaa", "default"),
+            ("ops/molecules", "dddd", "default"),
+        ] {
+            let mut mol = sample_molecule(suffix, MoleculeStatus::Running, None);
+            mol.fleet_id = FleetId::new(fleet).unwrap();
+            mol.project_id = (suffix != "dddd").then(|| project.clone());
+            let dir = tmp.path().join(root).join(mol.id.as_str());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), serde_json::to_vec(&mol).unwrap()).unwrap();
+        }
+        let bad = tmp.path().join("ops/molecules/cs-20260401-eeee");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("state.json"), "{").unwrap();
+        let mut cache = MoleculeCache::default();
+        for project in [None, Some(project)] {
+            let filter = MoleculeFilter {
+                project,
+                ..Default::default()
+            };
+            let expected = store.list_molecules_report(&filter).unwrap();
+            let actual = cache.refresh(&store, &filter).unwrap();
+            assert_eq!(
+                actual.molecules.len(),
+                if filter.project.is_some() { 3 } else { 4 }
+            );
+            assert_eq!(actual.unreadable.len(), 1);
+            assert_eq!(actual.unreadable, expected.unreadable);
+            assert_eq!(
+                serde_json::to_value(actual.molecules).unwrap(),
+                serde_json::to_value(expected.molecules).unwrap()
+            );
+        }
+        assert_eq!(cache.reads(), 0);
     }
 
     #[test]
