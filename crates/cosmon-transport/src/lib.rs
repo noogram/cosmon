@@ -42,6 +42,9 @@ pub mod demote_provisioning;
 pub mod dispatch;
 pub mod dsh;
 pub mod dsh_pane;
+#[cfg(test)]
+#[path = "../../../tests/harness/executable_script.rs"]
+mod executable_script;
 #[cfg(unix)]
 pub mod herdr;
 pub mod locale;

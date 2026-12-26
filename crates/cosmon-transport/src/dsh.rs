@@ -333,6 +333,7 @@ pub fn build_dsh_command(config: &DshSessionConfig, mol_dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_script::write_script;
 
     fn cfg() -> DshSessionConfig {
         DshSessionConfig {
@@ -444,14 +445,37 @@ mod tests {
         assert!(err.to_string().contains("refuses an unknown version"));
     }
 
+    // A sibling spawn can inherit the writer until exec, even with CLOEXEC.
+    // Linux rejects an exec of the script during that interval with ETXTBSY.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scripts_execute_while_siblings_spawn() -> std::io::Result<()> {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir()?;
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let status = Command::new("/bin/true")
+                            .status()
+                            .unwrap_or_else(|err| panic!("spawn /bin/true: {err}"));
+                        assert!(status.success());
+                    }
+                });
+            }
+            for i in 0..200 {
+                let path = dir.path().join(format!("script-{i}"));
+                write_script(&path, "#!/bin/sh\nexit 17\n")?;
+                assert_eq!(Command::new(path).status()?.code(), Some(17));
+            }
+            Ok(())
+        })
+    }
+
     fn script(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("dsh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_script(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         path
     }
 

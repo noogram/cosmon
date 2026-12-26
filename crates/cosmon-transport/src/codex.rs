@@ -1404,11 +1404,11 @@ fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_script::write_script;
     use cosmon_core::advisory_attempt::AdvisoryUnavailableReason;
     use cosmon_core::event_v2::{Envelope, EventV2};
     use cosmon_core::id::MoleculeId;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     fn mol() -> MoleculeId {
@@ -1483,10 +1483,7 @@ mod tests {
     /// `dir` to `PATH` (returning the previous value for restoration).
     fn _install_fake_codex(dir: &Path, script: &str) {
         let path = dir.join("codex");
-        fs::write(&path, script).expect("write fake codex shim");
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        write_script(&path, script).expect("write fake codex shim");
     }
 
     fn _prepend_path(extra: &Path) -> String {
@@ -1597,17 +1594,15 @@ mod tests {
     #[test]
     fn direct_argv_and_environment_match_the_historic_builder_in_both_modes(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = tempdir()?;
         let executable = root.path().join("worker with spaces");
-        fs::write(
+        write_script(
             &executable,
             r#"#!/bin/sh
 printf '%s\000' "$@"
 printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR_NAME-unset}" "${GIT_COMMITTER_EMAIL-unset}" "${COSMON_MOL_DIR-unset}" "${COSMON_PARENT_MOL_ID-unset}" "${CODEX_HOME-unset}" "${RUST_LOG-unset}"
 "#,
         )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
         for mode in [CodexMode::Exec, CodexMode::Interactive] {
             let mut config = cfg(
                 mode,
@@ -1953,11 +1948,9 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
     #[cfg(unix)]
     #[test]
     fn exec_posture_is_equivalent_in_both_builders() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = tempdir()?;
         let executable = root.path().join("echo-args");
-        fs::write(&executable, "#!/bin/sh\nprintf '%s\\000' \"$@\"\n")?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        write_script(&executable, "#!/bin/sh\nprintf '%s\\000' \"$@\"\n")?;
         let overrides: [(Vec<String>, Vec<String>); 3] = [
             (vec![], vec![]),
             (

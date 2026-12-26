@@ -74,6 +74,9 @@ pub mod deny_list;
 pub mod drain;
 pub mod error;
 pub mod events_bus;
+#[cfg(all(test, unix))]
+#[path = "../../../tests/harness/executable_script.rs"]
+mod executable_script;
 pub mod harvest_effect;
 pub mod image_init;
 pub mod jwks_fetch;

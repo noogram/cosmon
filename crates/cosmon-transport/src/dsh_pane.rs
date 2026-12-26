@@ -363,6 +363,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_script::write_script;
 
     fn render_all(lines: &[&str]) -> String {
         let mut state = RenderState::default();
@@ -480,7 +481,7 @@ mod tests {
     /// and exits 0 unless the task says `fail`.
     fn fake_dsh(dir: &std::path::Path) -> DshPaneConfig {
         let script = dir.join("dsh");
-        std::fs::write(
+        write_script(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -496,23 +497,11 @@ mod tests {
             ),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         DshPaneConfig {
             molecule_dir: dir.to_path_buf(),
             prompt: "- the brief".into(),
-            // Through `/bin/sh`, not exec: see agy_pane's fake (ETXTBSY when a
-            // sibling test's fork still holds the new file open for writing).
-            program: "/bin/sh".into(),
-            arguments: vec![
-                script.to_string_lossy().into_owned(),
-                "--profile".into(),
-                "headless".into(),
-                "--json".into(),
-            ],
+            program: script.to_string_lossy().into_owned(),
+            arguments: vec!["--profile".into(), "headless".into(), "--json".into()],
         }
     }
 
@@ -658,8 +647,8 @@ mod tests {
     fn every_receipt_line_is_whole_including_an_unterminated_last_one() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = fake_dsh(dir.path());
-        std::fs::write(
-            &config.arguments[0],
+        write_script(
+            &config.program,
             "#!/bin/sh\ncat >/dev/null\n\
              printf '%s\\n' '{\"type\":\"session\",\"sessionId\":\"s\"}'\n\
              printf 'dsh: no newline' >&2\n",
