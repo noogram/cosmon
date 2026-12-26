@@ -698,3 +698,17 @@ fn adapters_dsh_config_replaces_permissions_and_refuses_a_gateway() {
     );
     assert_eq!(runs(&record), 1, "the refused dispatch started no dsh run");
 }
+
+#[path = "../../../tests/harness/executable_script.rs"]
+mod executable_script;
+mod pane_stop;
+
+#[test]
+fn pane_stop_terminates_dsh_during_a_turn() {
+    pane_stop::terminate("dsh", "", "exec sleep 120", "hello", 143);
+}
+
+#[test]
+fn pane_stop_between_dsh_turns_keeps_the_last_status() {
+    pane_stop::terminate("dsh", "", "cat >/dev/null\nexit 0", "hello", 0);
+}
