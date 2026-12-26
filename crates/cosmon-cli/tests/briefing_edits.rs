@@ -125,6 +125,16 @@ prompt = "Fleet role retained."
 }
 
 fn command(root: &Path) -> Command {
+    // Set the umask only in the child. Other tests share this process.
+    #[cfg(unix)]
+    let mut command = {
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args(["-c", r#"umask 022 && exec "$@""#, "briefing-test"])
+            .arg(env!("CARGO_BIN_EXE_cs"));
+        shell
+    };
+    #[cfg(not(unix))]
     let mut command = Command::new(env!("CARGO_BIN_EXE_cs"));
     command
         .current_dir(root)
@@ -486,4 +496,33 @@ fn existing_hardlinked_backup_is_not_modified_by_the_new_render() {
     assert!(fs::read_to_string(galaxy.briefing())
         .unwrap()
         .contains("Do the second step."));
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn nucleate_respects_umask_for_the_molecule_directory() {
+    let galaxy = Galaxy::new();
+    assert_eq!(mode(&galaxy.molecule), 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn evolve_preserves_directory_mode_and_respects_umask_for_rendered_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let galaxy = Galaxy::new();
+    for permissions in [0o755, 0o700] {
+        fs::set_permissions(&galaxy.molecule, fs::Permissions::from_mode(permissions)).unwrap();
+        success(&galaxy.advance());
+        assert_eq!(mode(&galaxy.molecule), permissions);
+        assert_eq!(mode(&galaxy.briefing()), 0o644);
+        let digest = galaxy.molecule.join("briefing.md.rendered-blake3");
+        assert_eq!(mode(&digest), 0o644);
+    }
 }

@@ -38,6 +38,14 @@ def _host(stack, *args, galaxy=None):
     )
 
 
+def _write_project_config(stack, contents: bytes):
+    """After harvest init the service uid owns the replacement config."""
+    stack.service_exec(
+        "sh", "-c", "cat > .cosmon/config.toml",
+        workdir=f"/cosmon/galaxies/{stack.cfg.noyau}", stdin=contents.decode("utf-8"),
+    )
+
+
 def _nucleate(cli, topic):
     return _ok(cli.nucleate("task-work", topic))["molecule"]["id"]
 
@@ -181,14 +189,14 @@ class TestHarvestMatrix:
         )
         hook.chmod(0o755)
         try:
-            config.write_bytes(original + b'\n[hooks]\npre_done = "./change-harvest-facts.sh"\n')
+            _write_project_config(stack, original + b'\n[hooks]\npre_done = "./change-harvest-facts.sh"\n')
             _host(stack, "trust")
             _refused(cfg, "stale-facts", lambda: authority.done(molecule, "facts changed during hook"),
                      "harvest_facts_changed")
             assert marker.read_text() == "observed\n", "the pre_done seam must actually run"
             assert config.read_bytes() != original
         finally:
-            config.write_bytes(original)
+            _write_project_config(stack, original)
 
     def test_cross_tenant_target(self, authority, stack, cfg):
         # A separate host-provisioned tenant has real state and refs. The
