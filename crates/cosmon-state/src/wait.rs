@@ -12,10 +12,10 @@
 //! `wait_for_status` is **stateless** (read-only — it never mutates the store),
 //! **idempotent** (each call is independent; calling on an already-terminal
 //! molecule returns immediately with no wasted polls), and **bounded** (it
-//! exits as soon as either the condition is met or the timeout elapses — it
-//! is never a daemon). It therefore works in every regime (Inert, Propelled,
-//! future Autonomous) without assuming anything about who is driving the
-//! clock.
+//! exits as soon as the condition is met, the molecule ends in another
+//! terminal status, or the timeout elapses — it is never a daemon). It
+//! therefore works in every regime (Inert, Propelled, future Autonomous)
+//! without assuming anything about who is driving the clock.
 //!
 //! # Distinct perimeter
 //!
@@ -180,6 +180,21 @@ pub enum WaitError {
         /// The molecule's status at that poll.
         last_status: MoleculeStatus,
     },
+
+    /// The molecule ended in a terminal status outside the target set.
+    /// Nothing leaves a terminal status, so the target is out of reach.
+    /// Distinct from a timeout because the two call for opposite reactions:
+    /// a timeout may be waited on again, this may not.
+    #[error("ended as `{last_status}` after {elapsed:?} — it will not move again")]
+    OtherTerminal {
+        /// How long the caller waited before the molecule was found ended.
+        elapsed: Duration,
+        /// The terminal status the molecule ended in.
+        last_status: MoleculeStatus,
+        /// The collapse reason recorded on the molecule, if any. Carried here
+        /// so that no caller has to read the store again to report it.
+        reason: Option<String>,
+    },
 }
 
 /// Block until `id` reaches one of the statuses in `target`, or fail after
@@ -195,8 +210,15 @@ pub enum WaitError {
 /// - **No mutation.** Every operation is read-only. Safe to call from any
 ///   regime (Inert, Propelled, Autonomous) and from multiple processes at
 ///   once.
-/// - **Empty target set** is a programmer error — the loop can never exit,
-///   so we short-circuit to [`WaitError::Timeout`] on the first poll.
+/// - **Terminal elsewhere.** A molecule that ended in a terminal status
+///   outside `target` ends the wait at once: nothing leaves a terminal
+///   status, so there is nothing left to wait for.
+/// - **Confirmation.** A status present since the first poll is trusted; a
+///   fresh transition that would end the wait is read again once,
+///   immediately.
+/// - **Empty target set** is a programmer error — no status can satisfy it,
+///   so the wait ends in an error: [`WaitError::OtherTerminal`] once the
+///   molecule is terminal, [`WaitError::Timeout`] otherwise.
 /// - **Metrics.** The returned [`WaitOutcome`] always has `poll_count` and
 ///   `transitions` populated by the wait loop itself; `energy`, `entropy`
 ///   and `temperature` stay `None` unless the caller layers on
@@ -209,8 +231,10 @@ pub enum WaitError {
 ///   polling.
 /// - [`WaitError::Store`] — the backing store surfaced an I/O error on the
 ///   initial read. We propagate verbatim so the operator can diagnose.
-/// - [`WaitError::Timeout`] — `timeout` elapsed with the molecule still
+/// - [`WaitError::OtherTerminal`] — the molecule ended in a terminal status
 ///   outside `target`.
+/// - [`WaitError::Timeout`] — `timeout` elapsed with the molecule still
+///   outside `target` and not terminal.
 ///
 /// # Example
 ///
@@ -327,11 +351,11 @@ pub fn wait_for_status_with_metrics_probed<F: FnMut()>(
 /// [`wait_for_status_with_metrics_probed`] that also stops when the caller's
 /// liveness verdict says the molecule's worker is gone.
 ///
-/// `worker_gone` is evaluated once per poll, on a molecule that is **not** in
-/// `target` (a reached target always wins), and only the caller knows what
-/// "gone" means: this crate holds no transport. When it returns `true` the
-/// wait ends with [`WaitError::WorkerGone`] instead of polling to the
-/// timeout.
+/// `worker_gone` is evaluated once per poll, on a molecule that is neither in
+/// `target` nor terminal (a settled molecule always wins), and only the
+/// caller knows what "gone" means: this crate holds no transport. When it
+/// returns `true` the wait ends with [`WaitError::WorkerGone`] instead of
+/// polling to the timeout.
 ///
 /// # Errors
 ///
@@ -497,7 +521,8 @@ where
 }
 
 /// The wait loop itself; `worker_gone` is the caller's liveness verdict,
-/// consulted on every poll that did not reach the target set.
+/// consulted on every poll that neither reached the target set nor found the
+/// molecule terminal.
 #[allow(clippy::too_many_arguments)]
 fn wait_loop<F, P, G>(
     store: &dyn StateStore,
@@ -518,61 +543,62 @@ where
     let mut poll_count: u32 = 0;
     let mut transitions: u32 = 0;
     let mut previous_status: Option<MoleculeStatus> = None;
+    // The wait is over on either kind of status: one the caller asked for, or
+    // a terminal one, which nothing leaves.
+    let settles = |status: MoleculeStatus| target.contains(&status) || status.is_terminal();
 
     loop {
-        let mol = load_molecule(store, id)?;
+        let mut mol = load_molecule(store, id)?;
         poll_count = poll_count.saturating_add(1);
         on_poll();
-        // The status observed on the *previous* iteration — captured before
-        // we overwrite `previous_status`, so the confirmation gate below can
-        // tell a fresh transition into the target set from a status that was
-        // already in-target on the prior poll.
-        let prior = previous_status;
-        if let Some(prev) = prior {
-            if prev != mol.status {
-                transitions = transitions.saturating_add(1);
+        let first_poll = previous_status.is_none();
+        if previous_status.is_some_and(|prev| prev != mol.status) {
+            transitions = transitions.saturating_add(1);
+        }
+
+        if settles(mol.status) {
+            // Confirmation re-read (task-20260606-21d4, DoD c). `cs wait`
+            // must return ONLY on a *real* settled observation, never on a
+            // transient one. A molecule seen unsettled earlier in this wait
+            // that now reads settled is a *fresh transition* — we re-read it
+            // once, immediately (no sleep), and only conclude if it is
+            // *still* settled. A genuine terminal status is absorbing
+            // (`Completed` / `Collapsed` never leave the set), so the
+            // confirmation is free for every real molecule; it only filters
+            // out a status that was observed for a single poll and then
+            // contradicted (e.g. a racing writer, a non-atomic multi-write
+            // transition, or a `--for` that targets a recoverable status
+            // like `frozen` that flickered back to `running`). A molecule
+            // already settled on the very first poll has been stable since
+            // before the wait began and returns with no confirmation, so the
+            // already-terminal fast path keeps its zero-extra-read,
+            // zero-sleep behaviour.
+            if !first_poll {
+                let observed = mol.status;
+                mol = load_molecule(store, id)?;
+                poll_count = poll_count.saturating_add(1);
+                if mol.status != observed {
+                    transitions = transitions.saturating_add(1);
+                }
             }
+            if target.contains(&mol.status) {
+                return Ok(make_outcome(mol, &start, poll_count, transitions));
+            }
+            if mol.status.is_terminal() {
+                return Err(WaitError::OtherTerminal {
+                    elapsed: start.elapsed(),
+                    last_status: mol.status,
+                    reason: mol.collapse_reason,
+                });
+            }
+            // Transient: the observation did not survive the confirmation
+            // re-read. Fall through to the timeout/sleep path with that
+            // second read and keep polling rather than concluding.
         }
         previous_status = Some(mol.status);
 
-        if target.contains(&mol.status) {
-            // Confirmation re-read (task-20260606-21d4, DoD c). `cs wait`
-            // must return ONLY on a *real* terminal observation, never on a
-            // transient one. A molecule that was observed in a non-target
-            // status earlier in this wait, and now reads in-target for the
-            // first time, is a *fresh transition* — we re-read it once,
-            // immediately (no sleep), and only declare success if it is
-            // *still* in target. A genuine terminal status is absorbing
-            // (`Completed` / `Collapsed` never leave the set), so the
-            // confirmation is free for every real molecule; it only filters
-            // out a target status that was observed for a single poll and
-            // then contradicted (e.g. a racing writer, a non-atomic
-            // multi-write transition, or a `--for` that targets a
-            // recoverable status like `frozen` that flickered back to
-            // `running`). A molecule already in-target on the very first
-            // poll (`prior == None`) has been stable since before the wait
-            // began and returns with no confirmation, so the already-terminal
-            // fast path keeps its zero-extra-read, zero-sleep behaviour.
-            let prior_in_target = prior.is_some_and(|p| target.contains(&p));
-            if prior.is_none() || prior_in_target {
-                return Ok(make_outcome(mol, &start, poll_count, transitions));
-            }
-            let confirm = load_molecule(store, id)?;
-            poll_count = poll_count.saturating_add(1);
-            if confirm.status != mol.status {
-                transitions = transitions.saturating_add(1);
-            }
-            previous_status = Some(confirm.status);
-            if target.contains(&confirm.status) {
-                return Ok(make_outcome(confirm, &start, poll_count, transitions));
-            }
-            // Transient: the in-target observation did not survive the
-            // confirmation re-read. Fall through to the timeout/sleep path
-            // and keep polling rather than returning a false terminal.
-        }
-
         let elapsed = start.elapsed();
-        if !target.contains(&mol.status) && worker_gone(&mol) {
+        if worker_gone(&mol) {
             return Err(WaitError::WorkerGone {
                 elapsed,
                 last_status: mol.status,
@@ -586,8 +612,7 @@ where
         }
 
         // Sleep at most the remaining budget so we never overshoot the
-        // caller's deadline. Empty target set trips `elapsed >= timeout`
-        // on the next iteration once the budget drains.
+        // caller's deadline.
         let remaining = timeout.saturating_sub(elapsed);
         let step = poll_interval.min(remaining);
         if step.is_zero() {
@@ -964,6 +989,128 @@ mod tests {
             }
             other => panic!("expected Timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_terminal_status_outside_the_target_ends_the_wait_once_confirmed() {
+        let store = ScriptedStore::new(
+            "task-20260409-oth1",
+            vec![MoleculeStatus::Running, MoleculeStatus::Collapsed],
+        );
+        let sleep_calls = RefCell::new(0usize);
+        let err = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            |_| *sleep_calls.borrow_mut() += 1,
+            || (),
+        )
+        .expect_err("a collapsed molecule never completes");
+        assert!(
+            matches!(
+                err,
+                WaitError::OtherTerminal {
+                    last_status: MoleculeStatus::Collapsed,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            *store.index.lock().unwrap(),
+            3,
+            "two polls + one confirmation re-read of the fresh collapse"
+        );
+        assert_eq!(
+            *sleep_calls.borrow(),
+            1,
+            "only the running poll is followed by a sleep"
+        );
+    }
+
+    #[test]
+    fn a_terminal_status_present_since_the_first_poll_needs_no_confirmation() {
+        let store = ScriptedStore::new("task-20260409-oth2", vec![MoleculeStatus::Completed]);
+        let err = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Frozen],
+            Duration::from_secs(3600),
+            Duration::from_secs(5),
+            |_| panic!("must not sleep on a molecule that will not move again"),
+            || (),
+        )
+        .expect_err("a completed molecule never freezes");
+        assert!(
+            matches!(
+                err,
+                WaitError::OtherTerminal {
+                    last_status: MoleculeStatus::Completed,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(*store.index.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_collapse_contradicted_by_the_confirmation_read_does_not_end_the_wait() {
+        let store = ScriptedStore::new(
+            "task-20260409-oth3",
+            vec![
+                MoleculeStatus::Running,
+                MoleculeStatus::Collapsed, // transient — contradicted on re-read
+                MoleculeStatus::Running,
+                MoleculeStatus::Completed,
+            ],
+        );
+        let outcome = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+            |_| (),
+            || (),
+        )
+        .expect("should reach the settled completed");
+        assert_eq!(outcome.reached, MoleculeStatus::Completed);
+    }
+
+    /// The deadline reports the last read, not the status that read refuted.
+    #[test]
+    fn a_timeout_after_a_contradicted_collapse_reports_the_confirmation_read() {
+        let store = ScriptedStore::new(
+            "task-20260409-oth4",
+            vec![
+                MoleculeStatus::Running,
+                MoleculeStatus::Collapsed, // transient — contradicted on re-read
+                MoleculeStatus::Running,
+            ],
+        );
+        let err = wait_for_status_with_sleep(
+            &store,
+            &store.id.clone(),
+            &[MoleculeStatus::Completed],
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            std::thread::sleep,
+            || (),
+        )
+        .expect_err("should time out");
+        assert!(
+            matches!(
+                err,
+                WaitError::Timeout {
+                    last_status: MoleculeStatus::Running,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

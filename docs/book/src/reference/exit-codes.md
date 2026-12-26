@@ -51,6 +51,7 @@ commands. Errors under `--json` are emitted to `stderr` as
 | `94` | `cs run` stopped on a permanent dispatch refusal (for example an unsupported step kind). |
 | `95` | `cs wait` stopped: the molecule is outside the target set and its worker is gone (same liveness as the dead workers of `cs status`). The output gives the worker's exit code and reason, or `unknown`; `--json` carries them in `worker_gone`. |
 | `124` | `cs run --timeout` or `cs wait --timeout` reached its deadline. |
+| `125` | `cs wait` stopped: the molecule ended in a terminal status outside the target set (a collapse under `--for completed`) and will not move again. The output gives the collapse reason when one is recorded; `--json` carries it in `reason`, with `"error": "other_terminal"`. `cs gates slot` returns the same code when the command could not run. |
 
 `cs complete` exits `1` if any molecule fails. It still processes the rest of
 the batch, completes eligible molecules and reports each result before listing

@@ -37,9 +37,14 @@ The adapter conformance suite checks the values received by each harness.
 ## Wait help
 
 `cs wait --help`, `cs help` and root help give background waits an explicit
-six-hour timeout and distinguish exit 0 (target reached) from 124 (timed out).
-The default remains 600 seconds. This changes CLI help and its generated man
-page only; no native UI control changes.
+six-hour timeout and distinguish exit 0 (target reached) from 95 (worker gone),
+124 (timed out) and 125 (ended in a terminal status outside the target).
+The default remains 600 seconds.
+
+`cs wait` exits 125 as soon as the molecule ends in a terminal status it was not
+asked for, with the rule and the code `cosmon-remote wait` already has. The
+`cosmon_wait` MCP tool returns an error naming the status and the collapse
+reason in the same case. No flag, remote route or native UI control changes.
 
 ## Gate slots
 

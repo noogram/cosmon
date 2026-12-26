@@ -8,9 +8,12 @@
 //!
 //! ```sh
 //! cs tackle <mol-id> && \
-//!   cs wait <mol-id> && \
+//!   cs wait <mol-id> --for completed && \
 //!   cs done <mol-id>
 //! ```
+//!
+//! `--for completed` matters there: the default targets also accept
+//! `collapsed`.
 //!
 //! # Distinct perimeter
 //!
@@ -20,7 +23,8 @@
 //! - `cs observe` — single-shot snapshot of a molecule (no polling).
 //! - `cs watch` — live, unbounded fleet view with a diff-based event log.
 //! - `cs wait` — bounded polling loop on a single molecule that exits when
-//!   the status reaches the target set **or** the timeout elapses.
+//!   the status reaches the target set, the molecule ends in another
+//!   terminal status, its worker is gone, **or** the timeout elapses.
 //!
 //! Three verbs, three patterns: **snapshot**, **live view**, **bounded wait**.
 //!
@@ -88,6 +92,13 @@ pub const EXIT_TIMEOUT: i32 = 124;
 /// "the worker died"; the cause is on the output.
 pub const EXIT_WORKER_GONE: i32 = 95;
 
+/// Exit code when the molecule ended in a terminal status the caller did not
+/// ask for, such as a collapse under `--for completed`. Distinct from
+/// [`EXIT_TIMEOUT`] because the two call for opposite reactions: after a
+/// timeout a script may wait again, after this it must stop, since the
+/// molecule will never move again. Same code as `cosmon-remote wait`.
+pub const EXIT_OTHER_TERMINAL: i32 = 125;
+
 /// Arguments for the `wait` subcommand.
 ///
 /// Defaults mirror the 80% use case: wait up to ten minutes for the
@@ -98,8 +109,9 @@ pub struct Args {
     /// prefix to match the wrong molecule under a long-running wait.
     pub molecule: String,
 
-    /// Statuses to wait for, comma-separated. Defaults to the terminal set
-    /// so `cs tackle M && cs wait M && cs done M` just works.
+    /// Statuses to wait for, comma-separated. The default also succeeds on a
+    /// collapsed molecule; before `cs done`, use `--for completed`:
+    /// `cs tackle M && cs wait M --for completed && cs done M`.
     #[arg(long, default_value = "completed,collapsed", value_delimiter = ',')]
     pub r#for: Vec<String>,
 
@@ -122,15 +134,20 @@ pub struct Args {
 ///
 /// Exit semantics:
 /// - `0` — molecule reached one of the target statuses.
-/// - `1` — error (invalid input, molecule missing, store I/O).
+/// - `1` — error (invalid input, molecule missing, store I/O, worker pane
+///   gone before it answered a whisper).
+/// - [`EXIT_WORKER_GONE`] — the molecule is outside the target set, not
+///   terminal, and its worker is gone.
 /// - [`EXIT_TIMEOUT`] — the timeout expired with the molecule still in a
 ///   non-target status. Mirrors `timeout(1)` for shell composition.
+/// - [`EXIT_OTHER_TERMINAL`] — the molecule ended in a terminal status
+///   outside the target set; it will not move again.
 ///
 /// # Errors
 ///
-/// Surfaces any setup error via [`anyhow::Error`]; timeouts and missing
-/// molecules are reported via structured stderr plus a process exit and
-/// therefore never return `Err` from this function.
+/// Surfaces setup errors, a missing molecule and store failures via
+/// [`anyhow::Error`]. The endings with their own exit code are reported on
+/// stderr plus a process exit and never return `Err` from this function.
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     let mol_id =
         MoleculeId::new(&args.molecule).map_err(|e| anyhow::anyhow!("invalid molecule id: {e}"))?;
@@ -228,6 +245,11 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         }) => {
             report_worker_gone(ctx, &state_dir, &store, &mol_id, elapsed, last_status);
         }
+        Err(WaitError::OtherTerminal {
+            elapsed,
+            last_status,
+            reason,
+        }) => report_other_terminal(ctx, &mol_id, elapsed, last_status, reason.as_deref()),
         Err(WaitError::MoleculeNotFound(id)) => Err(anyhow::anyhow!("molecule not found: {id}")),
         Err(WaitError::Store(msg)) => Err(anyhow::anyhow!("state store error: {msg}")),
     }
@@ -267,6 +289,34 @@ fn report_worker_gone(
         );
     }
     std::process::exit(EXIT_WORKER_GONE);
+}
+
+/// Report a molecule that ended outside the target set and terminate with
+/// [`EXIT_OTHER_TERMINAL`]. The JSON slug is the one `cosmon-remote wait` uses.
+fn report_other_terminal(
+    ctx: &Context,
+    mol_id: &MoleculeId,
+    elapsed: Duration,
+    last_status: MoleculeStatus,
+    reason: Option<&str>,
+) -> ! {
+    if ctx.json {
+        let json = serde_json::json!({
+            "error": "other_terminal",
+            "molecule": mol_id.as_str(),
+            "last_status": last_status.to_string(),
+            "elapsed_seconds": elapsed.as_secs_f64(),
+            "reason": reason,
+        });
+        eprintln!("{}", serde_json::to_string(&json).unwrap_or_default());
+    } else {
+        eprintln!(
+            "cs: {mol_id} ended {last_status}, a terminal status this wait did not ask for; \
+             it will not move again{}",
+            reason.map_or_else(String::new, |r| format!(" (reason: {r})")),
+        );
+    }
+    std::process::exit(EXIT_OTHER_TERMINAL);
 }
 
 /// What is recorded about how the worker left. Either part is `None` when

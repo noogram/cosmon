@@ -51,9 +51,10 @@ done
 
 The default wait also accepts `collapsed`. Here only `completed` permits
 the merge. Exit 95 means the worker disappeared before the target was reached.
-Exit 124 means the wait timed out (600 seconds by default), which is also how
-a collapsed molecule ends this wait. Inspect the
-molecule with `cs observe <id>` before deciding whether to wait longer,
+Exit 124 means the wait timed out (600 seconds by default). Exit 125 means the
+molecule collapsed: it ends the wait at once and will not move again, so do not
+retry the wait. Inspect the molecule with `cs observe <id>` before deciding
+whether to wait longer (after 124),
 [recover the worker](./recover-crashed-agent.md), or abandon the chain.
 
 ## Pattern C: the built-in patrol scheduler
