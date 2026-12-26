@@ -19,6 +19,19 @@ fn recorded(root: &Path, name: &str) -> Option<Pid> {
     (pid > 1).then(|| Pid::from_raw(pid))
 }
 
+/// A PID can be reused after its process ended, so check what runs under it before a kill.
+fn runs_fake(root: &Path, pid: Pid) -> bool {
+    let Ok(output) = Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let args = printed.trim();
+    args.contains(&*root.to_string_lossy()) || args == "sleep 60" || args == "sleep 120"
+}
+
 /// Installed before spawn so assertion failures also clean up the red run.
 pub(super) struct Guard<'a> {
     root: &'a Path,
@@ -63,7 +76,9 @@ impl Drop for Guard<'_> {
                 continue;
             }
             if let Some(pid) = recorded(self.root, name) {
-                let _ = kill(pid, Signal::SIGKILL);
+                if runs_fake(self.root, pid) {
+                    let _ = kill(pid, Signal::SIGKILL);
+                }
             }
         }
     }
