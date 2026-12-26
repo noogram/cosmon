@@ -174,3 +174,26 @@ fn no_worktree_leaves_checkout_alone_without_a_note() {
     assert_eq!(fs::read(root.join("draft")).unwrap(), DRAFT);
     assert!(!stderr.contains(NOTE));
 }
+
+#[test]
+fn damaged_registry_refuses_dispatch_and_removes_new_worktree_and_branch() {
+    let (tmp, id) = galaxy();
+    let root = tmp.path();
+    let registry = root.join(".cosmon/state/fleet.json");
+    let damaged = br#"{"workers":{}"#;
+    fs::write(&registry, damaged).unwrap();
+
+    let out = cs(root)
+        .args(["tackle", &id, "--adapter", "claude"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(code) if code != 0),
+        "{stderr}"
+    );
+    assert!(stderr.contains("fleet.json"), "{stderr}");
+    assert_eq!(fs::read(registry).unwrap(), damaged);
+    assert!(!root.join(".worktrees").join(&id).exists());
+    assert!(git(root, &["branch", "--list", &format!("feat/{id}")]).is_empty());
+}
