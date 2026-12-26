@@ -28,6 +28,7 @@ this stage.
 
 - fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
+- fix: Closing an agy or dsh worker pane no longer leaves the agent process running; the pane driver stops it (SIGTERM, then SIGKILL after 5 s).
 - chore: Extend the RUSTSEC-2026-0543 (chrono, unmaintained) exception in `deny.toml` to 2027-03-31; no patched version exists.
 
 ## [0.12.0] — 2026-12-13
