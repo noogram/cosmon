@@ -781,6 +781,7 @@ pub trait BriefingDelivery: std::fmt::Debug + Send + Sync {
 /// undoing its own allocations. Ownership is the missing half of
 /// idempotence: what you did not create, you do not get to delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorktreeOwnership {
     /// `true` when this call created the worktree directory; `false` when
     /// it reused one that already existed.
@@ -810,12 +811,31 @@ impl WorktreeOwnership {
     /// an operator reading a failed dispatch sees which resources survived
     /// on purpose rather than wondering whether cleanup half-ran.
     #[must_use]
-    fn preserved_note(self, worktree_path: &Path, branch: &str) -> Option<String> {
+    fn preserved_note(
+        self,
+        repo_root: &Path,
+        worktree_path: &Path,
+        branch: &str,
+    ) -> Option<String> {
         let mut kept = Vec::new();
         if !self.worktree_created {
             kept.push(format!("worktree {}", worktree_path.display()));
         }
-        if !self.branch_created {
+        // An explicit workdir may be on an unrelated branch. Reusing the
+        // directory did not even require the feature branch to exist.
+        if !self.branch_created
+            && std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args([
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .status()
+                .is_ok_and(|status| status.success())
+        {
             kept.push(format!("branch {branch}"));
         }
         if kept.is_empty() {
@@ -2411,8 +2431,9 @@ pub fn git_config_value(repo_root: &Path, key: &str) -> Option<String> {
 /// it idempotently).
 ///
 /// Returns the note naming what was deliberately preserved, or `None` when
-/// the attempt owned everything it touched.
-fn remove_worktree_and_branch(
+/// nothing was kept. Pass the receipt from [`create_worktree`] for these
+/// exact paths and branch so a retry never claims a previous attempt's work.
+pub fn remove_worktree_and_branch(
     repo_root: &Path,
     worktree_path: &Path,
     branch: &str,
@@ -2435,7 +2456,7 @@ fn remove_worktree_and_branch(
             .args(["-C", &repo_root.to_string_lossy(), "branch", "-D", branch])
             .output();
     }
-    ownership.preserved_note(worktree_path, branch)
+    ownership.preserved_note(repo_root, worktree_path, branch)
 }
 
 /// Resolve the repository root the dispatch cwd lives in.
