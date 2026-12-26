@@ -12,6 +12,11 @@
 # Same discipline as `publish: allow — <reason>`, which is per line and never
 # per file for exactly this reason.
 #
+# The gate looks here before it reads the subject, so a line also covers a
+# merge whose subject has a recognised form but is refused. A pull request that
+# merely contains a waived merge needs no line of its own; every other merge it
+# carries is still judged.
+#
 # COSMON_SKIP_PROVENANCE=1 still exists and still turns the whole gate off.
 # It is the wrong tool here: it would forgive this one merge by blinding the
 # gate to all 107.
@@ -28,3 +33,8 @@ a35dab72a191154e1b925ba97083214bfb134d88	forward merge of main into the worker b
 ea0ed8dc1d68110048b4cac649b5e4a047cb8e80	forward merge of main into the worker branch feat/task-20260927-be86 (refresh before harvest, 2026-09-28); same sign-off-hook subject pitfall as a35dab72. Not a harvest into main; the harvest itself keeps its own conforming subject.
 5432479bdc36934f83f508fa73b2e7879fefa9ee	GitHub PR #268 merge (chore/pre-done-just-quick), 2026-12-06. Carries one direct commit, 46df3eb2 `chore(config): pre_done = just quick` (plan 0085, operator decision): a one-line config change made by hand on a branch named chore/…, so no molecule fold exists in its chain. Landed through a pull request because main accepts only pull requests since 2026-12-05. Gated by the five required CI checks on the PR. Pilots now start PRs from feat/issue-<N> or feat/<mol_id>.
 98fff57dc8fb512ff580bccda5c32fa36e0450c6	GitHub PR #265 merge (docs/spec-w8-delivered), 2026-11-29. Its chain carries the molecule fold b1baefc5 `Merge branch 'feat/task-20261129-b853'` (commit 4dfaafeb, `docs: mark W8 delivered in the collaboration spec`), but the PR branch was named docs/… by hand instead of feat/task-20261129-b853, so the branch-name anchor cannot match the fold. Gated by the PR's CI. Pilots now start PRs from feat/issue-<N> or feat/<mol_id>.
+2ecdc576da83a5e31ec93ebb3422ffcb3369b6d7	GitHub PR #250 merge (fix/agy-pane-receipt-order), 2026-11-28. Carries one direct commit, e24f6659 `test: stop assuming stdout/stderr order in the agy pane receipt` (one file, crates/cosmon-transport/src/agy_pane.rs, +6/-4), made on a branch named fix/… by hand, so no molecule fold exists in its chain and the subject matches no accepted form.
+a93d9525988bafd52a51fc3b6f2fd551a61490c2	GitHub PR #261 merge (fix/rustsec-2026-0620), 2026-11-29. Its chain carries the molecule fold 340de7b0 `Merge branch 'feat/task-20261129-6a0b'` (commit e6e7f425, ed25519-dalek 3.x for RUSTSEC-2026-0620) followed by one direct commit, 6f36fb1f, which updates the cargo-vet exemptions in supply-chain/config.toml. The PR branch was named fix/… by hand instead of feat/task-20261129-6a0b, so the subject matches no accepted form.
+dca8ad2f0a016e4253c8da71b3938d9d50da1909	GitHub PR #263 merge (fix/fake-harness-etxtbsy), 2026-11-29. Carries one direct commit, 0b112933 `test: run the fake agy and dsh through /bin/sh to avoid ETXTBSY` (agy_pane.rs and dsh_pane.rs in crates/cosmon-transport/src, +16/-6), made on a branch named fix/… by hand, so no molecule fold exists in its chain and the subject matches no accepted form.
+c04d049edbc30ef3da347b5cbd4a4688eb6eb7b3	GitHub PR #275 merge (feat/task-20261212-f790), 2026-12-12. The branch has a molecule's name but its chain is two direct commits and no merge at all: 956bf764 (serde_json 1.0.157 for three RustSec advisories) and 5902df68 (cargo-vet audits covering that version). The fold `Merge branch 'feat/task-20261212-f790'` that the gate requires of such a branch does not exist.
+a2aef311be8da25939f5138428389a1aae71d75c	Base-sync of main INTO feat/task-20261208-67d7, 2026-12-09, taken from a local main ahead of the published trunk. Its incoming side 0238d7ca, the fold of task-20261208-6fe7, was therefore not on the trunk's first-parent chain; it reached main on 2026-12-11 as the second parent of a362678d (PR #272), before a7edbe52 (PR #273) landed this merge. The only file resolved by hand is CHANGELOG.md, both entries kept.
