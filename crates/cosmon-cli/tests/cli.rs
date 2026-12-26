@@ -2837,7 +2837,8 @@ acceptance = "done"
 // ---------- ADR-052 §D3 — CLI rename/merge deprecation notices ----------
 //
 // Each deprecated alias must emit a stderr notice pointing to its canonical
-// successor. Behaviour-identical to the old verb for one release cycle.
+// successor. The alias is kept for one release cycle and is not interchangeable
+// with `cs done --if-completed`, so the notice also names the by-hand successor.
 
 #[test]
 fn test_harvest_deprecation_notice_mentions_done_if_completed() {
@@ -2866,6 +2867,10 @@ fn test_harvest_deprecation_notice_mentions_done_if_completed() {
     assert!(
         stderr.contains("ADR-052"),
         "notice must cite governing ADR: {stderr}"
+    );
+    assert!(
+        stderr.contains("cs done task-20260419-deprec"),
+        "notice must name plain `cs done` for a by-hand merge: {stderr}"
     );
 }
 

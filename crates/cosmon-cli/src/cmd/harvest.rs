@@ -11,11 +11,13 @@
 //! could close the loop without duplicating merge logic.
 //!
 //! ADR-052 collapses the verb: `cs done` grows a `--if-completed` flag that
-//! provides the same "silent no-op when not-Completed" semantics. This
-//! module is kept as a thin wrapper for one release cycle so pre-existing
-//! tmux hooks and scripts keep working; it emits a stderr deprecation
-//! notice on every invocation. Internal callers (patrol sweeps) keep using
-//! [`harvest_one`] directly to avoid process re-exec overhead.
+//! provides a silent no-op when the molecule is not `Completed`. Unlike
+//! `cs done --if-completed`, a hand-typed harvest merges a molecule held
+//! for a train (see [`run`]). This module is kept as a thin wrapper for one
+//! release cycle so pre-existing tmux hooks and scripts keep working; it
+//! emits a stderr deprecation notice on every invocation. Internal callers
+//! (patrol sweeps) keep using [`harvest_one`] directly to avoid process
+//! re-exec overhead.
 //!
 //! # Semantics
 //!
@@ -152,14 +154,18 @@ impl HarvestOutcome {
 
 /// Execute the deprecated `harvest` command.
 ///
-/// Emits a stderr deprecation notice, then runs the same logic as before.
-/// Callers should migrate to `cs done --if-completed <mol>`, which carries
-/// byte-identical semantics (ADR-052 §D3). The alias will be removed after
-/// one release cycle.
+/// Emits a stderr deprecation notice, then runs the harvest logic of the
+/// module doc. The two verbs differ for a molecule held for a train
+/// (`no-auto-harvest`, `harvest_to:*`): a hand-typed harvest merges it
+/// through plain `cs done`, whereas `cs done --if-completed` answers
+/// `reserved` (ADR-052 §D3). Scripts and hooks should use `--if-completed`;
+/// a by-hand merge uses `cs done <mol>`. The alias will be removed after one
+/// release cycle.
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     eprintln!(
-        "cs harvest: deprecated — use `cs done --if-completed {}` instead (ADR-052 §D3). \
-         This alias will be removed after one release cycle.",
+        "cs harvest: deprecated, to be removed after one release cycle (ADR-052 §D3). \
+         In scripts use `cs done --if-completed {0}`; to merge by hand, even a molecule \
+         held for a train, use `cs done {0}`.",
         args.molecule
     );
 
