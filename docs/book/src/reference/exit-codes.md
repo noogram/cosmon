@@ -52,6 +52,11 @@ commands. Errors under `--json` are emitted to `stderr` as
 | `95` | `cs wait` stopped: the molecule is outside the target set and its worker is gone (same liveness as the dead workers of `cs status`). The output gives the worker's exit code and reason, or `unknown`; `--json` carries them in `worker_gone`. |
 | `124` | `cs run --timeout` or `cs wait --timeout` reached its deadline. |
 
+`cs complete` exits `1` if any molecule fails. It still processes the rest of
+the batch, completes eligible molecules and reports each result before listing
+the failed IDs on stderr. An already completed molecule counts as a success
+(exit `0`). A log or briefing write can fail after the status was saved.
+
 Codes `70` to `78` are the nine **harvest door refusals** of `cs done`, with the
 same labels on the wire (`POST /v1/molecules/{id}/done`). Codes `90` to `94`
 and `124` are the named stops of `cs run`.

@@ -52,7 +52,7 @@ SEE ALSO: cs run (DAG walk), cs done (teardown), cs wait (block on completion).
 * `--no-worktree` — Skip git worktree creation (use current directory)
 * `--dry-run` — Skip tmux session — print the prompt to stdout instead
 * `--permission-mode <PERMISSION_MODE>` — Permission mode for Claude (default: based on molecule kind)
-* `--force` — Boolean flag: reclaim the molecule's live tmux session and respawn the worker. Also thaws a frozen molecule, returning it to `running`. Required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged: the dispatch claim outlives the worker
+* `--force` — Boolean flag: reclaim the molecule's live tmux session and respawn the worker. Also thaws a frozen molecule, returning it to `running`. Required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged: the dispatch claim outlives the worker. If the new worker does not start, the existing worktree, branch and uncommitted files are kept
 * `--if-needed` — Succeed without spawning when the molecule already has a live worker whose recorded adapter and model match the ones passed here: print `already dispatched to <session> (adapter <a>, model <m>)` and exit 0, changing nothing. Only `--adapter` / `--model` given explicitly are compared. A different adapter or model, or a dead worker, fails as without this flag (a dead worker is reclaimed with `--force`). Conflicts with `--force`
 * `--resume` — Continue the molecule's interrupted in-process (`openai` / `anthropic`) attempt from its last complete tool-result checkpoint instead of starting a fresh log. Use with `--force` to thaw a frozen molecule.
 
