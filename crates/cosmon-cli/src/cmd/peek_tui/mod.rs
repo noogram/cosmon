@@ -368,7 +368,7 @@ pub(crate) fn whisper_fresh_within(
 }
 
 /// Cached enrichment fields for a molecule row, invalidated by state.json
-/// mtime change. Avoids re-reading molecule state and formula TOML on every
+/// replacement or modification. Avoids re-reading molecule state and formula TOML on every
 /// reload tick when nothing changed (Phase 3).
 #[derive(Clone)]
 struct CachedEnrichment {
@@ -384,12 +384,8 @@ struct CachedEnrichment {
     last_progress_at: Option<DateTime<Utc>>,
     energy_budget: Option<(u32, u32)>,
     trust_score: Option<u8>,
-    /// Index of the molecule's active step. Not rendered directly — it is
-    /// the input the unconditional stall evaluation needs to look up the
-    /// step's wall-clock budget in `formula_cache`. Cached so that a
-    /// cache-hit tick can still decide the heartbeat without re-reading
-    /// `state.json` (delib-20260716-a2f1 C2).
-    current_step: usize,
+    /// Identify the exact parsed state without retaining its contents after removal.
+    source: std::sync::Weak<cosmon_state::MoleculeData>,
 }
 
 /// Fleet-level tally of the worker roster versus live tmux ground truth.
@@ -1262,9 +1258,8 @@ struct App {
     status_msg: String,
 
     // --- Phase 3: mtime-gated reload, background reload, adaptive polling ---
-    /// Mtime-gated enrichment cache: `mol_id -> (mtime, cached)`.
-    /// Skips re-reading state.json + formula TOML for unchanged molecules.
-    enrichment_cache: std::collections::HashMap<String, (SystemTime, CachedEnrichment)>,
+    /// Reuse derived fields while the listing retains the same parsed state.
+    enrichment_cache: std::collections::HashMap<String, CachedEnrichment>,
     /// Incremental journal folds, one per state dir, shared with the
     /// background reload thread: each refresh reads only what `events.jsonl`
     /// gained since the last one (issue #116).
@@ -1454,7 +1449,7 @@ impl App {
         }
     }
 
-    /// Apply a reload result: enrich rows (with mtime + formula caches),
+    /// Apply a reload result: enrich rows (with listing + formula caches),
     /// sort, and restore selection. Shared by sync and background paths.
     fn apply_reload(
         &mut self,
@@ -1472,7 +1467,7 @@ impl App {
             .selected()
             .and_then(|i| self.rows.get(i).map(|r| r.mol_id.clone()));
 
-        // Enrich each row with detail fields, using the mtime + formula
+        // Enrich each row with detail fields, using the listing + formula
         // caches to skip re-reading unchanged molecules (Phase 3, items 8/S3).
         self.enrich_rows(&mut rows);
 
@@ -1514,7 +1509,10 @@ impl App {
         self.presence = scanned
             .into_iter()
             .filter(|p| p.heartbeat_at.is_some())
-            .filter(|p| p.age(now).is_some_and(|s| s < 24 * 3600))
+            .filter(|p| {
+                p.age(now)
+                    .is_some_and(|s| s < presence_reader::RETENTION.num_seconds())
+            })
             .collect();
     }
 
@@ -1585,9 +1583,6 @@ impl App {
         });
     }
 
-    /// Enrich rows with detail fields from disk, using mtime-gated caching
-    /// to skip unchanged molecules and a formula cache for TOML reads that
-    /// never change at runtime.
     /// Fold every visible molecule's adapter/model selection out of the
     /// fleet event logs into a `mol_id -> AdapterAttribution` map.
     ///
@@ -1646,6 +1641,12 @@ impl App {
         // zero-I/O core — keeps the fold pure and shared; the reasoning
         // effort is never back-filled from the current config.
         let adapter_map = self.fold_adapter_attributions(rows);
+        self.enrichment_cache
+            .retain(|_, cached| cached.source.strong_count() > 0);
+        let listings = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for row in rows.iter_mut() {
             if let Some(att) = adapter_map.get(&row.mol_id) {
                 row.adapter = att.clone();
@@ -1659,125 +1660,103 @@ impl App {
             let Some(sd) = self.row_state_dirs.get(&row.mol_id) else {
                 continue;
             };
-            let Ok(mid) = cosmon_core::id::MoleculeId::new(row.mol_id.clone()) else {
+            let Some(listing) = listings.get(sd) else {
                 continue;
             };
-            let store = FileStore::new(sd);
-            let mol_dir = store.molecule_dir(&mid);
+            let Some((mol_dir, mol)) = listing.get(&row.mol_id) else {
+                continue;
+            };
             row.whisper_fresh = whisper_fresh_within(
                 &mol_dir.join("whispers.jsonl"),
                 Utc::now(),
                 WHISPER_FRESH_WINDOW,
             );
-            let state_path = mol_dir.join("state.json");
-
-            // Mtime-gated cache: skip re-reading state.json if unchanged.
-            let current_mtime = std::fs::metadata(&state_path)
-                .and_then(|m| m.modified())
-                .ok();
-            // `current_step` is threaded out of both branches (fresh read or
-            // cache) so the stall evaluation below runs on every tick, not
-            // only on cache misses (delib-20260716-a2f1 C2).
-            let mut current_step: Option<usize> = None;
-            if let Some(mtime) = current_mtime {
-                if let Some((cached_mtime, cached)) = self.enrichment_cache.get(&row.mol_id) {
-                    if *cached_mtime == mtime {
-                        apply_cached_enrichment(row, cached);
-                        current_step = Some(cached.current_step);
-                    }
+            let source = std::sync::Arc::downgrade(mol);
+            if let Some(cached) = self
+                .enrichment_cache
+                .get(&row.mol_id)
+                .filter(|cached| cached.source.ptr_eq(&source))
+            {
+                apply_cached_enrichment(row, cached);
+            } else {
+                row.last_progress_at = mol.last_progress_at;
+                row.topic = mol.display_topic().map(ToString::to_string);
+                row.mission_description = mol
+                    .variables
+                    .get("description")
+                    .filter(|description| !description.is_empty())
+                    .cloned();
+                row.formula = mol.formula_id.to_string();
+                row.kind = mol
+                    .kind
+                    .as_ref()
+                    .map(|k| format!("{k:?}").to_lowercase())
+                    .unwrap_or_default();
+                row.blocked_by = mol
+                    .blocked_by()
+                    .into_iter()
+                    .map(|bid| {
+                        let status = listing
+                            .get(bid.as_str())
+                            .map(|(_, m)| format!("{:?}", m.status).to_lowercase())
+                            .unwrap_or_else(|| "?".to_owned());
+                        (bid.to_string(), status)
+                    })
+                    .collect();
+                if row.worker_name.is_none() {
+                    row.worker_name = mol.assigned_worker.as_ref().map(|w| w.as_str().to_owned());
                 }
-            }
-
-            // Cache miss — read from disk and cache the result.
-            if current_step.is_none() {
-                if let Ok(mol) = store.load_molecule(&mid) {
-                    current_step = Some(mol.current_step);
-                    row.last_progress_at = mol.last_progress_at;
-                    row.topic = mol.display_topic().map(ToString::to_string);
-                    row.mission_description = mol
-                        .variables
-                        .get("description")
-                        .filter(|description| !description.is_empty())
-                        .cloned();
-                    row.formula = mol.formula_id.to_string();
-                    row.kind = mol
-                        .kind
-                        .as_ref()
-                        .map(|k| format!("{k:?}").to_lowercase())
-                        .unwrap_or_default();
-                    row.blocked_by = mol
-                        .blocked_by()
-                        .into_iter()
-                        .map(|bid| {
-                            let status = store
-                                .load_molecule(bid)
-                                .map(|m| format!("{:?}", m.status).to_lowercase())
-                                .unwrap_or_else(|_| "?".to_owned());
-                            (bid.to_string(), status)
-                        })
-                        .collect();
-                    if row.worker_name.is_none() {
-                        row.worker_name =
-                            mol.assigned_worker.as_ref().map(|w| w.as_str().to_owned());
+                row.tags = mol.tags.iter().map(ToString::to_string).collect();
+                row.created_at_utc = Some(mol.created_at);
+                row.energy_budget = mol.energy_budget.map(|b| (b.remaining, b.cap));
+                // Read lineage-coverage score from `verify-report.md`
+                // (task-20260412-b606). The file is tiny (a few KB at
+                // most), so a fresh read per reload is cheap and keeps
+                // the TRUST column honest when the operator re-runs
+                // `cs verify` between ticks.
+                row.trust_score = trust::load_report(mol_dir).and_then(|r| r.coverage_pct());
+                // Formula cache: read once, reload on mtime change
+                // (delib-b8c6 P1/C5). The cost of a stat() call per row is
+                // negligible compared to a full TOML parse, and it keeps
+                // `cs peek` honest when a formula is edited live.
+                let formulas_dir = cosmon_filestore::resolve_formulas_dir_from(sd);
+                let fp = formulas_dir.join(format!("{}.formula.toml", mol.formula_id));
+                let fp_mtime = std::fs::metadata(&fp).and_then(|m| m.modified()).ok();
+                let cache_hit = matches!(
+                    (self.formula_cache.get(&fp), fp_mtime),
+                    (Some((cached_mtime, _)), Some(cur)) if *cached_mtime == cur
+                );
+                if cache_hit {
+                    if let Some((_, formula)) = self.formula_cache.get(&fp) {
+                        formula.tier.badge().clone_into(&mut row.tier_badge);
                     }
-                    row.tags = mol.tags.iter().map(ToString::to_string).collect();
-                    row.created_at_utc = Some(mol.created_at);
-                    row.energy_budget = mol.energy_budget.map(|b| (b.remaining, b.cap));
-                    // Read lineage-coverage score from `verify-report.md`
-                    // (task-20260412-b606). The file is tiny (a few KB at
-                    // most), so a fresh read per reload is cheap and keeps
-                    // the TRUST column honest when the operator re-runs
-                    // `cs verify` between ticks.
-                    row.trust_score = trust::load_report(&store.molecule_dir(&mid))
-                        .and_then(|r| r.coverage_pct());
-                    // Formula cache: read once, reload on mtime change
-                    // (delib-b8c6 P1/C5). The cost of a stat() call per row is
-                    // negligible compared to a full TOML parse, and it keeps
-                    // `cs peek` honest when a formula is edited live.
-                    let formulas_dir = cosmon_filestore::resolve_formulas_dir_from(sd);
-                    let fp = formulas_dir.join(format!("{}.formula.toml", mol.formula_id));
-                    let fp_mtime = std::fs::metadata(&fp).and_then(|m| m.modified()).ok();
-                    let cache_hit = matches!(
-                        (self.formula_cache.get(&fp), fp_mtime),
-                        (Some((cached_mtime, _)), Some(cur)) if *cached_mtime == cur
-                    );
-                    if cache_hit {
-                        if let Some((_, formula)) = self.formula_cache.get(&fp) {
-                            formula.tier.badge().clone_into(&mut row.tier_badge);
-                        }
-                    } else if let Ok(toml_text) = std::fs::read_to_string(&fp) {
-                        if let Ok(formula) = cosmon_core::formula::Formula::parse(&toml_text) {
-                            formula.tier.badge().clone_into(&mut row.tier_badge);
-                            if let Some(m) = fp_mtime {
-                                self.formula_cache.insert(fp.clone(), (m, formula));
-                            }
+                } else if let Ok(toml_text) = std::fs::read_to_string(&fp) {
+                    if let Ok(formula) = cosmon_core::formula::Formula::parse(&toml_text) {
+                        formula.tier.badge().clone_into(&mut row.tier_badge);
+                        if let Some(m) = fp_mtime {
+                            self.formula_cache.insert(fp.clone(), (m, formula));
                         }
                     }
-                    // Cache the enrichment for next tick.
-                    if let Some(mtime) = current_mtime {
-                        self.enrichment_cache.insert(
-                            row.mol_id.clone(),
-                            (
-                                mtime,
-                                CachedEnrichment {
-                                    topic: row.topic.clone(),
-                                    mission_description: row.mission_description.clone(),
-                                    formula: row.formula.clone(),
-                                    tier_badge: row.tier_badge.clone(),
-                                    kind: row.kind.clone(),
-                                    blocked_by: row.blocked_by.clone(),
-                                    worker_name: row.worker_name.clone(),
-                                    tags: row.tags.clone(),
-                                    created_at_utc: row.created_at_utc,
-                                    last_progress_at: row.last_progress_at,
-                                    energy_budget: row.energy_budget,
-                                    trust_score: row.trust_score,
-                                    current_step: mol.current_step,
-                                },
-                            ),
-                        );
-                    }
                 }
+                // Cache the enrichment for next tick.
+                self.enrichment_cache.insert(
+                    row.mol_id.clone(),
+                    CachedEnrichment {
+                        source,
+                        topic: row.topic.clone(),
+                        mission_description: row.mission_description.clone(),
+                        formula: row.formula.clone(),
+                        tier_badge: row.tier_badge.clone(),
+                        kind: row.kind.clone(),
+                        blocked_by: row.blocked_by.clone(),
+                        worker_name: row.worker_name.clone(),
+                        tags: row.tags.clone(),
+                        created_at_utc: row.created_at_utc,
+                        last_progress_at: row.last_progress_at,
+                        energy_budget: row.energy_budget,
+                        trust_score: row.trust_score,
+                    },
+                );
             }
 
             // delib-1b02 (M2): promote the heartbeat to `Stalled` when the
@@ -1795,17 +1774,15 @@ impl App {
             // (`last_progress_at`, `current_step`) and `formula_cache` is keyed
             // by path, so this costs no new I/O.
             if row.status == "running" {
-                if let Some(step_idx) = current_step {
-                    let fp = cosmon_filestore::resolve_formulas_dir_from(sd)
-                        .join(format!("{}.formula.toml", row.formula));
-                    if let Some((_, formula)) = self.formula_cache.get(&fp) {
-                        let budget = formula
-                            .steps
-                            .get(step_idx)
-                            .map(cosmon_core::formula::Step::stall_timeout_minutes);
-                        if is_stalled_by_progress(row.last_progress_at, budget, Utc::now()) {
-                            row.heartbeat = HeartbeatTier::Stalled;
-                        }
+                let fp = cosmon_filestore::resolve_formulas_dir_from(sd)
+                    .join(format!("{}.formula.toml", row.formula));
+                if let Some((_, formula)) = self.formula_cache.get(&fp) {
+                    let budget = formula
+                        .steps
+                        .get(mol.current_step)
+                        .map(cosmon_core::formula::Step::stall_timeout_minutes);
+                    if is_stalled_by_progress(row.last_progress_at, budget, Utc::now()) {
+                        row.heartbeat = HeartbeatTier::Stalled;
                     }
                 }
             }
@@ -6899,6 +6876,13 @@ mod tests {
         state_dirs.insert(mol_id.to_owned(), state_dir.clone());
         let mut app = App::for_test(Vec::new(), state_dirs);
 
+        super::snapshot_molecules(
+            &FileStore::new(&state_dir),
+            &Default::default(),
+            Some(&app.listings),
+        )
+        .unwrap();
+
         // The tmux-derived heartbeat every tick starts from — `snapshot_to_rows`
         // rebuilds it fresh from the session, and it reads `Active` because
         // attaching to the pane bumps it. This is precisely the lie the stall
@@ -7278,7 +7262,7 @@ mod tests {
             last_progress_at: None,
             energy_budget: Some((42, 100)),
             trust_score: Some(87),
-            current_step: 1,
+            source: std::sync::Weak::new(),
         };
         super::apply_cached_enrichment(&mut row, &cached);
         assert_eq!(row.topic, Some("test topic".into()));

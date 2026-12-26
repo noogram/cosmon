@@ -58,7 +58,11 @@ impl PresenceEntry {
     }
 }
 
-/// Scan the presence directory and return every parseable entry.
+/// Presence writers stamp the heartbeat at write time. Use the same
+/// horizon for the cheap file check and the authoritative heartbeat check.
+pub(super) const RETENTION: Duration = Duration::hours(24);
+
+/// Scan recent presence files and return every parseable entry.
 ///
 /// Returns an empty vector if the directory does not exist. Never errors:
 /// presence is advisory and must not block the TUI.
@@ -74,6 +78,7 @@ fn scan_with(
     let Ok(read) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let cutoff = std::time::SystemTime::from(Utc::now() - RETENTION);
     let mut out = Vec::new();
     for entry in read.flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -81,6 +86,13 @@ fn scan_with(
         }
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|mtime| mtime < cutoff)
+        {
             continue;
         }
         if let Some(p) = parse(&path) {
