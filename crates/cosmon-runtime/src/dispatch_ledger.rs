@@ -899,6 +899,32 @@ mod tests {
         check_registry_rollback("fleet.runtime.json")
     }
 
+    /// The qualified rollback reads the registry before rewriting it: a damaged
+    /// runtime half must be reported, not overwritten with a partial fleet.
+    #[test]
+    fn registry_incarnation_rollback_reports_damaged_runtime_file(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, mol) = fixture();
+        let state = dir.path().join("state");
+        let worker = WorkerId::new("first")?;
+        let (dispatched, _) =
+            commit_dispatch(&store, &mol, &record(&worker, &adapter(), dir.path()))?;
+        let expected = dispatched.process.as_ref().ok_or("missing dispatch")?;
+        let before = truncate_registry(&state, "fleet.runtime.json")?;
+
+        let result = rollback_dispatch_incarnation(&store, &mol, expected);
+        let DispatchRollbackResult::MoleculeRestoredFleetCleanupFailed { error } = result else {
+            return Err(format!("expected partial rollback, got {result:?}").into());
+        };
+        assert!(error.to_string().contains("fleet.runtime.json"), "{error}");
+        assert_eq!(registry_bytes(&state), before);
+        let restored = store.load_molecule(&mol.id)?;
+        assert_eq!(restored.status, mol.status);
+        assert!(restored.process.is_none());
+        assert!(restored.assigned_worker.is_none());
+        Ok(())
+    }
+
     #[test]
     fn registry_first_dispatch_creates_files() -> Result<(), Box<dyn std::error::Error>> {
         let (dir, store, mol) = fixture();
