@@ -526,6 +526,7 @@ fn write_create_only(path: &Path, bytes: &[u8]) -> io::Result<bool> {
 }
 
 /// Keep private records isolated without changing access to shared molecules.
+#[derive(Clone, Copy)]
 pub(crate) enum WriteMode {
     /// Restrict both the record and its containing directory to the owner.
     Private,
