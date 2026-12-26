@@ -118,6 +118,8 @@ pub const COMPLETE: &str = "EXAMPLES:
 
 Idempotent Active→Completed transition. Worker-callable. Does NOT merge
 the branch or teardown the tmux session — use `cs done` for that.
+Exits 1 if any molecule fails. An already completed molecule counts
+as a success (exit 0).
 
 SEE ALSO: cs done (merge + teardown), cs evolve (advance one step).";
 

@@ -24,6 +24,7 @@ this stage.
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 - fix: The provenance gate (`scripts/check-provenance.sh`) looks a merge up in `docs/provenance-waivers.tsv` before reading its subject, and accepts a waived merge inside the pull request that carries it; five merges already on main get a line.
 
+- fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 - chore: Extend the RUSTSEC-2026-0543 (chrono, unmaintained) exception in `deny.toml` to 2027-03-31; no patched version exists.
 
