@@ -162,8 +162,8 @@ fn run_init(ctx: &Context, args: &InitArgs) -> anyhow::Result<()> {
     let output_path = if let Some(ref path) = args.output {
         path.clone()
     } else {
-        // resolve_state_dir returns .cosmon/state/ — parent is .cosmon/
-        let state_dir = cosmon_filestore::resolve_state_dir(None);
+        // The selected store is normally .cosmon/state/ — parent is .cosmon/
+        let state_dir = ctx.select(None, None).state;
         let cosmon_dir = state_dir
             .parent()
             .map(Path::to_path_buf)
@@ -254,10 +254,10 @@ pub(crate) fn template_has_changeme_workdir(content: &str) -> bool {
 /// This is the CLI-side I/O layer; all parsing and composition is pure and
 /// lives in [`cosmon_core::fleet`].
 fn run_resolve(ctx: &Context, args: &ResolveArgs) -> anyhow::Result<()> {
+    let state_dir = ctx.select(None, None).state;
     let master_path = if let Some(p) = args.path.clone() {
         p
     } else {
-        let state_dir = cosmon_filestore::resolve_state_dir(None);
         state_dir.parent().map_or_else(
             || PathBuf::from(".cosmon/fleet.toml"),
             |d| d.join("fleet.toml"),
@@ -270,7 +270,6 @@ fn run_resolve(ctx: &Context, args: &ResolveArgs) -> anyhow::Result<()> {
     // carries an advisory `organization_type` (delib-20260509-18df §D-C).
     // Best-effort: a missing state dir or a write failure does not break
     // the resolve.
-    let state_dir = cosmon_filestore::resolve_state_dir(None);
     cosmon_state::event_log::emit_fleet_typed(
         &state_dir,
         &flat.name,

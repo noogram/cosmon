@@ -119,7 +119,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
 fn run_journal(ctx: &Context, args: &JournalArgs) -> anyhow::Result<()> {
     let molecule = cosmon_core::id::MoleculeId::new(&args.molecule)
         .map_err(|e| anyhow::anyhow!("invalid molecule id `{}`: {e}", args.molecule))?;
-    let state_dir = cosmon_filestore::resolve_state_dir(args.ops_dir.as_deref());
+    let state_dir = ctx.select(args.ops_dir.as_deref(), None).state;
     let journal = cosmon_state::journal::MoleculeJournal::project_from_state_dir(
         state_dir.as_path(),
         &molecule,
@@ -135,9 +135,9 @@ fn run_journal(ctx: &Context, args: &JournalArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve the `events.jsonl` path from the args or walk-up discovery.
-fn events_path(ops_dir: Option<&PathBuf>) -> PathBuf {
-    let state_dir = cosmon_filestore::resolve_state_dir(ops_dir.map(PathBuf::as_path));
+/// Resolve the `events.jsonl` path from the args or the global state selection.
+fn events_path(ctx: &Context, ops_dir: Option<&std::path::Path>) -> PathBuf {
+    let state_dir = ctx.select(ops_dir, None).state;
     state_dir.join("events.jsonl")
 }
 
@@ -169,8 +169,8 @@ fn event_type_tag(event: &EventV2) -> &'static str {
 // tail
 // ---------------------------------------------------------------------------
 
-fn run_tail(_ctx: &Context, args: &TailArgs) -> anyhow::Result<()> {
-    let path = events_path(args.ops_dir.as_ref());
+fn run_tail(ctx: &Context, args: &TailArgs) -> anyhow::Result<()> {
+    let path = events_path(ctx, args.ops_dir.as_deref());
     if !path.exists() {
         println!("No events log found at {}", path.display());
         return Ok(());
@@ -215,7 +215,7 @@ fn run_tail(_ctx: &Context, args: &TailArgs) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 fn run_query(ctx: &Context, args: &QueryArgs) -> anyhow::Result<()> {
-    let path = events_path(args.ops_dir.as_ref());
+    let path = events_path(ctx, args.ops_dir.as_deref());
     if !path.exists() {
         if ctx.json {
             println!("[]");
@@ -299,7 +299,7 @@ fn run_query(ctx: &Context, args: &QueryArgs) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 fn run_stats(ctx: &Context, args: &StatsArgs) -> anyhow::Result<()> {
-    let path = events_path(args.ops_dir.as_ref());
+    let path = events_path(ctx, args.ops_dir.as_deref());
     if !path.exists() {
         if ctx.json {
             println!("{{}}");
@@ -356,7 +356,7 @@ fn run_stats(ctx: &Context, args: &StatsArgs) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 fn run_validate(ctx: &Context, args: &ValidateArgs) -> anyhow::Result<()> {
-    let path = events_path(args.ops_dir.as_ref());
+    let path = events_path(ctx, args.ops_dir.as_deref());
     if !path.exists() {
         if ctx.json {
             println!(r#"{{"valid":true,"lines":0,"errors":[]}}"#);

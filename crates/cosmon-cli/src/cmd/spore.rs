@@ -308,7 +308,8 @@ fn run_run(ctx: &Context, args: &RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let store_dir = cosmon_filestore::resolve_state_dir(args.store_dir.as_deref());
+    let selection = ctx.select(args.store_dir.as_deref(), None);
+    let store_dir = selection.state.as_path();
 
     // Run-scoped output home (ADR-161). Mint a germination id and hand every
     // node its output directory under `<state>/spore-runs/<germination-id>/`, so
@@ -322,13 +323,13 @@ fn run_run(ctx: &Context, args: &RunArgs) -> anyhow::Result<()> {
     // directory it names is created only AFTER the gate authorizes germination
     // (below). A refused run must leave zero durable trace.
     let germination_id = mint_germination_id();
-    let run_dir = cosmon_core::spore::run_dir(&store_dir, &germination_id);
+    let run_dir = cosmon_core::spore::run_dir(store_dir, &germination_id);
     cosmon_core::spore::inject_run_outputs(&mut calls, &run_dir)?;
 
     // Active containment refusal, not a dormant detector: every handed
     // `output_dir` must be inside the run home and outside the two documented
     // anti-pattern homes (the spore definition tree, the repo root).
-    let repo_root = galaxy_root_for(&store_dir)?;
+    let repo_root = galaxy_root_for(store_dir)?;
     for call in &calls {
         let Some(out) = call.vars.get(cosmon_core::spore::OUTPUT_DIR_VAR) else {
             continue;
@@ -400,20 +401,20 @@ fn run_run(ctx: &Context, args: &RunArgs) -> anyhow::Result<()> {
                 .map(|out| (call.alias.clone(), std::path::PathBuf::from(out)))
         })
         .collect();
-    cosmon_cli::spore_containment::provision_contained_node_dirs(&store_dir, &run_dir, &node_homes)
+    cosmon_cli::spore_containment::provision_contained_node_dirs(store_dir, &run_dir, &node_homes)
         .map_err(|breach| {
             anyhow::anyhow!("{breach}; refusing to germinate (ADR-161, defect B2)")
         })?;
 
     let fleet_id =
         FleetId::new(&args.fleet).map_err(|e| anyhow::anyhow!("invalid fleet id: {e}"))?;
-    let (project_id, energy_default) = resolve_project_context(ctx);
+    let (project_id, energy_default) = resolve_project_context(&selection);
 
     let results = germinate(
         &calls,
         &spore.review,
         &manifest_dir,
-        &store_dir,
+        &selection,
         &fleet_id,
         project_id.as_ref(),
         energy_default,
@@ -469,13 +470,6 @@ fn step_pins(
 /// when the registry copy agrees with the bundle. This is a warning and not a
 /// refusal on purpose: germinating without pins is a degraded run, not an
 /// invalid one, and the operator may be installing the formulas next.
-fn unreachable_pin_warning(formula: &cosmon_core::formula::Formula) -> Option<String> {
-    pin_warning_against_registry(formula, &cosmon_filestore::resolve_formulas_dir(None))
-}
-
-/// [`unreachable_pin_warning`] against an explicit registry directory — the
-/// whole decision, with the one process-global read (walk-up discovery)
-/// hoisted out so it can be exercised directly.
 fn pin_warning_against_registry(
     formula: &cosmon_core::formula::Formula,
     registry_dir: &Path,
@@ -544,7 +538,7 @@ fn germinate(
     calls: &[NucleateCall],
     review: &cosmon_core::fleet::CrossProviderReview,
     manifest_dir: &Path,
-    store_dir: &Path,
+    selection: &super::Selection,
     fleet_id: &FleetId,
     project_id: Option<&cosmon_core::id::ProjectId>,
     energy_budget_cap: u32,
@@ -596,7 +590,7 @@ fn germinate(
         // run falls back to the adapter default. Say so here, once per
         // formula, while an operator is still watching the terminal.
         if unpinnable.insert(formula.name.to_string()) {
-            if let Some(reason) = unreachable_pin_warning(&formula) {
+            if let Some(reason) = pin_warning_against_registry(&formula, &selection.formulas) {
                 eprintln!("warning: {reason}");
             }
         }
@@ -606,7 +600,7 @@ fn germinate(
             kind: None,
             blocked_by: &blocked_by,
             fleet_id,
-            store_dir,
+            selection,
             project_id,
             tags: &warm,
             energy_budget_cap,
@@ -743,7 +737,7 @@ fn run_install(ctx: &Context, args: &InstallArgs) -> anyhow::Result<()> {
         }
     }
 
-    let registry_dir = cosmon_filestore::resolve_formulas_dir(args.formulas_dir.as_deref());
+    let registry_dir = ctx.select(None, args.formulas_dir.as_deref()).formulas;
     let dest = resolve_install_dest(args.dest.as_deref(), &registry_dir, &spore.name)?;
     let planned = plan_formulas(&spore, &bundle_dir, &registry_dir)?;
 
@@ -1288,8 +1282,10 @@ fn seal_label(spore: &Spore) -> &'static str {
 
 /// Resolve project id and the default step budget from `.cosmon/config.toml`,
 /// falling back to defaults for legacy projects.
-fn resolve_project_context(ctx: &Context) -> (Option<cosmon_core::id::ProjectId>, u32) {
-    let config_path = super::resolve_config_from_context(ctx);
+fn resolve_project_context(
+    selection: &super::Selection,
+) -> (Option<cosmon_core::id::ProjectId>, u32) {
+    let config_path = selection.config_path();
     let loaded = cosmon_filestore::load_project_config(&config_path).ok();
     let project_id = loaded.as_ref().and_then(|c| c.project.project_id.clone());
     let energy = loaded
@@ -1809,7 +1805,11 @@ acceptance = "any evidence"
             &calls,
             &cosmon_core::fleet::CrossProviderReview::default(),
             &manifest_dir,
-            store.path(),
+            &super::super::Selection {
+                state: store.path().to_owned(),
+                origin: cosmon_filestore::StateDirOrigin::Explicit,
+                formulas: manifest_dir.join("formulas"),
+            },
             &fleet,
             None,
             100,

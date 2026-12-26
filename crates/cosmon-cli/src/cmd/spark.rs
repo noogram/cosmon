@@ -20,7 +20,7 @@
 //! cs spark "réunion demain : revoir le pitch"
 //! ```
 //!
-//! The command is a thin wrapper over [`super::nucleate::run`]: it fills
+//! The command is a thin wrapper over `super::nucleate::run_selected`: it fills
 //! a [`super::nucleate::Args`] with `formula = "spark"`, `kind = "idea"`,
 //! `tag = temp:hot`, `--var topic=<text>`, and a derived `nucleon_id`.
 //! The remaining nucleation machinery (prompt-seal, event emission,
@@ -103,11 +103,13 @@ pub struct Args {
     #[arg(long, default_value = "spark")]
     pub formula: String,
 
-    /// Path to the formulas directory (defaults to walk-up discovery).
+    /// Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set,
+    /// use `formulas/` beside the explicit state directory when `config.toml`
+    /// is present there. Otherwise search ancestors, then the global registry.
     #[arg(long, value_name = "DIR")]
     pub formulas_dir: Option<PathBuf>,
 
-    /// Path to the state store root (defaults to walk-up discovery).
+    /// State directory. Overrides `--config`.
     #[arg(long, value_name = "DIR")]
     pub store_dir: Option<PathBuf>,
 }
@@ -115,7 +117,7 @@ pub struct Args {
 /// Execute the `spark` command.
 ///
 /// # Errors
-/// Propagates any error from [`super::nucleate::run`] — malformed tags,
+/// Propagates any error from `super::nucleate::run_selected` — malformed tags,
 /// missing formula, disk failure on the nucleate path, etc.
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     let tags = if args.tags.is_empty() {
@@ -142,8 +144,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     na.kind = Some(args.kind.clone());
     na.tags = tags;
     na.vars = vars_strs;
-    na.formulas_dir.clone_from(&args.formulas_dir);
-    na.store_dir.clone_from(&args.store_dir);
+    let selection = ctx.select(args.store_dir.as_deref(), args.formulas_dir.as_deref());
     // Sparks are orphan top-level intents by default; the env-driven
     // auto-parent contract would attach a spurious DecayedFrom edge
     // when a worker happens to shell out `cs spark` from inside its
@@ -157,11 +158,10 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     // of the spark text (stable across re-runs) so a deduplicated
     // analysis can join across days.
     {
-        let state_dir = cosmon_filestore::resolve_state_dir(args.store_dir.as_deref());
         let spark_id = spark_id_from_text(&args.text);
         let content_hash = blake3_hex_prefix(&args.text);
         crate::operator_event::emit_operator_spark(
-            &state_dir,
+            &selection.state,
             &spark_id,
             "cli",
             &content_hash,
@@ -170,7 +170,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         );
     }
 
-    super::nucleate::run(ctx, &na)
+    super::nucleate::run_selected(ctx, &na, &selection)
 }
 
 /// BLAKE3 hex prefix (16 chars) of a string — used for the

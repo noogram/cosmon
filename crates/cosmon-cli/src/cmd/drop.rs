@@ -23,8 +23,8 @@
 //!    `echo "..." | cs drop`.
 //! 2. **`--galaxy <name>`.** Resolves a galaxy by name via
 //!    [`cosmon_registry::TomlGalaxyIndex`] and points the nucleation at
-//!    that galaxy's `.cosmon/state/` store. Without the flag, the
-//!    current walk-up discovery decides (same behaviour as `cs spark`).
+//!    that galaxy's `.cosmon/state/` store. Without the flag, selection
+//!    follows `cs spark`.
 //! 3. **Default tags `temp:hot` + `source:drop`.** The `source:drop`
 //!    tag separates chord-originated sparks from other surfaces
 //!    (`source:shortcut`, `source:session-note`, …) for later triage.
@@ -61,9 +61,8 @@ pub struct Args {
     /// ([`TomlGalaxyIndex`]).
     ///
     /// When set, the resolved `Galaxy.path` becomes the store root
-    /// (`<path>/.cosmon/state/`) for this nucleation. Without it,
-    /// cosmon's usual walk-up discovery picks the galaxy from the
-    /// current working directory.
+    /// (`<path>/.cosmon/state/`) for this nucleation. This overrides
+    /// `--config` unless `--store-dir` is set.
     #[arg(long, value_name = "NAME")]
     pub galaxy: Option<String>,
 
@@ -104,12 +103,13 @@ pub struct Args {
     #[arg(long, default_value = "spark")]
     pub formula: String,
 
-    /// Path to the formulas directory (default: walk-up discovery).
+    /// Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set,
+    /// use `formulas/` beside the explicit state directory when `config.toml`
+    /// is present there. Otherwise search ancestors, then the global registry.
     #[arg(long, value_name = "DIR")]
     pub formulas_dir: Option<PathBuf>,
 
-    /// Path to the state store root (default: walk-up discovery, or
-    /// the galaxy-registry lookup when `--galaxy` is set).
+    /// State directory. Overrides `--galaxy` and `--config`.
     #[arg(long, value_name = "DIR")]
     pub store_dir: Option<PathBuf>,
 }
@@ -184,7 +184,7 @@ fn resolve_text(text: &[String], stdin: &mut dyn Read) -> anyhow::Result<String>
 ///   and resolve to `<galaxy.path>/.cosmon/state/`.
 /// - Both set → `--store-dir` wins (explicit beats derived — the usual
 ///   clap precedence).
-/// - Neither set → return `None` and let walk-up discovery decide.
+/// - Neither set → return `None` and use the global state selection.
 ///
 /// The galaxy name is case-sensitive, matching
 /// [`GalaxyIndex::resolve`]. Unknown names are a hard error — dropping

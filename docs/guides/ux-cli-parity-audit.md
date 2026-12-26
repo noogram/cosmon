@@ -12,6 +12,18 @@ Interactive `cs peek` now reuses unchanged molecule state and skips expired pres
 purged worker, so re-dispatching its non-collapsed molecule requires the flag.
 On failure, `cs tackle` reports which pre-existing worktree or branch it kept on stderr, with no change to the native UI.
 
+## State directory selection
+
+A command’s `--store-dir` or `--ops-dir` takes precedence over the global
+`--config` state directory. Next come `COSMON_STATE_DIR`, discovery from the
+current directory up through its ancestors, and finally `$HOME/.cosmon/state`.
+For `cs drop`, `--galaxy` ranks between `--store-dir` and `--config`.
+
+Formula lookup uses `--formulas-dir` first, then `COSMON_FORMULAS_DIR`. For an
+explicitly selected state directory with a sibling `config.toml` file, the
+sibling `formulas/` directory comes next. Otherwise discovery starts in the
+current directory and falls back to `$HOME/.cosmon/formulas`.
+
 ## Formula executor failures
 
 Gate and native failures reload state and conditionally collapse it, retaining

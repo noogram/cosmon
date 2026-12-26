@@ -178,7 +178,9 @@ pub struct Args {
     #[arg(long = "var-file", value_name = "KEY=PATH")]
     pub(crate) var_files: Vec<String>,
 
-    /// Path to the formulas directory (default: ./formulas)
+    /// Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set,
+    /// use `formulas/` beside the explicit state directory when `config.toml`
+    /// is present there. Otherwise search ancestors, then the global registry.
     #[arg(long, value_name = "DIR")]
     pub(crate) formulas_dir: Option<PathBuf>,
 
@@ -190,7 +192,7 @@ pub struct Args {
     #[arg(long, value_name = "ROLE")]
     pub(crate) role: Option<String>,
 
-    /// Path to the state store root (default: .cosmon)
+    /// State directory. Overrides `--config`.
     #[arg(long, value_name = "DIR")]
     pub(crate) store_dir: Option<PathBuf>,
 
@@ -428,21 +430,28 @@ fn guard_global_fallback(
 /// # Errors
 /// Returns an error string if the formula cannot be found or parsed,
 /// required variables are missing, or persistence fails.
-#[allow(clippy::too_many_lines)]
 pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
+    let selection = ctx.select(args.store_dir.as_deref(), args.formulas_dir.as_deref());
+    run_selected(ctx, args, &selection)
+}
+
+/// Share one selection with spark so its event and molecule use the same store.
+#[allow(clippy::too_many_lines)]
+pub(super) fn run_selected(
+    ctx: &Context,
+    args: &Args,
+    selection: &super::Selection,
+) -> anyhow::Result<()> {
     // Fire-and-forget neurion auto-register hint. Non-fatal on failure.
     crate::neurion_hint::emit_for_cwd("cosmon:nucleate");
 
-    let formulas_dir = cosmon_filestore::resolve_formulas_dir(args.formulas_dir.as_deref());
-    let (store_dir, store_origin) =
-        cosmon_filestore::resolve_state_dir_with_origin(args.store_dir.as_deref());
-    guard_global_fallback(store_origin, &store_dir, args.require_galaxy)?;
+    guard_global_fallback(selection.origin, &selection.state, args.require_galaxy)?;
     let fleet_id =
         FleetId::new(&args.fleet).map_err(|e| anyhow::anyhow!("invalid fleet id: {e}"))?;
 
     // Resolve project_id and energy defaults from config — graceful fallback
     // to defaults for legacy projects.
-    let config_path = super::resolve_config_from_context(ctx);
+    let config_path = selection.config_path();
     let loaded_config = cosmon_filestore::load_project_config(&config_path).ok();
     let project_id = loaded_config
         .as_ref()
@@ -487,8 +496,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         run_from_declarations(
             ctx,
             from_path,
-            &formulas_dir,
-            &store_dir,
+            selection,
             &fleet_id,
             project_id.as_ref(),
             energy_default,
@@ -524,7 +532,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         let tags = parse_tags(&args.tags)?;
         let tags = merge_interaction_mode(tags, args.interaction_mode.as_deref())?;
         let tags = merge_operator_block(tags, args.may_block_on_operator.as_deref())?;
-        let tags = merge_fleet_review(tags, &store_dir)?;
+        let tags = merge_fleet_review(tags, &selection.state)?;
         let expires_at = resolve_expires_at(args.ttl.as_deref(), args.expires_at.as_deref())?;
         let expiry_policy = args
             .expiry_policy
@@ -549,10 +557,11 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         // not a valid implicit local edge when this invocation targets a
         // different galaxy; explicit edge flags remain strictly validated.
         let decayed_from = if auto_parent_requested
-            && decayed_from
-                .as_ref()
-                .is_some_and(|parent| FileStore::new(&store_dir).load_molecule(parent).is_err())
-        {
+            && decayed_from.as_ref().is_some_and(|parent| {
+                FileStore::new(&selection.state)
+                    .load_molecule(parent)
+                    .is_err()
+            }) {
             eprintln!("auto-parent not found in this galaxy; skipping implicit DecayProduct link");
             None
         } else {
@@ -578,8 +587,8 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                     // — they are still typed edges declared by the
                     // operator, just pointing into another galaxy.
                     enforce_parent_link_guard(
-                        &store_dir,
-                        &formulas_dir,
+                        &selection.state,
+                        &selection.formulas,
                         &parent_id,
                         blocks.len() + cross_blocks.len(),
                         blocked_by.len() + cross_blocked_by.len(),
@@ -592,8 +601,8 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                     // skipped when this nucleation is a decay product.
                     if decayed_from.is_none() {
                         enforce_tier_descent_guard(
-                            &store_dir,
-                            &formulas_dir,
+                            &selection.state,
+                            &selection.formulas,
                             &parent_id,
                             formula_name,
                         )?;
@@ -604,8 +613,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         run_single(
             ctx,
             formula_name,
-            &formulas_dir,
-            &store_dir,
+            selection,
             &fleet_id,
             vars_parsed,
             args.assign.as_deref(),
@@ -1016,8 +1024,7 @@ fn parse_link_refs(
 fn run_single(
     ctx: &Context,
     formula_name: &str,
-    formulas_dir: &Path,
-    store_dir: &Path,
+    selection: &super::Selection,
     fleet_id: &FleetId,
     variables: HashMap<String, String>,
     assign: Option<&str>,
@@ -1041,7 +1048,7 @@ fn run_single(
     base_branch: Option<String>,
     protected_paths: Vec<String>,
 ) -> anyhow::Result<()> {
-    let formula = load_formula(formulas_dir, formula_name)?;
+    let formula = load_formula(&selection.formulas, formula_name)?;
     let (result, _path) = nucleate_and_persist(
         &mut rand::thread_rng(),
         &formula,
@@ -1051,7 +1058,7 @@ fn run_single(
         class,
         role,
         fleet_id,
-        store_dir,
+        selection,
         links,
         blocks,
         blocked_by,
@@ -1082,8 +1089,7 @@ fn run_single(
 fn run_from_declarations(
     ctx: &Context,
     from_path: &Path,
-    formulas_dir: &Path,
-    store_dir: &Path,
+    selection: &super::Selection,
     fleet_id: &FleetId,
     project_id: Option<&ProjectId>,
     energy_budget_cap: u32,
@@ -1116,7 +1122,7 @@ fn run_from_declarations(
 
     let mut results = Vec::with_capacity(declarations.len());
     for (decl_path, declaration, base_branch) in declarations {
-        let mut formula = load_formula(formulas_dir, &declaration.formula)
+        let mut formula = load_formula(&selection.formulas, &declaration.formula)
             .map_err(|e| anyhow::anyhow!("{}: {e}", decl_path.display()))?;
 
         // Declaration's id_prefix (when set) overrides the formula's.
@@ -1136,7 +1142,7 @@ fn run_from_declarations(
             cosmon_core::molecule_class::MoleculeClass::default(),
             None, // declarations don't carry role yet
             fleet_id,
-            store_dir,
+            selection,
             &declaration.links,
             &[],
             &[],
@@ -1251,8 +1257,8 @@ pub(crate) struct SporeNucleation<'a> {
     pub blocked_by: &'a [MoleculeId],
     /// The fleet to germinate into.
     pub fleet_id: &'a FleetId,
-    /// The state store root.
-    pub store_dir: &'a Path,
+    /// The store and galaxy configuration selected for all spore nodes.
+    pub(super) selection: &'a super::Selection,
     /// The project id resolved from `.cosmon/config.toml`, if any.
     pub project_id: Option<&'a ProjectId>,
     /// Tags to attach to every germinated molecule.
@@ -1273,7 +1279,7 @@ pub(crate) fn nucleate_for_spore(req: SporeNucleation<'_>) -> anyhow::Result<Nuc
         cosmon_core::molecule_class::MoleculeClass::default(),
         None,
         req.fleet_id,
-        req.store_dir,
+        req.selection,
         &[],
         &[],
         req.blocked_by,
@@ -1348,7 +1354,7 @@ fn nucleate_and_persist(
     class: cosmon_core::molecule_class::MoleculeClass,
     role: Option<AgentRole>,
     fleet_id: &FleetId,
-    store_dir: &Path,
+    selection: &super::Selection,
     links: &[String],
     blocks: &[MoleculeId],
     blocked_by: &[MoleculeId],
@@ -1366,6 +1372,7 @@ fn nucleate_and_persist(
     base_branch: Option<String>,
     protected_paths: Vec<String>,
 ) -> anyhow::Result<(NucleateResult, PathBuf)> {
+    let store_dir = selection.state.as_path();
     // Validate the durable adapter pin's *grammar* up front so a malformed
     // family name fails the nucleation rather than being persisted as an
     // unroutable pin. Authoritative registry-membership (built-in names ∪
@@ -1615,7 +1622,7 @@ fn nucleate_and_persist(
             .join("molecules")
             .join(result.id.as_str());
 
-        let config_path = cosmon_filestore::resolve_config_path_for_state_dir(store_dir);
+        let config_path = selection.config_path();
         let config = cosmon_filestore::load_project_config(&config_path).unwrap_or_default();
         write_briefing(&dir, formula, &result, &config.gates)?;
         cosmon_state::briefing_render::record_rendered_briefing(&dir)?;
@@ -2032,7 +2039,11 @@ description = "do it"
             Default::default(),
             None,
             &FleetId::new("default")?,
-            state,
+            &super::super::Selection {
+                state: state.to_owned(),
+                origin: StateDirOrigin::Explicit,
+                formulas: state.join("formulas"),
+            },
             &[],
             blocks,
             &[],

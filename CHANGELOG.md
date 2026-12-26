@@ -30,6 +30,7 @@ this stage.
 - fix: The help of the deprecated `cs harvest` and its deprecation notice no longer say it behaves identically to `cs done --if-completed`. A hand-typed `cs harvest --molecule <id>` merges a molecule held for a train (`no-auto-harvest`, `harvest_to:*`), which `--if-completed` answers `reserved`; the notice now names `cs done <id>` for a by-hand merge. Text only; the behaviour is unchanged.
 
 - fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
+- fix: Lifecycle commands, spark, drop and event readers now honor the state directory selected by `--config`. New molecules use the selected galaxy’s formulas and briefing gates unless overridden.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 - fix: Closing an agy or dsh worker pane no longer leaves the agent process running; the pane driver stops it (SIGTERM, then SIGKILL after 5 s).
 - chore: Extend the RUSTSEC-2026-0543 (chrono, unmaintained) exception in `deny.toml` to 2027-03-31; no patched version exists.
