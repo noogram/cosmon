@@ -184,16 +184,19 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         }
     }
 
-    if !failed.is_empty() {
-        anyhow::bail!(
-            "cs complete failed for {} of {} molecule(s): {}",
-            failed.len(),
-            ids.len(),
-            failed.join(", ")
-        );
-    }
+    batch_outcome(&failed, ids.len())
+}
 
-    Ok(())
+/// Turn the failed ids into the exit status, once every result is printed.
+fn batch_outcome(failed: &[&str], total: usize) -> anyhow::Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "cs complete failed for {} of {total} molecule(s): {}",
+        failed.len(),
+        failed.join(", ")
+    );
 }
 
 /// Collect molecule IDs from single or batch mode.
