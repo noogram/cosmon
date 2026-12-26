@@ -99,6 +99,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
     }
 
     let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut failed = Vec::new();
 
     for mol_id in &ids {
         if !args.ignore_mindguard {
@@ -113,6 +114,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                         },
                     }));
                 }
+                failed.push(mol_id.as_str());
                 continue;
             }
         }
@@ -163,6 +165,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                 }
             }
             Err(e) => {
+                failed.push(mol_id.as_str());
                 if ctx.json {
                     results.push(serde_json::json!({
                         "molecule": mol_id.as_str(),
@@ -181,7 +184,19 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    batch_outcome(&failed, ids.len())
+}
+
+/// Turn the failed ids into the exit status, once every result is printed.
+fn batch_outcome(failed: &[&str], total: usize) -> anyhow::Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "cs complete failed for {} of {total} molecule(s): {}",
+        failed.len(),
+        failed.join(", ")
+    );
 }
 
 /// Collect molecule IDs from single or batch mode.
