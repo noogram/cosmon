@@ -19,7 +19,7 @@ Options:
       --galaxy <NAME>
           Galaxy name to drop into. Resolved via `~/.config/cosmon/galaxies.toml` ([`TomlGalaxyIndex`]).
           
-          When set, the resolved `Galaxy.path` becomes the store root (`<path>/.cosmon/state/`) for this nucleation. Without it, cosmon's usual walk-up discovery picks the galaxy from the current working directory.
+          When set, the resolved `Galaxy.path` becomes the store root (`<path>/.cosmon/state/`) for this nucleation. This overrides `--config` unless `--store-dir` is set.
 
       --kind <KIND>
           Molecule kind override. Defaults to `idea` — same as `cs spark`.
@@ -56,10 +56,10 @@ Options:
           [default: spark]
 
       --formulas-dir <DIR>
-          Path to the formulas directory (default: walk-up discovery)
+          Formula directory. Overrides `COSMON_FORMULAS_DIR`. If neither is set, use `formulas/` beside the explicit state directory when `config.toml` is present there. Otherwise search ancestors, then the global registry
 
       --store-dir <DIR>
-          Path to the state store root (default: walk-up discovery, or the galaxy-registry lookup when `--galaxy` is set)
+          State directory. Overrides `--galaxy` and `--config`
 
   -h, --help
           Print help (see a summary with '-h')
