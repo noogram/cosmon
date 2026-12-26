@@ -18,6 +18,8 @@ this stage.
 > tagged release.
 
 ## [Unreleased]
+- fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
+
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.

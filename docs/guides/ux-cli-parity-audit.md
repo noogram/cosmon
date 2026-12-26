@@ -110,6 +110,10 @@ and JSON refusal name the missing formula and give `cs init --upgrade` before
 `cs nucleate verify-surface --var target=<MOL>`. Galaxies with the formula keep
 the existing refusal message. No UI control or remote route changes.
 
+The CLI reports every result in the batch and exits 1 if any molecule fails,
+including a mindguard refusal. An already completed molecule counts as a
+success (exit 0). MCP `cosmon_complete` still reports failures inside its result.
+
 ## Cross-machine pilot presence (issue #212 W7a)
 
 | Capability | Local CLI | Remote CLI / API |
