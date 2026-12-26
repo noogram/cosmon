@@ -313,6 +313,7 @@ pub(crate) fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_script::write_script;
 
     fn cfg(binary: &str) -> AgySessionConfig {
         AgySessionConfig {
@@ -393,16 +394,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("argv");
         let driver = dir.join("driver");
-        std::fs::write(
+        write_script(
             &driver,
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$AGY_ARGV_OUT\"\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let prompt = "it's \"quoted\" $HOME `id`\nsecond line";
         let mut c = cfg("/bin/agy");
         c.driver = driver.clone();

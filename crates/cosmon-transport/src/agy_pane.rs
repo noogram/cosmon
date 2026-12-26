@@ -571,6 +571,7 @@ pub(crate) fn feed_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_script::write_script;
 
     #[test]
     fn a_message_is_agys_stream_json_user_frame() {
@@ -795,7 +796,7 @@ mod tests {
     /// stdin line (recorded), a stderr line when stdin closes, then `exit`.
     fn fake_agy(dir: &std::path::Path, exit: &str) -> AgyPaneConfig {
         let script = dir.join("agy");
-        std::fs::write(
+        write_script(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -810,19 +811,11 @@ mod tests {
             ),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        // Run the fake through `/bin/sh` rather than exec-ing it: a sibling
-        // test's fork can still hold this freshly written file open for
-        // writing, and exec-ing it then fails with ETXTBSY on Linux.
         AgyPaneConfig {
             molecule_dir: dir.to_path_buf(),
             prompt: "the brief".into(),
-            program: "/bin/sh".into(),
-            arguments: vec![script.to_string_lossy().into_owned()],
+            program: script.to_string_lossy().into_owned(),
+            arguments: vec![],
         }
     }
 
@@ -874,8 +867,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // agy reads one message and fails, as on a quota refusal.
         let mut config = fake_agy(dir.path(), "exit 0");
-        std::fs::write(
-            &config.arguments[0],
+        write_script(
+            &config.program,
             "#!/bin/sh\nread -r line\nprintf 'error: quota' >&2\nexit 3\n",
         )
         .unwrap();

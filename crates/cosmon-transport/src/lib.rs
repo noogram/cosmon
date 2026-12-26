@@ -42,7 +42,7 @@ pub mod demote_provisioning;
 pub mod dispatch;
 pub mod dsh;
 pub mod dsh_pane;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "../../../tests/harness/executable_script.rs"]
 mod executable_script;
 #[cfg(unix)]

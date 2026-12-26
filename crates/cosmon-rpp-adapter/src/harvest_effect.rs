@@ -645,6 +645,8 @@ pub fn from_config(harvest_cs_binary: Option<PathBuf>) -> std::sync::Arc<dyn Har
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::executable_script::write_script;
 
     fn save_locator(root: &Path, molecule: &MoleculeId, cwd: &Path, adapter: &str) {
         let store = cosmon_filestore::FileStore::new(root.join(".cosmon/state"));
@@ -834,9 +836,8 @@ mod tests {
     /// in that shell into a CI log.
     #[cfg(unix)]
     fn stub_cs(dir: &Path, log: &Path, env: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = dir.join("cs");
-        std::fs::write(
+        write_script(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\npwd >> '{}'\nenv > '{}'\nexit 0\n",
@@ -846,7 +847,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
     }
 
@@ -916,15 +916,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refusing_child_is_reported_as_its_named_refusal() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("cs");
-        std::fs::write(
+        write_script(
             &script,
             format!("#!/bin/sh\nexit {}\n", DoorRefusal::BacklogFull.exit_code()),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let err = CsBinaryHarvestEffect::new(&script)
             .harvest(
