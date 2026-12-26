@@ -190,7 +190,8 @@ fn drop_selects_store_then_registry_then_config() {
         ]),
     ] {
         assert!(mol.as_str().starts_with("from-alpha-"));
-        FileStore::new(&a).load_molecule(&mol).unwrap();
+        let project = FileStore::new(&a).load_molecule(&mol).unwrap().project_id;
+        assert_eq!(project.unwrap().as_str(), "fixture-alpha");
     }
     let before = files(&a);
     let out = cs(home, home)
