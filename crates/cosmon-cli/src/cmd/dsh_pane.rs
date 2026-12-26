@@ -41,8 +41,9 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
         program: program.clone(),
         arguments: arguments.to_vec(),
     };
+    let stop = super::agy_pane::pane_stop()?;
     let outcome = super::agy_pane::drive_terminal(|stdin, stdout, echo| {
-        cosmon_transport::dsh_pane::run(&config, stdin, stdout, echo)
+        cosmon_transport::dsh_pane::run_with_stop(&config, stdin, stdout, echo, &stop)
     });
     let code = outcome.map_err(|e| anyhow::anyhow!("dsh-pane: {e}"))?;
     std::process::exit(code)

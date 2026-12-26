@@ -8,8 +8,13 @@
 //! output to `<mol>/agy-stream.jsonl` and shows it readably, then exits with
 //! agy's status. The behaviour lives in [`cosmon_transport::agy_pane`].
 
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tokio::signal::unix::{signal, SignalKind};
 
 /// Launch inputs, built by `cosmon_transport::agy::build_agy_command`.
 #[derive(clap::Args)]
@@ -45,8 +50,9 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
         program: program.clone(),
         arguments: arguments.to_vec(),
     };
+    let stop = pane_stop()?;
     let outcome = drive_terminal(|stdin, stdout, echo| {
-        cosmon_transport::agy_pane::run(&config, stdin, stdout, echo)
+        cosmon_transport::agy_pane::run_with_stop(&config, stdin, stdout, echo, &stop)
     });
     let code = outcome.map_err(|e| anyhow::anyhow!("agy-pane: {e}"))?;
     std::process::exit(code)
@@ -67,7 +73,7 @@ pub(crate) fn drive_terminal<E>(
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     if terminal {
-        print!("{BRACKETED_PASTE_ON}");
+        let _ = std::io::stdout().write_all(BRACKETED_PASTE_ON.as_bytes());
     }
     let saved = if terminal {
         cosmon_transport::agy_pane::take_terminal(std::io::stdin())
@@ -82,4 +88,31 @@ pub(crate) fn drive_terminal<E>(
         cosmon_transport::agy_pane::restore_terminal(std::io::stdin(), saved);
     }
     outcome
+}
+
+/// Subscribe before spawn without blocking signals in the child. Only the
+/// waiting thread knows whether the PID still belongs to our child.
+pub(crate) fn pane_stop() -> std::io::Result<Arc<AtomicBool>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let (mut hangup, mut terminate) = {
+        let _entered = runtime.enter();
+        (
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    std::thread::Builder::new().spawn(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                _ = hangup.recv() => {},
+                _ = terminate.recv() => {},
+            }
+        });
+        flag.store(true, Ordering::Relaxed);
+    })?;
+    Ok(stop)
 }

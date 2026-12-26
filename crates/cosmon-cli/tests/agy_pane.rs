@@ -611,3 +611,74 @@ fn a_brief_beginning_with_a_hyphen_is_the_first_message() {
         vec![json!({"event":"user","message":{"content": brief}})]
     );
 }
+
+#[path = "../../../tests/harness/executable_script.rs"]
+mod executable_script;
+mod pane_stop;
+
+const DRAIN_AND_SLEEP: &str = "while read -r line; do :; done\nexec sleep 120";
+
+#[test]
+fn pane_stop_terminates_agy() {
+    pane_stop::terminate("agy", "", DRAIN_AND_SLEEP, "hello", 143);
+}
+
+#[test]
+fn pane_stop_escalates_when_agy_ignores_term() {
+    pane_stop::terminate("agy", "trap '' TERM", DRAIN_AND_SLEEP, "hello", 137);
+}
+
+#[test]
+fn pane_stop_is_bounded_with_a_blocked_brief_and_inherited_output() {
+    pane_stop::terminate(
+        "agy",
+        "sleep 60 &\necho $! > holder",
+        "exec sleep 120",
+        &"x".repeat(100_000),
+        143,
+    );
+}
+
+#[test]
+fn pane_stop_reaps_agy_on_session_close() {
+    let Some(rig) = TmuxRig::new() else { return };
+    let root = rig.root.path();
+    let mut guard = pane_stop::Guard::new(root);
+    let fake = root.join("agy");
+    executable_script::write_script(
+        &fake,
+        format!("#!/bin/sh\ntrap '' HUP\necho $$ > agent\n{DRAIN_AND_SLEEP}\n"),
+    )
+    .unwrap();
+    let tmux = |args: &[&str]| {
+        let out = rig
+            .command("tmux")
+            .args(["-L", SOCKET, "-f", "/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    tmux(&["new-session", "-d", "-s", "keeper"]);
+    tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "worker",
+        "-c",
+        root.to_str().unwrap(),
+        env!("CARGO_BIN_EXE_cs"),
+        "agy-pane",
+        "--molecule-dir",
+        root.to_str().unwrap(),
+        "--",
+        fake.to_str().unwrap(),
+    ]);
+    let pid = guard.ready("agent");
+    tmux(&["kill-session", "-t", "worker"]);
+    guard.gone(pid);
+}
