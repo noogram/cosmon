@@ -18,9 +18,8 @@ this stage.
 > tagged release.
 
 ## [Unreleased]
-- fix: Since 0.10.0, rendering a briefing could prevent a second user of the state directory from reading the entire molecule, including `events.jsonl`. Rendering now respects the process umask for the briefing and its digest. Existing directories keep their mode. To restore access, run `chmod 755` on the affected molecule directory.
-
 - fix: **Work could be lost.** When a re-dispatch failed to start (for instance `cs tackle --force` after a worker died), `cs tackle` deleted the previous worker's worktree and branch: its commits were left to `git fsck` and its uncommitted files were lost. The same happened to a worktree passed with `--workdir`, and could happen when `cs patrol --dialogue-scan` restarted a worker after a Codex update. A failed dispatch now deletes only what it created. Affects every version since 0.1.0.
+- fix: Since 0.10.0, rendering a briefing could prevent a second user of the state directory from reading the entire molecule, including `events.jsonl`. Rendering now respects the process umask for the briefing and its digest. Existing directories keep their mode. To restore access, run `chmod 755` on the affected molecule directory.
 
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
