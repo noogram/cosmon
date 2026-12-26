@@ -116,6 +116,8 @@ fn lifecycle_and_event_readers_use_config_from_inside_and_outside() {
         )
         .unwrap();
         assert!(briefing.contains("gate-alpha") && !briefing.contains("gate-beta"));
+        let project = store.load_molecule(&task).unwrap().project_id;
+        assert_eq!(project.unwrap().as_str(), "fixture-alpha");
         let spark = id(&run(&["spark", "first"]));
         let drop_id = id(&run(&["drop", "second"]));
         for mol in [&task, &spark, &drop_id] {
@@ -235,6 +237,21 @@ fn global_fallback_remains_distinct_from_explicit_and_env() {
         .args(BIRTH));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("COSMON_STATE_DIR"));
     FileStore::new(&a).load_molecule(&id(&out)).unwrap();
+}
+
+// Workers run with this variable set and no option: nothing may change for them.
+#[test]
+fn environment_state_alone_keeps_the_formulas_of_the_current_galaxy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let c = galaxy(home, "gamma");
+    galaxy(home, "beta");
+    let out = ok(cs(&home.join("beta"), home)
+        .env("COSMON_STATE_DIR", &c)
+        .args(BIRTH));
+    let mol = id(&out);
+    assert!(mol.as_str().starts_with("from-beta-"));
+    FileStore::new(&c).load_molecule(&mol).unwrap();
 }
 
 #[test]
