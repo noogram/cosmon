@@ -824,6 +824,92 @@ mod tests {
         }
     }
 
+    const REGISTRY: [&str; 2] = ["fleet.json", "fleet.runtime.json"];
+
+    fn registry_bytes(dir: &std::path::Path) -> [Vec<u8>; 2] {
+        REGISTRY.map(|name| std::fs::read(dir.join(name)).expect("read registry half"))
+    }
+
+    fn truncate_registry(dir: &std::path::Path, name: &str) -> std::io::Result<[Vec<u8>; 2]> {
+        let path = dir.join(name);
+        let mut bytes = std::fs::read(&path)?;
+        assert_eq!(bytes.pop(), Some(b'}'));
+        std::fs::write(path, bytes)?;
+        Ok(registry_bytes(dir))
+    }
+
+    fn check_registry_refusal(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, first) = fixture();
+        let state = dir.path().join("state");
+        let worker = WorkerId::new("first")?;
+        commit_dispatch(&store, &first, &record(&worker, &adapter(), dir.path()))?;
+        let mut second = pending_molecule();
+        second.id = MoleculeId::new("task-20260727-bbbb")?;
+        store.save_molecule(&second.id, &second)?;
+        let other = WorkerId::new("second")?;
+        let before = truncate_registry(&state, name)?;
+
+        let err = commit_dispatch(&store, &second, &record(&other, &adapter(), dir.path()))
+            .expect_err("dispatch replaced a damaged registry")
+            .to_string();
+        assert!(err.contains(name) && err.contains("EOF"), "{err}");
+        assert_eq!(registry_bytes(&state), before);
+        let restored = store.load_molecule(&second.id)?;
+        assert_eq!(restored.status, second.status);
+        assert!(restored.process.is_none());
+        assert!(restored.assigned_worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_refuses_damaged_durable_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_refusal("fleet.json")
+    }
+
+    #[test]
+    fn registry_refuses_damaged_runtime_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_refusal("fleet.runtime.json")
+    }
+
+    fn check_registry_rollback(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, mol) = fixture();
+        let state = dir.path().join("state");
+        let worker = WorkerId::new("first")?;
+        commit_dispatch(&store, &mol, &record(&worker, &adapter(), dir.path()))?;
+        let before = truncate_registry(&state, name)?;
+
+        rollback_dispatch(&store, &mol, &worker);
+        assert_eq!(registry_bytes(&state), before);
+        let restored = store.load_molecule(&mol.id)?;
+        assert_eq!(restored.status, mol.status);
+        assert!(restored.process.is_none());
+        assert!(restored.assigned_worker.is_none());
+        assert!(restored.tackled_at.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_rollback_skips_damaged_durable_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_rollback("fleet.json")
+    }
+
+    #[test]
+    fn registry_rollback_skips_damaged_runtime_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_rollback("fleet.runtime.json")
+    }
+
+    #[test]
+    fn registry_first_dispatch_creates_files() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, mol) = fixture();
+        let state = dir.path().join("state");
+        assert!(REGISTRY.iter().all(|name| !state.join(name).exists()));
+        let worker = WorkerId::new("first")?;
+        commit_dispatch(&store, &mol, &record(&worker, &adapter(), dir.path()))?;
+        assert!(REGISTRY.iter().all(|name| state.join(name).is_file()));
+        assert!(store.load_fleet()?.workers.contains_key(&worker));
+        Ok(())
+    }
+
     #[test]
     fn failed_launch_undo_preserves_a_same_worker_replacement(
     ) -> Result<(), Box<dyn std::error::Error>> {
