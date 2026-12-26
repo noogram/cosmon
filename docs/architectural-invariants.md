@@ -1303,8 +1303,10 @@ Load merges the overlay on top of the durable half; save splits them
 again. A legacy monolithic `fleet.json` with the runtime fields inlined
 still loads (serde defaults preserve the fields on `WorkerData`) — the
 next save writes both files. An orphan `fleet.runtime.json` without a
-durable counterpart is silently ignored; a corrupt overlay falls back
-to durable-only values and is overwritten on the next save. See
+durable counterpart is silently ignored. Ordinary reads fall back to
+durable-only values for a malformed overlay. Dispatch registration and
+rollback require a readable overlay when present, because saving the
+fallback would discard other workers’ runtime fields. See
 [delib-20260420-0469 §R5](../.cosmon/state/archive/2026/04/delib-20260420-0469/synthesis.md).
 
 ---

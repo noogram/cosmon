@@ -2486,9 +2486,10 @@ fn run_with_transport(
             // Decision 2 — lexical guard, errors intentionally discarded as
             // the original `let _ = with_fleet_lock(…)` did).
             if let Ok(_g) = store.lock_fleet() {
-                let mut fleet = store.load_fleet().unwrap_or_default();
-                fleet.workers.remove(&wid);
-                let _ = store.save_fleet(&fleet);
+                let _ = store.load_fleet_for_update().and_then(|mut fleet| {
+                    fleet.workers.remove(&wid);
+                    store.save_fleet(&fleet)
+                });
             }
             cleanup_partial_tackle(
                 selected_backend,

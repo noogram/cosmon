@@ -938,19 +938,34 @@ fn take_u32_field(v: &mut serde_json::Value, key: &str) -> u32 {
     }
 }
 
-/// Overlay `fleet.runtime.json` (if present) onto `fleet`, setting each
-/// worker's `repo` and `restart_count` from the runtime file. Missing file,
-/// orphan worker ids, and parse errors on a partially written file are all
-/// tolerated: the overlay is advisory — the worker's state.json and the
-/// transport backend are authoritative for runtime liveness.
-fn merge_runtime_overlay(fleet: &mut Fleet, path: &Path) -> Result<(), CosmonError> {
-    if !path.exists() {
-        return Ok(());
+fn registry_error(path: &Path, error: impl std::fmt::Display) -> CosmonError {
+    CosmonError::StateStore {
+        reason: format!("cannot read {}: {error}", path.display()),
     }
-    let data = fs::read_to_string(path)?;
+}
+
+fn read_registry_file(path: &Path) -> Result<Option<String>, CosmonError> {
+    match fs::read_to_string(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(registry_error(path, error)),
+    }
+}
+
+/// A reader can use durable intent alone. A dispatch writing both files
+/// would lose the runtime fields of every other worker if it did that.
+fn merge_runtime_overlay(
+    fleet: &mut Fleet,
+    path: &Path,
+    require_valid_overlay: bool,
+) -> Result<(), CosmonError> {
+    let Some(data) = read_registry_file(path)? else {
+        return Ok(());
+    };
     let runtime: RuntimeFleet = match serde_json::from_str(&data) {
         Ok(rt) => rt,
-        Err(_) => return Ok(()), // ignore corrupt/partial files; next save rebuilds.
+        Err(_) if !require_valid_overlay => return Ok(()),
+        Err(error) => return Err(registry_error(path, error)),
     };
     for (wid, rw) in runtime.workers {
         if let Some(worker) = fleet.workers.get_mut(&wid) {
@@ -1057,14 +1072,23 @@ enum WriteExpectation<'a> {
     Absent,
 }
 
-impl StateStore for FileStore {
-    fn load_fleet(&self) -> Result<Fleet, CosmonError> {
+impl FileStore {
+    /// Load both registry halves before dispatch writes them back, so a
+    /// malformed runtime overlay cannot silently erase other workers' paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns the path and cause if either registry file cannot be read or decoded.
+    pub fn load_fleet_for_update(&self) -> Result<Fleet, CosmonError> {
+        self.load_fleet_inner(true)
+    }
+
+    fn load_fleet_inner(&self, require_valid_overlay: bool) -> Result<Fleet, CosmonError> {
         let path = self.fleet_path();
-        if !path.exists() {
+        let Some(data) = read_registry_file(&path)? else {
             return Ok(Fleet::default());
-        }
-        let data = fs::read_to_string(&path)?;
-        let mut fleet: Fleet = serde_json::from_str(&data)?;
+        };
+        let mut fleet: Fleet = serde_json::from_str(&data).map_err(|e| registry_error(&path, e))?;
         // Phase-1 WorkerRole migration (delib-20260414-2ab2): legacy
         // entries without `worker_role` default to `Cognition`; promote
         // them to `Runtime` when id prefix or `AgentRole::Runtime` say so.
@@ -1073,8 +1097,18 @@ impl StateStore for FileStore {
         // in docs/architectural-invariants.md §fleet-runtime-split). A
         // legacy monolithic fleet.json still carries these fields inline,
         // so skipping the overlay is safe; the next save splits them out.
-        merge_runtime_overlay(&mut fleet, &self.fleet_runtime_path())?;
+        merge_runtime_overlay(
+            &mut fleet,
+            &self.fleet_runtime_path(),
+            require_valid_overlay,
+        )?;
         Ok(fleet)
+    }
+}
+
+impl StateStore for FileStore {
+    fn load_fleet(&self) -> Result<Fleet, CosmonError> {
+        self.load_fleet_inner(false)
     }
 
     fn save_fleet(&self, fleet: &Fleet) -> Result<(), CosmonError> {

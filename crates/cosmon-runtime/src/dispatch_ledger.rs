@@ -356,7 +356,7 @@ pub fn commit_dispatch(
 ///
 /// # Errors
 ///
-/// Returns [`DispatchLedgerError`] when the fleet cannot be saved or the
+/// Returns [`DispatchLedgerError`] when the fleet cannot be read or saved or the
 /// `WorkerSpawned` event cannot be appended — the caller
 /// ([`commit_dispatch`]) then undoes its own writes and refuses the
 /// dispatch.
@@ -369,7 +369,7 @@ pub fn register_tackle_worker(
     adapter: &ValidatedAdapterName,
     loop_ownership: LoopOwnership,
 ) -> Result<(), DispatchLedgerError> {
-    let mut fleet = store.load_fleet().unwrap_or_default();
+    let mut fleet = store.load_fleet_for_update()?;
     let agent_id = AgentId::new("tackle")?;
     let role = mol.assigned_role.unwrap_or(AgentRole::Implementation);
     let mut worker = WorkerData::new(
@@ -588,7 +588,7 @@ fn rollback_dispatch_incarnation_with_fleet_save(
     {
         return DispatchRollbackResult::NotUndone;
     }
-    let cleanup = store.load_fleet().and_then(|mut fleet| {
+    let cleanup = store.load_fleet_for_update().and_then(|mut fleet| {
         fleet.workers.remove(&expected.worker_id);
         save_fleet(&fleet)
     });
@@ -611,9 +611,10 @@ fn rollback_dispatch_incarnation_with_fleet_save(
 /// ever runs on a path already returning an error, and a failed undo must
 /// not mask the original cause.
 fn undo_committed_writes(store: &FileStore, prior: &MoleculeData, worker: &WorkerId) {
-    let mut fleet = store.load_fleet().unwrap_or_default();
-    fleet.workers.remove(worker);
-    let _ = store.save_fleet(&fleet);
+    if let Ok(mut fleet) = store.load_fleet_for_update() {
+        fleet.workers.remove(worker);
+        let _ = store.save_fleet(&fleet);
+    }
     if let Ok(mut current) = store.load_molecule(&prior.id) {
         // A collapse may already have released the process, or a new
         // dispatch may have replaced it. Neither state belongs to this undo.
@@ -822,6 +823,118 @@ mod tests {
             worktree_path: path,
             repo_root: path,
         }
+    }
+
+    const REGISTRY: [&str; 2] = ["fleet.json", "fleet.runtime.json"];
+
+    fn registry_bytes(dir: &std::path::Path) -> [Vec<u8>; 2] {
+        REGISTRY.map(|name| std::fs::read(dir.join(name)).expect("read registry half"))
+    }
+
+    fn truncate_registry(dir: &std::path::Path, name: &str) -> std::io::Result<[Vec<u8>; 2]> {
+        let path = dir.join(name);
+        let mut bytes = std::fs::read(&path)?;
+        assert_eq!(bytes.pop(), Some(b'}'));
+        std::fs::write(path, bytes)?;
+        Ok(registry_bytes(dir))
+    }
+
+    fn check_registry_refusal(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, first) = fixture();
+        let state = dir.path().join("state");
+        let worker = WorkerId::new("first")?;
+        commit_dispatch(&store, &first, &record(&worker, &adapter(), dir.path()))?;
+        let mut second = pending_molecule();
+        second.id = MoleculeId::new("task-20260727-bbbb")?;
+        store.save_molecule(&second.id, &second)?;
+        let other = WorkerId::new("second")?;
+        let before = truncate_registry(&state, name)?;
+
+        let err = commit_dispatch(&store, &second, &record(&other, &adapter(), dir.path()))
+            .expect_err("dispatch replaced a damaged registry")
+            .to_string();
+        assert!(err.contains(name) && err.contains("EOF"), "{err}");
+        assert_eq!(registry_bytes(&state), before);
+        let restored = store.load_molecule(&second.id)?;
+        assert_eq!(restored.status, second.status);
+        assert!(restored.process.is_none());
+        assert!(restored.assigned_worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_refuses_damaged_durable_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_refusal("fleet.json")
+    }
+
+    #[test]
+    fn registry_refuses_damaged_runtime_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_refusal("fleet.runtime.json")
+    }
+
+    fn check_registry_rollback(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, mol) = fixture();
+        let state = dir.path().join("state");
+        let worker = WorkerId::new("first")?;
+        commit_dispatch(&store, &mol, &record(&worker, &adapter(), dir.path()))?;
+        let before = truncate_registry(&state, name)?;
+
+        rollback_dispatch(&store, &mol, &worker);
+        assert_eq!(registry_bytes(&state), before);
+        let restored = store.load_molecule(&mol.id)?;
+        assert_eq!(restored.status, mol.status);
+        assert!(restored.process.is_none());
+        assert!(restored.assigned_worker.is_none());
+        assert!(restored.tackled_at.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_rollback_skips_damaged_durable_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_rollback("fleet.json")
+    }
+
+    #[test]
+    fn registry_rollback_skips_damaged_runtime_file() -> Result<(), Box<dyn std::error::Error>> {
+        check_registry_rollback("fleet.runtime.json")
+    }
+
+    /// The qualified rollback reads the registry before rewriting it: a damaged
+    /// runtime half must be reported, not overwritten with a partial fleet.
+    #[test]
+    fn registry_incarnation_rollback_reports_damaged_runtime_file(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, mol) = fixture();
+        let state = dir.path().join("state");
+        let worker = WorkerId::new("first")?;
+        let (dispatched, _) =
+            commit_dispatch(&store, &mol, &record(&worker, &adapter(), dir.path()))?;
+        let expected = dispatched.process.as_ref().ok_or("missing dispatch")?;
+        let before = truncate_registry(&state, "fleet.runtime.json")?;
+
+        let result = rollback_dispatch_incarnation(&store, &mol, expected);
+        let DispatchRollbackResult::MoleculeRestoredFleetCleanupFailed { error } = result else {
+            return Err(format!("expected partial rollback, got {result:?}").into());
+        };
+        assert!(error.to_string().contains("fleet.runtime.json"), "{error}");
+        assert_eq!(registry_bytes(&state), before);
+        let restored = store.load_molecule(&mol.id)?;
+        assert_eq!(restored.status, mol.status);
+        assert!(restored.process.is_none());
+        assert!(restored.assigned_worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_first_dispatch_creates_files() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, mol) = fixture();
+        let state = dir.path().join("state");
+        assert!(REGISTRY.iter().all(|name| !state.join(name).exists()));
+        let worker = WorkerId::new("first")?;
+        commit_dispatch(&store, &mol, &record(&worker, &adapter(), dir.path()))?;
+        assert!(REGISTRY.iter().all(|name| state.join(name).is_file()));
+        assert!(store.load_fleet()?.workers.contains_key(&worker));
+        Ok(())
     }
 
     #[test]
