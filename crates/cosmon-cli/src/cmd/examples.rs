@@ -911,7 +911,8 @@ worktree persists.
 
 `--if-completed` is the hook-friendly gate: exits success without
 touching state when the molecule is not `Completed` or already merged;
-behaves identically to plain `cs done` otherwise. Supersedes the
+otherwise behaves like plain `cs done`, except that a held molecule is
+answered `reserved`. Supersedes the
 former `cs harvest` verb (ADR-052 §D3).
 
 BASE BRANCH — the branch this merge lands on is resolved once per run,
@@ -934,13 +935,16 @@ SEE ALSO: cs complete (state transition only), cs tackle (counterpart).";
 pub const HARVEST: &str = "EXAMPLES:
   cs harvest --molecule task-example-0001      # DEPRECATED — see below
 
-DEPRECATED (ADR-052 §D3): use `cs done --if-completed <mol>` instead.
-The canonical path carries byte-identical semantics: silent no-op when
-the molecule is not `Completed` or already merged; full teardown
-otherwise. This alias will be removed after one release cycle.
+DEPRECATED (ADR-052 §D3): this alias will be removed after one release
+cycle. In scripts and hooks, use `cs done --if-completed <mol>`.
 
-SEE ALSO: cs done --if-completed (canonical), cs patrol --harvest
-(belt-and-suspenders sweep).";
+The two differ. When `cs harvest --molecule <mol>` typed by hand lands a
+molecule, it runs plain `cs done`, so it also merges one held for a train
+(`no-auto-harvest`, `harvest_to:<branch>`). `cs done --if-completed`
+answers `reserved` and changes nothing. With `--from-pane-died`, harvest
+answers `reserved` too.
+
+SEE ALSO: cs done, cs patrol --harvest (belt-and-suspenders sweep).";
 
 pub const LAND_TRAIN: &str = "EXAMPLES:
   git switch -c train main

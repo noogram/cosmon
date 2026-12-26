@@ -270,7 +270,7 @@ The admin route follows the existing admin-surface classification
 (`principal=operator`, adapter-only, no tenant scope). The tenant routes'
 local counterparts are `cs harvest-authority configure|status|challenge|import`,
 delegating to the same library. `cs harvest` is **not** reused: it is the
-deprecated alias for `done --if-completed` and has callers.
+deprecated harvest verb and has callers.
 
 **Operator commands** (`cosmon-remote`, on the operator device):
 
