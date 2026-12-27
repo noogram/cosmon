@@ -54,7 +54,7 @@ of the download against the formula, not provenance.
 Prove the binary on your PATH was signed by the cosmon release workflow:
 
 ```bash
-v=0.12.0
+v=0.13.0
 target=aarch64-apple-darwin          # match your platform
 base="https://github.com/noogram/cosmon/releases/download/v${v}"
 

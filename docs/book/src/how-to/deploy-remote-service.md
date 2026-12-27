@@ -82,7 +82,7 @@ ssh <remote> '
 
 ### Route A: download the signed release bundle (recommended)
 
-Choose a [release](https://github.com/noogram/cosmon/releases/tag/v0.12.0)
+Choose a [release](https://github.com/noogram/cosmon/releases/tag/v0.13.0)
 that includes both archives for the host. For Linux on ARM64, change the target
 to `aarch64-unknown-linux-musl`. Run this in a fresh directory with Cosign
 installed. Both archives must verify before extraction.
@@ -90,7 +90,7 @@ installed. Both archives must verify before extraction.
 ```sh
 (
   set -e
-  ver=0.12.0
+  ver=0.13.0
   target=x86_64-unknown-linux-musl
   base="https://github.com/noogram/cosmon/releases/download/v${ver}"
   service="cosmon-service-${ver}-${target}.tar.gz"

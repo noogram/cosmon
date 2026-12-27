@@ -18,17 +18,33 @@ this stage.
 > tagged release.
 
 ## [Unreleased]
+
+## [0.13.0] — 2026-12-27
+
+### Breaking changes and operator actions on upgrade
+
+- `cs complete` exits 1 when any molecule failed. A script under `set -e`, or
+  one that chains with `&&`, now stops there.
+- `cs wait` with an explicit `--for` exits 125 as soon as the molecule ends in
+  another terminal status. It used to wait until `--timeout` and exit 124.
+- `cs tackle` refuses to dispatch while the worker registry cannot be read, and
+  names the damaged file. Repair or restore that file, then dispatch again.
+- Commands that used to ignore `--config` now act on the state directory it
+  names; they are listed under Changes. They used to act on the galaxy found
+  from the working directory. Check that every script passing `--config` names
+  the galaxy it means.
+
+### Changes
+
 - fix: `cs wait <id> --for completed` on a collapsed molecule waited until `--timeout` (600 s by default) and exited 124, as if the molecule were still working. A molecule that ends in a terminal status outside `--for` now ends the wait at once with exit 125, as `cosmon-remote wait` does, and the output gives the status and the collapse reason (`"error": "other_terminal"` under `--json`). The `cosmon_wait` MCP tool reports the same case instead of a timeout.
 - fix: **Work could be lost.** When a re-dispatch failed to start (for instance `cs tackle --force` after a worker died), `cs tackle` deleted the previous worker's worktree and branch: its commits were left to `git fsck` and its uncommitted files were lost. The same happened to a worktree passed with `--workdir`, and could happen when `cs patrol --dialogue-scan` restarted a worker after a Codex update. A failed dispatch now deletes only what it created and says on stderr which earlier worktree or branch it kept. Affects every version since 0.1.0.
 - fix: Since 0.10.0, rendering a briefing could prevent a second user of the state directory from reading the entire molecule, including `events.jsonl`. Rendering now respects the process umask for the briefing and its digest. Existing directories and files keep their mode. To restore access, run `chmod 755` on the affected molecule directory and `chmod 644` on its `briefing.md` and `briefing.md.rendered-blake3`.
-
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
 - fix: Interactive `cs peek` reuses unchanged molecule state across refreshes and skips presence files older than 24 hours. An idle dashboard over 2,000 finished molecules now uses 0.55 s of processor time in 25 s, down from 2.55 s.
 - docs: Clarify that `cs tackle --force` is required to re-dispatch a non-collapsed molecule after its recorded worker dies or is purged, because the dispatch claim outlives the worker.
 - fix: a dispatch no longer replaces an unreadable worker registry with an empty one. `cs tackle` now refuses and names the damaged file; workers already running stay listed.
 - fix: The provenance gate (`scripts/check-provenance.sh`) looks a merge up in `docs/provenance-waivers.tsv` before reading its subject, and accepts a waived merge inside the pull request that carries it; five merges already on main get a line.
 - fix: The help of the deprecated `cs harvest` and its deprecation notice no longer say it behaves identically to `cs done --if-completed`. A hand-typed `cs harvest --molecule <id>` merges a molecule held for a train (`no-auto-harvest`, `harvest_to:*`), which `--if-completed` answers `reserved`; the notice now names `cs done <id>` for a by-hand merge. Text only; the behaviour is unchanged.
-
 - fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
 - fix: Lifecycle commands, event readers, `cs ask`, `cs collapse-receipt`, `cs drop`, `cs fleet`, `cs heartbeat`, `cs prime`, `cs spark` and `cs spore` now honor the state directory selected by `--config`. New molecules use the selected galaxy’s formulas and briefing gates unless overridden.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
@@ -4994,7 +5010,8 @@ release **is**, not how it was built.
   `#![deny(missing_docs)]` on the core, and CI gates on build, test, clippy,
   and fmt.
 
-[Unreleased]: https://github.com/noogram/cosmon/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/noogram/cosmon/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/noogram/cosmon/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/noogram/cosmon/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/noogram/cosmon/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/noogram/cosmon/compare/v0.10.0...v0.10.1
