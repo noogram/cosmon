@@ -19,8 +19,8 @@ this stage.
 
 ## [Unreleased]
 - fix: `cs wait <id> --for completed` on a collapsed molecule waited until `--timeout` (600 s by default) and exited 124, as if the molecule were still working. A molecule that ends in a terminal status outside `--for` now ends the wait at once with exit 125, as `cosmon-remote wait` does, and the output gives the status and the collapse reason (`"error": "other_terminal"` under `--json`). The `cosmon_wait` MCP tool reports the same case instead of a timeout.
-- fix: **Work could be lost.** When a re-dispatch failed to start (for instance `cs tackle --force` after a worker died), `cs tackle` deleted the previous worker's worktree and branch: its commits were left to `git fsck` and its uncommitted files were lost. The same happened to a worktree passed with `--workdir`, and could happen when `cs patrol --dialogue-scan` restarted a worker after a Codex update. A failed dispatch now deletes only what it created. Affects every version since 0.1.0.
-- fix: Since 0.10.0, rendering a briefing could prevent a second user of the state directory from reading the entire molecule, including `events.jsonl`. Rendering now respects the process umask for the briefing and its digest. Existing directories keep their mode. To restore access, run `chmod 755` on the affected molecule directory.
+- fix: **Work could be lost.** When a re-dispatch failed to start (for instance `cs tackle --force` after a worker died), `cs tackle` deleted the previous worker's worktree and branch: its commits were left to `git fsck` and its uncommitted files were lost. The same happened to a worktree passed with `--workdir`, and could happen when `cs patrol --dialogue-scan` restarted a worker after a Codex update. A failed dispatch now deletes only what it created and says on stderr which earlier worktree or branch it kept. Affects every version since 0.1.0.
+- fix: Since 0.10.0, rendering a briefing could prevent a second user of the state directory from reading the entire molecule, including `events.jsonl`. Rendering now respects the process umask for the briefing and its digest. Existing directories and files keep their mode. To restore access, run `chmod 755` on the affected molecule directory and `chmod 644` on its `briefing.md` and `briefing.md.rendered-blake3`.
 
 - fix: The Telegram router (`scripts/cosmon-tg-route.sh`) drops a message nobody can receive into the galaxy of its state directory instead of the host-global fleet, and a tick no longer launches one command per message already handled.
 - fix: Interactive `cs peek` reuses unchanged molecule state across refreshes and skips presence files older than 24 hours. An idle dashboard over 2,000 finished molecules now uses 0.55 s of processor time in 25 s, down from 2.55 s.
@@ -30,10 +30,11 @@ this stage.
 - fix: The help of the deprecated `cs harvest` and its deprecation notice no longer say it behaves identically to `cs done --if-completed`. A hand-typed `cs harvest --molecule <id>` merges a molecule held for a train (`no-auto-harvest`, `harvest_to:*`), which `--if-completed` answers `reserved`; the notice now names `cs done <id>` for a by-hand merge. Text only; the behaviour is unchanged.
 
 - fix: **Changes the exit code scripts see.** `cs complete` now exits 1 when any molecule failed (missing, collapsed, refused by mindguard, write error); it used to exit 0. A script under `set -e` or using `&&` now stops there.
-- fix: Lifecycle commands, spark, drop and event readers now honor the state directory selected by `--config`. New molecules use the selected galaxy’s formulas and briefing gates unless overridden.
+- fix: Lifecycle commands, event readers, `cs ask`, `cs collapse-receipt`, `cs drop`, `cs fleet`, `cs heartbeat`, `cs prime`, `cs spark` and `cs spore` now honor the state directory selected by `--config`. New molecules use the selected galaxy’s formulas and briefing gates unless overridden.
 - fix: Nucleation, decay and merge no longer replace a molecule created the same day when a random id repeats. Cosmon draws again when the id is taken in any fleet or in the legacy store; after 16 taken draws, creation stops and reports the last id.
 - fix: Closing an agy or dsh worker pane no longer leaves the agent process running; the pane driver stops it (SIGTERM, then SIGKILL after 5 s).
 - chore: Extend the RUSTSEC-2026-0543 (chrono, unmaintained) exception in `deny.toml` to 2027-03-31; no patched version exists.
+- docs: The release verification examples pin the certificate identity to the exact tag instead of a pattern, and the guides check a molecule's outcome before harvesting it.
 
 ## [0.12.0] — 2026-12-13
 
