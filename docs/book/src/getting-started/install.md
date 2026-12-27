@@ -89,7 +89,7 @@ version of Cosmon.
 ```sh
 (
   set -e
-  ver=0.12.0
+  ver=0.13.0
   base="https://github.com/noogram/cosmon/releases/download/v${ver}"
   script="cosmon-install-${ver}.sh"
   curl -fsSLO "${base}/${script}"
