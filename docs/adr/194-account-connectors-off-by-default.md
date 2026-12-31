@@ -36,3 +36,7 @@ This changes which tools the harness offers. It leaves local MCP configuration,
 Codex plugins and sandbox permissions unchanged. The worker retains a shell
 with the user's rights and can still use installed commands that access the
 same accounts.
+
+Claude Code reads one `--settings` value and the last one wins. A dispatch that
+passes its own `--harness settings=...` therefore replaces this default, along
+with the briefing receipt, and must set `disableClaudeAiConnectors` itself.
