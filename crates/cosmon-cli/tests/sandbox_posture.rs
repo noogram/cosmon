@@ -278,10 +278,10 @@ fn an_agy_dispatch_records_its_sandbox_posture() {
     };
     adapter_fakes::fake_agy(&rig.bins, &rig.record(), 0, None);
     rig.dispatch("agy");
+    let r = sole_receipt(&rig, "agy");
     let argv = adapter_fakes::recorded_argv(&rig.record(), "argv");
     assert!(!argv.is_empty());
     assert!(!argv.iter().any(|a| a == "--settings" || a == "--disable"));
-    let r = sole_receipt(&rig, "agy");
     assert_eq!(r.requested, OFF);
     assert_eq!(r.realized, OFF);
     assert_eq!(r.argv_fragment, "--dangerously-skip-permissions");

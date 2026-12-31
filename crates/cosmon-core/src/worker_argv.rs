@@ -85,6 +85,87 @@ pub const DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
 /// prompt.
 pub const WRITABLE_GRANT_TOOLS: &[&str] = &["Bash", "Edit", "Write"];
 
+/// Keep the dispatch's account policy and Claude's single settings source
+/// together. A file can replace inline settings only through the overlay writer.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerSettings {
+    pass_account_connectors: bool,
+    overlay: Option<PathBuf>,
+}
+
+impl WorkerSettings {
+    /// Resolve the opt-in only from the selected adapter's entry.
+    #[must_use]
+    pub fn from_entry(entry: Option<&crate::config::AdapterEntry>) -> Self {
+        Self {
+            pass_account_connectors: entry
+                .and_then(|e| e.pass_account_connectors)
+                .unwrap_or_default(),
+            overlay: None,
+        }
+    }
+
+    /// The receipt path, for adding other hooks to the same document.
+    #[must_use]
+    pub fn overlay(&self) -> Option<&Path> {
+        self.overlay.as_deref()
+    }
+
+    /// Compose the receipt hooks and account policy before calling the writer.
+    /// Only a successful write replaces the inline fallback.
+    ///
+    /// # Errors
+    /// Propagates the writer's error so the caller can keep the original posture.
+    pub fn write_overlay<E>(
+        &self,
+        hooks: serde_json::Value,
+        write: impl FnOnce(&serde_json::Value) -> Result<PathBuf, E>,
+    ) -> Result<Self, E> {
+        let mut doc = claude_defaults(self.pass_account_connectors);
+        doc["hooks"] = hooks;
+        Ok(Self {
+            pass_account_connectors: self.pass_account_connectors,
+            overlay: Some(write(&doc)?),
+        })
+    }
+
+    /// Respect operator choices because Codex gives `--disable` precedence
+    /// over a config override in either order (ADR-194).
+    #[must_use]
+    pub fn codex_connector_args(&self, operator_args: &[&[String]]) -> Vec<String> {
+        if self.pass_account_connectors || operator_args.iter().any(|args| specifies_apps(args)) {
+            return Vec::new();
+        }
+        vec!["--disable".to_owned(), "apps".to_owned()]
+    }
+}
+
+fn claude_defaults(pass: bool) -> serde_json::Value {
+    if pass {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({"disableClaudeAiConnectors": true})
+    }
+}
+
+fn specifies_apps(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        let next = args.get(i + 1).map(String::as_str);
+        let assignment = match arg.as_str() {
+            "--enable" | "--disable" => return next == Some("apps"),
+            "--enable=apps" | "--disable=apps" => return true,
+            "-c" | "--config" => next,
+            token => token
+                .strip_prefix("--config=")
+                .or_else(|| token.strip_prefix("-c="))
+                .or_else(|| token.strip_prefix("-c")),
+        };
+        assignment
+            .and_then(|a| a.split_once('='))
+            .is_some_and(|(key, _)| key.trim() == "features.apps")
+    })
+}
+
 /// One claude worker's launch posture, in the order the flags are emitted.
 ///
 /// Borrowed rather than owned throughout: every caller already holds these
@@ -103,10 +184,8 @@ pub struct ClaudeLaunch<'a> {
     /// byte-identical to a dispatch with no out-of-worktree state (a bare
     /// checkout with no resolvable `.cosmon/`).
     pub writable_roots: &'a [PathBuf],
-    /// The briefing-receipt `--settings` overlay, when the embedder minted
-    /// one. `None` leaves the launch byte-identical to the pre-receipt shape,
-    /// which is what keeps a receipt from ever being able to fail a spawn.
-    pub receipt_overlay: Option<&'a Path>,
+    /// One policy for both inline settings and receipt overlays.
+    pub settings: Option<&'a WorkerSettings>,
     /// Harness settings (ADR-177 / issue #65), pre-rendered as
     /// `--<key> <value>` token pairs by
     /// [`crate::harness_settings::render_harness_args`] and appended
@@ -137,7 +216,7 @@ impl<'a> ClaudeLaunch<'a> {
         Self {
             permission_mode,
             writable_roots: &[],
-            receipt_overlay: None,
+            settings: None,
             harness_args: &[],
             model: None,
         }
@@ -157,10 +236,10 @@ impl<'a> ClaudeLaunch<'a> {
         self
     }
 
-    /// Attach the briefing-receipt `--settings` overlay.
+    /// Apply the dispatch settings, including any minted receipt.
     #[must_use]
-    pub const fn with_receipt_overlay(mut self, overlay: Option<&'a Path>) -> Self {
-        self.receipt_overlay = overlay;
+    pub const fn with_settings(mut self, settings: Option<&'a WorkerSettings>) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -195,9 +274,12 @@ impl<'a> ClaudeLaunch<'a> {
             argv.push("--allowedTools".to_owned());
             argv.extend(WRITABLE_GRANT_TOOLS.iter().map(|t| (*t).to_owned()));
         }
-        if let Some(overlay) = self.receipt_overlay {
+        if let Some(overlay) = self.settings.and_then(WorkerSettings::overlay) {
             argv.push("--settings".to_owned());
             argv.push(overlay.to_string_lossy().into_owned());
+        } else if !self.settings.is_some_and(|s| s.pass_account_connectors) {
+            argv.push("--settings".to_owned());
+            argv.push(claude_defaults(false).to_string());
         }
         argv.extend(self.harness_args.iter().cloned());
         // Claude Code matches a bare `mcp__<server>` token against every tool
@@ -341,6 +423,27 @@ pub fn codex_worker_profile_args(session_name: &str, operator_args: &[&[String]]
 mod tests {
     use super::*;
 
+    #[test]
+    fn account_connectors_opt_in_survives_a_missing_receipt() {
+        let config =
+            crate::config::ProjectConfig::parse("[adapters.claude]\npass_account_connectors=true")
+                .unwrap();
+        let settings =
+            WorkerSettings::from_entry(config.adapters.as_ref().and_then(|a| a.entry("claude")));
+        let argv = ClaudeLaunch::new(DEFAULT_PERMISSION_MODE)
+            .with_settings(Some(&settings))
+            .render();
+        assert_eq!(
+            argv,
+            [
+                "--permission-mode",
+                "bypassPermissions",
+                "--disallowedTools",
+                "mcp__playwright-extension mcp__claude-in-chrome"
+            ]
+        );
+    }
+
     /// The minimum posture is never empty: a bare launch still carries the
     /// permission mode and the browser strip. This is the direct falsifier
     /// for issue #75 — `args: Vec::new()` cannot satisfy it.
@@ -435,9 +538,15 @@ mod tests {
     #[test]
     fn overlay_and_harness_are_carried_verbatim() {
         let overlay = PathBuf::from("/run/receipts/w1/settings.json");
+        let settings = WorkerSettings::default()
+            .write_overlay(serde_json::json!({}), |doc| {
+                assert_eq!(doc["disableClaudeAiConnectors"], true);
+                Ok::<_, ()>(overlay)
+            })
+            .unwrap();
         let harness = vec!["--fallback-model".to_owned(), "sonnet".to_owned()];
         let argv = ClaudeLaunch::new("bypassPermissions")
-            .with_receipt_overlay(Some(&overlay))
+            .with_settings(Some(&settings))
             .with_harness_args(&harness)
             .render();
         assert_eq!(

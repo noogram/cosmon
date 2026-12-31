@@ -423,6 +423,7 @@ pub(crate) fn tmux_socket_name(ctx: &Context) -> String {
 /// workdir with no `.cosmon/` ancestor yields an empty grant and a command
 /// byte-identical to the pre-fix shape.
 pub(crate) fn respawn_session_config(
+    config_path: &std::path::Path,
     socket: &str,
     session_name: &str,
     workdir: &str,
@@ -430,6 +431,12 @@ pub(crate) fn respawn_session_config(
 ) -> cosmon_transport::claude::ClaudeSessionConfig {
     let mut config =
         cosmon_transport::claude::session_config(socket, session_name, workdir, clearance, None);
+    // Resolve from the invoking galaxy, even when the worker checkout has
+    // its own copy of the configuration.
+    let project = cosmon_filestore::load_project_config(config_path).unwrap_or_default();
+    config.settings = cosmon_core::worker_argv::WorkerSettings::from_entry(
+        project.adapters.as_ref().and_then(|a| a.entry("claude")),
+    );
     config.writable_roots =
         cosmon_filestore::walk_up_find_cosmon_dir_from(std::path::Path::new(workdir))
             .into_iter()

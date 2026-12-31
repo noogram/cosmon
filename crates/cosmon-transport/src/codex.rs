@@ -606,6 +606,8 @@ pub struct CodexSessionConfig {
     /// `true` restores pass-through for an installation that intentionally
     /// bills codex by API key.
     pub pass_api_key: bool,
+    /// Apply the selected adapter's account policy on shell and supervised launches.
+    pub settings: cosmon_core::worker_argv::WorkerSettings,
     /// Isolated Codex home containing this member's measured `hooks.json`
     /// form. `None` keeps a non-member launch byte-identical.
     pub work_hook_home: Option<PathBuf>,
@@ -655,12 +657,16 @@ pub struct GitIdentity {
 #[must_use]
 pub fn build_codex_command(config: &CodexSessionConfig) -> String {
     let bin = shell_escape(&config.binary.to_string_lossy());
+    let connectors = config
+        .settings
+        .codex_connector_args(&[&config.extra_args, &config.harness_args]);
     let cmd = match config.mode {
         CodexMode::Exec => {
             let mut cmd = bin;
             cmd.push_str(" exec");
             push_writable_roots(&mut cmd, &config.writable_roots);
             push_harness_args(&mut cmd, &config.harness_args);
+            push_harness_args(&mut cmd, &connectors);
             for token in
                 cosmon_core::worker_argv::codex_work_hook_args(config.work_hook_home.is_some())
             {
@@ -689,6 +695,7 @@ pub fn build_codex_command(config: &CodexSessionConfig) -> String {
             let mut cmd = format!("RUST_LOG={INTERACTIVE_LOG_LEVEL} {bin}");
             push_writable_roots(&mut cmd, &config.writable_roots);
             push_harness_args(&mut cmd, &config.harness_args);
+            push_harness_args(&mut cmd, &connectors);
             for token in
                 cosmon_core::worker_argv::codex_work_hook_args(config.work_hook_home.is_some())
             {
@@ -748,6 +755,11 @@ pub fn supervised_worker_args(config: &CodexSessionConfig) -> Vec<String> {
         args.extend(["--add-dir".to_owned(), root.to_string_lossy().into_owned()]);
     }
     args.extend(config.harness_args.iter().cloned());
+    args.extend(
+        config
+            .settings
+            .codex_connector_args(&[&config.extra_args, &config.harness_args]),
+    );
     args.extend(cosmon_core::worker_argv::codex_work_hook_args(
         config.work_hook_home.is_some(),
     ));
@@ -1577,6 +1589,7 @@ mod tests {
             writable_roots: vec![],
             harness_args: vec![],
             pass_api_key: false,
+            settings: cosmon_core::worker_argv::WorkerSettings::default(),
             work_hook_home: None,
             mol_dir: None,
             parent_mol_id: None,

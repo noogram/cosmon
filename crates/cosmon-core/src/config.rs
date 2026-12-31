@@ -2475,6 +2475,19 @@ pub struct AdapterEntry {
     /// ```
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_api_key: Option<bool>,
+
+    /// Let this adapter use the connectors attached to its login (ADR-194).
+    /// Absent or false disables them for Claude and Codex workers. This does
+    /// not restrict shell access or MCP servers configured on the machine.
+    ///
+    /// ```toml
+    /// [adapters.claude]
+    /// pass_account_connectors = true
+    /// [adapters.codex]
+    /// pass_account_connectors = true
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_account_connectors: Option<bool>,
 }
 
 impl AdapterEntry {

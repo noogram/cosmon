@@ -49,6 +49,7 @@ fn config(mode: CodexMode, prompt: Option<&str>, extra_args: Vec<String>) -> Cod
         writable_roots: vec![],
         harness_args: vec![],
         pass_api_key: false,
+        settings: cosmon_core::worker_argv::WorkerSettings::default(),
         work_hook_home: None,
         mol_dir: None,
         parent_mol_id: None,

@@ -481,7 +481,8 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
              ADAPTERS — canonical names and their per-Adapter axes \
              (registry projection, ADR-106 D2/D4):\n  \
              claude        (TmuxPane,  External, Vendor)    Claude Code CLI in \
-             a tmux pane — vendor cloud.\n  \
+             a tmux pane — vendor cloud. Account connectors are off by default. \
+             [adapters.claude].pass_account_connectors = true restores login defaults.\n  \
              aider         (TmuxPane,  External, Vendor)    aider CLI in a \
              tmux pane — non-LLM coding agent.\n  \
              codex         (TmuxPane,  External, Vendor)    OpenAI Codex CLI \
@@ -493,6 +494,9 @@ const LONG_ABOUT: &str = "Cosmon keeps a fleet of AI agents on track. Run severa
              not be diverted onto a stale key frozen into the tmux server's \
              env); [adapters.codex].pass_api_key = true opts back into \
              pass-through for an installation that bills codex by API key. \
+             Account connectors are off by default. Set \
+             [adapters.codex].pass_account_connectors = true to restore login \
+             defaults or use --harness features.apps=true for one dispatch. \
              base_url + api_key_env + default_model configure one worker for \
              an OpenAI-compatible gateway without changing global config. \
              [adapters.codex].update = \"auto\" (default) checks before \

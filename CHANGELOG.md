@@ -19,6 +19,10 @@ this stage.
 
 ## [Unreleased]
 
+- **Changes a default.** Claude and Codex workers now start with account
+  connectors off. Set `pass_account_connectors = true` under
+  `[adapters.claude]` or `[adapters.codex]` to restore access for that adapter.
+
 ## [0.13.0] — 2026-12-27
 
 ### Breaking changes and operator actions on upgrade

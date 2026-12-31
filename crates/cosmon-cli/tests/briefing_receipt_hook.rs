@@ -178,7 +178,8 @@ fn the_spawn_command_installs_the_overlay_and_names_the_compiled_binary() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let overlay = tmp.path().join("settings.json");
     let station = ReceiptStation::at(tmp.path().join("receipts"));
-    write_settings_overlay(&overlay, Path::new("/usr/local/bin/cs"), &station).expect("overlay");
+    let settings = write_settings_overlay(&overlay, Path::new("/usr/local/bin/cs"), &station)
+        .expect("overlay");
 
     let cmd = build_claude_command(
         "/state/mol-A",
@@ -187,7 +188,7 @@ fn the_spawn_command_installs_the_overlay_and_names_the_compiled_binary() {
         "bypassPermissions",
         &[],
         &RootSpawnDecision::SpawnAsIs,
-        Some(overlay.as_path()),
+        Some(&settings),
         &[],
         || None,
         |_| None,

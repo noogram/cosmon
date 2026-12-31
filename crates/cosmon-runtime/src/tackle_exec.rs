@@ -482,11 +482,12 @@ fn worker_launch_argv(
         cosmon_core::worker_argv::ClaudeLaunch::new(permission_mode)
             .with_model(model)
             .with_writable_roots(&writable_roots)
-            .with_receipt_overlay(posture.receipt_overlay.as_deref())
+            .with_settings(Some(&posture.settings))
             .with_harness_args(harness_args)
             .render()
     } else if adapter == cosmon_core::worker_argv::CODEX_ADAPTER {
-        let mut args = harness_args.to_vec();
+        let mut args = posture.settings.codex_connector_args(&[harness_args]);
+        args.extend_from_slice(harness_args);
         args.extend(cosmon_core::worker_argv::codex_worker_profile_args(
             session_name,
             &[harness_args],
@@ -627,11 +628,9 @@ pub struct LaunchPosture {
     /// `--permission-mode` override. `None` →
     /// [`cosmon_core::worker_argv::DEFAULT_PERMISSION_MODE`].
     pub permission_mode: Option<String>,
-    /// The briefing-receipt `--settings` overlay minted for this worker, when
-    /// the embedder could mint one. `None` is not a failure: the receipt is an
-    /// extra signal on top of the composer read, and must never be able to
-    /// fail a spawn.
-    pub receipt_overlay: Option<PathBuf>,
+    /// The adapter's connector policy and optional Claude receipt file.
+    /// Embedders that omit this policy keep account connectors off.
+    pub settings: cosmon_core::worker_argv::WorkerSettings,
     /// The root-spawn decision (contract-20A). `None` states **nothing**, and
     /// is no longer read as [`RootSpawnDecision::SpawnAsIs`]: the executor
     /// resolves it from the identity it is running under — the effective uid,

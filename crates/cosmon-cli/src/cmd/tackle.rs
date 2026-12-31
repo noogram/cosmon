@@ -21,6 +21,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 use chrono::Utc;
 use cosmon_core::clearance::Clearance;
 use cosmon_core::config::{AdapterEntry, AdaptersConfig, BUILTIN_FLOOR_ADAPTER};
+use cosmon_core::worker_argv::WorkerSettings;
 // Only the test-only wrappers around `cosmon_core::tackle_plan` (and the
 // prompt regression tests) still name these types directly.
 #[cfg(test)]
@@ -5161,6 +5162,7 @@ pub(super) fn spawn_and_prompt(
             mol_state_dir,
             preferred_model,
             strong_set,
+            &WorkerSettings::from_entry(adapter_entry),
             &harness_argv(harness_args),
             dispatch_t0,
             &mut terminal,
@@ -5711,7 +5713,7 @@ Use --var-file key=path at nucleation to pass durable task content.",
 #[derive(Debug)]
 enum ReceiptOverlay {
     /// The overlay exists at this path and will be passed to `claude --settings`.
-    Installed(std::path::PathBuf),
+    Installed(WorkerSettings),
     /// No overlay; the spawn proceeds without a hook. The string is a fixed
     /// diagnostic label, never an operator path or a captured error string.
     Unavailable(&'static str),
@@ -5729,7 +5731,7 @@ impl ReceiptOverlay {
     /// The overlay to hand the spawn, or `None` when there is none to hand.
     fn path(&self) -> Option<&std::path::Path> {
         match *self {
-            Self::Installed(ref p) => Some(p.as_path()),
+            Self::Installed(ref settings) => settings.overlay(),
             Self::Unavailable(_) => None,
         }
     }
@@ -5760,11 +5762,13 @@ impl ReceiptOverlay {
 fn mint_briefing_receipt_overlay(
     wid: &cosmon_core::id::WorkerId,
     work_member: bool,
+    settings: &WorkerSettings,
 ) -> ReceiptOverlay {
     mint_briefing_receipt_overlay_in(
         &cosmon_transport::briefing_receipt::receipt_root(),
         wid,
         work_member,
+        settings,
     )
 }
 
@@ -5777,6 +5781,7 @@ fn mint_briefing_receipt_overlay_in(
     root: &std::path::Path,
     wid: &cosmon_core::id::WorkerId,
     work_member: bool,
+    settings: &WorkerSettings,
 ) -> ReceiptOverlay {
     use cosmon_transport::briefing_receipt as receipt;
 
@@ -5794,12 +5799,12 @@ fn mint_briefing_receipt_overlay_in(
         station.prune(std::time::Duration::from_secs(0));
 
         let overlay = station.dir().join("settings.json");
-        if receipt::write_settings_overlay_for_work(&overlay, &cs_bin, &station, work_member)
-            .is_err()
-        {
+        let Ok(installed) =
+            receipt::write_worker_overlay(&overlay, &cs_bin, &station, work_member, settings)
+        else {
             return ReceiptOverlay::Unavailable("overlay_write");
-        }
-        ReceiptOverlay::Installed(overlay)
+        };
+        ReceiptOverlay::Installed(installed)
     })();
 
     match outcome {
@@ -5933,6 +5938,7 @@ fn spawn_claude_and_prompt(
     // the probe-fallback layer so a cheap pin never silently escalates to a
     // strong model (task-20260705-ba98).
     strong_set: &[String],
+    settings: &WorkerSettings,
     // Pre-rendered `--<key> <value>` token pairs for the harness settings this
     // dispatch resolved (ADR-177 / #65), appended verbatim to the claude
     // command. No allowlist: Claude Code's own parser rejects an unknown flag
@@ -6272,8 +6278,11 @@ fn spawn_claude_and_prompt(
         wid,
         cosmon_core::plan_observation::PlanSource::ClaudeStatusLine,
     )?;
-    let receipt_mint =
-        mint_briefing_receipt_overlay(wid, cosmon_cli::work_hook::is_current_member(mol_state_dir));
+    let receipt_mint = mint_briefing_receipt_overlay(
+        wid,
+        cosmon_cli::work_hook::is_current_member(mol_state_dir),
+        settings,
+    );
     let receipt_overlay = receipt_mint.path();
     if let Some(overlay) = receipt_overlay {
         // Per-project deny rules (`[worker].deny_rules`) become the harness's
@@ -6326,7 +6335,10 @@ fn spawn_claude_and_prompt(
         // string, where a caller-influenced env value could divert it and
         // leave the real worker running as uid 0 (task-20260723-778a A1).
         &root_decision,
-        receipt_overlay,
+        Some(match &receipt_mint {
+            ReceiptOverlay::Installed(installed) => installed,
+            ReceiptOverlay::Unavailable(_) => settings,
+        }),
         harness_args,
         // The account was already resolved above; do not call `cb next`
         // a second time (it would double-advance the balancer).
@@ -7657,6 +7669,7 @@ fn spawn_codex_and_prompt(
         git_identity,
         writable_roots,
         harness_args: launch_harness_args,
+        settings: WorkerSettings::from_entry(adapter_entry),
         pass_api_key: resolve_codex_pass_api_key(adapter_entry, warn_codex_api_key_stripped),
         work_hook_home: mint_codex_work_hook_home(mol_state_dir),
         mol_dir: Some(mol_state_dir.to_path_buf()),
@@ -17695,7 +17708,12 @@ prompt = "Custom fleet prompt."
         )
         .unwrap();
         let worker = WorkerId::new("quartz").unwrap();
-        let mint = mint_briefing_receipt_overlay_in(&temp.path().join("receipts"), &worker, false);
+        let mint = mint_briefing_receipt_overlay_in(
+            &temp.path().join("receipts"),
+            &worker,
+            false,
+            &WorkerSettings::default(),
+        );
         let overlay = mint.path().unwrap();
         let effective = resolved_status_line_settings(config.to_str(), &worktree, &[]);
         assert!(install_plan_observation_overlay(
@@ -17709,6 +17727,7 @@ prompt = "Custom fleet prompt."
         .unwrap());
         let value: serde_json::Value = serde_json::from_slice(&fs::read(overlay).unwrap()).unwrap();
         assert!(value["hooks"]["UserPromptSubmit"].is_array());
+        assert_eq!(value["disableClaudeAiConnectors"], true);
         assert_eq!(value["statusLine"]["padding"], 2);
         let command = value["statusLine"]["command"].as_str().unwrap();
         assert!(command.contains("plan-observation-hook"));
@@ -17768,8 +17787,9 @@ prompt = "Custom fleet prompt."
         let root = unusable_receipt_root(&tmp);
         let wid = WorkerId::new("receipt-overlay-unavailable").unwrap();
 
-        let (outcome, trace) =
-            capture_trace(|| mint_briefing_receipt_overlay_in(&root, &wid, false));
+        let (outcome, trace) = capture_trace(|| {
+            mint_briefing_receipt_overlay_in(&root, &wid, false, &WorkerSettings::default())
+        });
 
         assert_eq!(
             outcome.status(),
@@ -17801,8 +17821,9 @@ prompt = "Custom fleet prompt."
         let root = tmp.path().join("receipts");
         let wid = WorkerId::new("receipt-overlay-installed").unwrap();
 
-        let (outcome, trace) =
-            capture_trace(|| mint_briefing_receipt_overlay_in(&root, &wid, false));
+        let (outcome, trace) = capture_trace(|| {
+            mint_briefing_receipt_overlay_in(&root, &wid, false, &WorkerSettings::default())
+        });
 
         assert_eq!(outcome.status(), "installed");
         let overlay = outcome.path().expect("installed carries its overlay path");
@@ -17822,9 +17843,16 @@ prompt = "Custom fleet prompt."
         let wid = WorkerId::new("receipt-overlay-target").unwrap();
 
         let bad = unusable_receipt_root(&tmp);
-        let (_, failed) = capture_trace(|| mint_briefing_receipt_overlay_in(&bad, &wid, false));
+        let (_, failed) = capture_trace(|| {
+            mint_briefing_receipt_overlay_in(&bad, &wid, false, &WorkerSettings::default())
+        });
         let (_, ok) = capture_trace(|| {
-            mint_briefing_receipt_overlay_in(&tmp.path().join("receipts"), &wid, false)
+            mint_briefing_receipt_overlay_in(
+                &tmp.path().join("receipts"),
+                &wid,
+                false,
+                &WorkerSettings::default(),
+            )
         });
 
         for trace in [&failed, &ok] {
