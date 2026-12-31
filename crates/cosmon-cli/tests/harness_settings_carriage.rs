@@ -65,6 +65,7 @@ fn codex_config(harness_args: Vec<String>) -> CodexSessionConfig {
         writable_roots: vec![],
         harness_args,
         pass_api_key: false,
+        settings: cosmon_core::worker_argv::WorkerSettings::default(),
         work_hook_home: None,
         mol_dir: None,
         parent_mol_id: None,

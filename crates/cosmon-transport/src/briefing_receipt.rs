@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cosmon_core::id::WorkerId;
+use cosmon_core::worker_argv::WorkerSettings;
 
 /// How long [`await_submit_evidence`] will keep waiting for a receipt once the
 /// composer has stopped being a reason to press again.
@@ -489,14 +490,13 @@ pub fn write_settings_overlay(
     path: &Path,
     cs_bin: &Path,
     station: &ReceiptStation,
-) -> std::io::Result<()> {
+) -> std::io::Result<WorkerSettings> {
     write_settings_overlay_for_work(path, cs_bin, station, false)
 }
 
 /// Write the receipt overlay with `PostToolUse` delivery for a declared member.
 ///
-/// The extra hook is scoped to the per-dispatch overlay; ordinary workers keep
-/// the exact receipt-only settings document.
+/// Ordinary workers keep the receipt, presence hooks and default account policy.
 ///
 /// # Errors
 /// Returns an I/O or serialization error if the overlay cannot be written.
@@ -505,23 +505,41 @@ pub fn write_settings_overlay_for_work(
     cs_bin: &Path,
     station: &ReceiptStation,
     work_member: bool,
-) -> std::io::Result<()> {
-    let mut doc = serde_json::json!({
-        "hooks": {
-            "UserPromptSubmit": [{
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command(cs_bin, station),
-                    "timeout": 5,
-                }]
+) -> std::io::Result<WorkerSettings> {
+    write_worker_overlay(
+        path,
+        cs_bin,
+        station,
+        work_member,
+        &WorkerSettings::default(),
+    )
+}
+
+/// Return launch settings bound to the receipt file written for this policy.
+///
+/// # Errors
+/// Propagates serialization and file errors so the caller can fall back to inline settings.
+pub fn write_worker_overlay(
+    path: &Path,
+    cs_bin: &Path,
+    station: &ReceiptStation,
+    work_member: bool,
+    settings: &WorkerSettings,
+) -> std::io::Result<WorkerSettings> {
+    let mut hooks = serde_json::json!({
+        "UserPromptSubmit": [{
+            "hooks": [{
+                "type": "command",
+                "command": hook_command(cs_bin, station),
+                "timeout": 5,
             }]
-        }
+        }]
     });
-    add_presence_hooks(&mut doc, cs_bin);
+    add_presence_hooks(&mut hooks, cs_bin);
     if work_member {
         // First in the list, beside the presence hook that already sits under
         // `PostToolUse`.
-        if let Some(post) = doc["hooks"]["PostToolUse"].as_array_mut() {
+        if let Some(post) = hooks["PostToolUse"].as_array_mut() {
             post.insert(
                 0,
                 serde_json::json!({
@@ -540,14 +558,16 @@ pub fn write_settings_overlay_for_work(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let rendered = serde_json::to_string_pretty(&doc)?;
-    std::fs::write(path, rendered)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    settings.write_overlay(hooks, |doc| {
+        let rendered = serde_json::to_string_pretty(doc)?;
+        std::fs::write(path, rendered)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(path.to_path_buf())
+    })
 }
 
 /// Merge permission deny rules into an already-written overlay as
@@ -588,7 +608,7 @@ pub fn add_deny_rules(path: &Path, rules: &[String]) -> std::io::Result<bool> {
 /// record is fresh without any operator gesture. Observe-and-emit only: the
 /// hook body (`cs sessions hook run`) pings presence and never claims a seat.
 /// The receipt's own `UserPromptSubmit` entry is kept; ours is appended.
-fn add_presence_hooks(doc: &mut serde_json::Value, cs_bin: &Path) {
+fn add_presence_hooks(hooks: &mut serde_json::Value, cs_bin: &Path) {
     use cosmon_core::copilot_hook::{worker_hook_command, HookEvent, HookProvider};
     let cs = shell_quote(&cs_bin.to_string_lossy());
     for event in HookEvent::ACCEPTED {
@@ -605,7 +625,7 @@ fn add_presence_hooks(doc: &mut serde_json::Value, cs_bin: &Path) {
         if let Some(matcher) = event.matcher() {
             entry["matcher"] = serde_json::json!(matcher);
         }
-        let list = &mut doc["hooks"][name];
+        let list = &mut hooks[name];
         if !list.is_array() {
             *list = serde_json::json!([]);
         }

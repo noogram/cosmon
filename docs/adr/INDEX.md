@@ -178,4 +178,5 @@
 | 191-a-project-may-declare-an-external-derived-root | [191-a-project-may-declare-an-external-derived-root.md](191-a-project-may-declare-an-external-derived-root.md) |
 | 192-a-train-is-a-landing-mode-that-refuses-carriers | [192-a-train-is-a-landing-mode-that-refuses-carriers.md](192-a-train-is-a-landing-mode-that-refuses-carriers.md) |
 | 193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets | [193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets.md](193-a-quota-tier-deflects-the-home-seat-only-for-declared-seat-sets.md) |
+| 194-account-connectors-off-by-default | [194-account-connectors-off-by-default.md](194-account-connectors-off-by-default.md) |
 

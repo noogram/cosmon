@@ -186,6 +186,8 @@ pub enum ClaudeError {
 /// Configuration for spawning a Claude session.
 #[derive(Debug, Clone)]
 pub struct ClaudeSessionConfig {
+    /// Carry the galaxy's account policy through respawns and headless delivery.
+    pub settings: cosmon_core::worker_argv::WorkerSettings,
     /// Tmux socket name.
     pub socket: String,
     /// Tmux session name.
@@ -353,7 +355,7 @@ fn write_briefing_file(briefing: &str) -> Result<String, ClaudeError> {
 /// construction**: a flag added to `ClaudeLaunch` lands here with no edit, and
 /// there is no longer a local list that can fall behind.
 ///
-/// Returns a leading-space fragment, each token [`shell_quote`]d exactly once
+/// Returns a leading-space fragment, each token shell-quoted exactly once
 /// — a token is one argv entry, and the multi-server `--disallowedTools` value
 /// is a single argument that must survive the shell as one word. Empty
 /// `roots` emits no `--add-dir`/`--allowedTools` pair, as before.
@@ -365,10 +367,12 @@ fn write_briefing_file(briefing: &str) -> Result<String, ClaudeError> {
 /// pre-grants the Bash/Edit/Write tools so the Bash prompt never stalls the
 /// worker either. Both are documented first-class flags on the installed
 /// `claude` 2.1.218.
-fn claude_flags_fragment(permission_mode: PermissionMode, roots: &[PathBuf]) -> String {
-    let mode = permission_mode.to_string();
+#[must_use]
+pub fn claude_flags_fragment(config: &ClaudeSessionConfig) -> String {
+    let mode = config.permission_mode.to_string();
     cosmon_core::worker_argv::ClaudeLaunch::new(&mode)
-        .with_writable_roots(roots)
+        .with_writable_roots(&config.writable_roots)
+        .with_settings(Some(&config.settings))
         .render()
         .iter()
         .fold(String::new(), |mut frag, token| {
@@ -416,10 +420,9 @@ fn claude_flags_fragment(permission_mode: PermissionMode, roots: &[PathBuf]) -> 
 /// `briefing_file` is `None` for a bare TUI spawn (caller delivers via
 /// send-keys) and `Some(path)` for a headless briefing delivery.
 fn build_headless_command(
-    permission_mode: PermissionMode,
+    config: &ClaudeSessionConfig,
     briefing_file: Option<&str>,
     decision: &RootSpawnDecision,
-    writable_roots: &[PathBuf],
 ) -> String {
     // Privilege-drop prefix, spliced immediately before the binary. Empty for
     // the non-root path and (defensively) for a `Refuse` the caller should
@@ -428,7 +431,7 @@ fn build_headless_command(
         RootSpawnDecision::Demote { to_uid } => demotion_command_prefix(*to_uid),
         RootSpawnDecision::SpawnAsIs | RootSpawnDecision::Refuse { .. } => String::new(),
     };
-    let flags = claude_flags_fragment(permission_mode, writable_roots);
+    let flags = claude_flags_fragment(config);
     match briefing_file {
         // issue #6.1 + #6.3 + security follow-up: `-p` with the briefing on
         // stdin from a file that is unlinked while still open. POSIX applies
@@ -774,12 +777,7 @@ where
         return Err(ClaudeError::RootSpawnRefused(reason.to_string()));
     }
 
-    let claude_cmd = build_headless_command(
-        config.permission_mode,
-        briefing_file.as_deref(),
-        &decision,
-        &config.writable_roots,
-    );
+    let claude_cmd = build_headless_command(config, briefing_file.as_deref(), &decision);
 
     // ADR-097 / WS-1 — record the spawn attempt *before* the backend
     // call so a crash mid-spawn still leaves a trail. The event uses
@@ -1012,6 +1010,7 @@ pub fn session_config(
         session_name: session_name.into(),
         work_dir: work_dir.as_ref().to_string_lossy().into_owned(),
         permission_mode: clearance.into(),
+        settings: cosmon_core::worker_argv::WorkerSettings::default(),
         prompt,
         telemetry: None,
         pre_existing_worker: None,
@@ -1063,6 +1062,18 @@ impl From<ClaudeError> for SpawnError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_command(
+        mode: PermissionMode,
+        briefing: Option<&str>,
+        decision: &RootSpawnDecision,
+        roots: &[PathBuf],
+    ) -> String {
+        let mut config = session_config("test", "worker", ".", Clearance::Write, None);
+        config.permission_mode = mode;
+        config.writable_roots = roots.to_vec();
+        build_headless_command(&config, briefing, decision)
+    }
     use cosmon_core::event_v2::{Envelope, EventV2};
     use cosmon_core::id::MoleculeId;
     use std::fs;
@@ -1330,7 +1341,7 @@ mod tests {
     /// `error: unknown option '--prompt'` on Claude Code v2.x).
     #[test]
     fn headless_command_uses_dash_p_stdin_not_prompt() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             Some("/tmp/cosmon-briefing-polecat-42.txt"),
             &RootSpawnDecision::SpawnAsIs,
@@ -1340,7 +1351,7 @@ mod tests {
             cmd,
             "{ rm -f /tmp/cosmon-briefing-polecat-42.txt; \
              claude --permission-mode bypassPermissions \
-             --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' -p; } \
+             --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' -p; } \
              < /tmp/cosmon-briefing-polecat-42.txt"
         );
         assert!(
@@ -1355,7 +1366,7 @@ mod tests {
     /// whose stdin redirect opens the fd first, so the unlink is race-free.
     #[test]
     fn headless_command_self_deletes_briefing_after_open() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             Some("/tmp/cosmon-briefing-xyz.txt"),
             &RootSpawnDecision::SpawnAsIs,
@@ -1381,7 +1392,7 @@ mod tests {
     /// thaw / patrol respawn callers, which pass `prompt: None`.
     #[test]
     fn headless_command_without_briefing_is_bare_tui() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::AcceptEdits,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1389,7 +1400,7 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "claude --permission-mode acceptEdits --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
+            "claude --permission-mode acceptEdits --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
         );
         assert!(!cmd.contains(" -p"), "no briefing → no -p: {cmd}");
     }
@@ -1412,7 +1423,7 @@ mod tests {
     #[test]
     fn both_headless_arms_strip_the_operator_bound_browser_mcps() {
         for briefing in [None, Some("/tmp/cosmon-briefing-badger-7.txt")] {
-            let cmd = build_headless_command(
+            let cmd = render_command(
                 PermissionMode::BypassPermissions,
                 briefing,
                 &RootSpawnDecision::SpawnAsIs,
@@ -1440,7 +1451,7 @@ mod tests {
     /// strip half-applied, with no error to notice.
     #[test]
     fn the_browser_strip_survives_the_shell_as_one_word() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1469,7 +1480,7 @@ mod tests {
     fn writable_root_declares_out_of_worktree_state_dir_via_add_dir() {
         let state = PathBuf::from("/Users/op/galaxies/cosmon/.cosmon");
         // Both a bare TUI spawn and a briefing spawn must carry the grant.
-        let bare = build_headless_command(
+        let bare = render_command(
             PermissionMode::AcceptEdits,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1479,7 +1490,7 @@ mod tests {
             bare.contains("--add-dir /Users/op/galaxies/cosmon/.cosmon"),
             "state dir not declared writable in bare spawn: {bare}"
         );
-        let briefed = build_headless_command(
+        let briefed = render_command(
             PermissionMode::AcceptEdits,
             Some("/tmp/b.txt"),
             &RootSpawnDecision::SpawnAsIs,
@@ -1497,7 +1508,7 @@ mod tests {
     #[test]
     fn writable_root_grants_bash_edit_write_tools() {
         let state = PathBuf::from("/main/.cosmon");
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::AcceptEdits,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1521,7 +1532,7 @@ mod tests {
             PermissionMode::AcceptEdits,
             PermissionMode::BypassPermissions,
         ] {
-            let cmd = build_headless_command(
+            let cmd = render_command(
                 mode,
                 None,
                 &RootSpawnDecision::SpawnAsIs,
@@ -1543,7 +1554,7 @@ mod tests {
             PathBuf::from("/space dir/.cosmon"),
             PathBuf::from("/plain/.cosmon"),
         ];
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::AcceptEdits,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1561,7 +1572,7 @@ mod tests {
     /// and nothing the grant would have added.
     #[test]
     fn empty_writable_roots_emit_no_grant() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::AcceptEdits,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1569,7 +1580,7 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "claude --permission-mode acceptEdits --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
+            "claude --permission-mode acceptEdits --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
         );
         assert!(!cmd.contains("--add-dir"));
         assert!(!cmd.contains("--allowedTools"));
@@ -1586,12 +1597,12 @@ mod tests {
         // dormant demote arm produces, so it supplies the decision. See
         // `cosmon_core::root_spawn_policy::decide_root_spawn`.
         let decision = RootSpawnDecision::Demote { to_uid: 10001 };
-        let cmd = build_headless_command(PermissionMode::BypassPermissions, None, &decision, &[]);
+        let cmd = render_command(PermissionMode::BypassPermissions, None, &decision, &[]);
         assert_eq!(
             cmd,
             "setpriv --reuid 10001 --regid 10001 --clear-groups -- \
              claude --permission-mode bypassPermissions \
-             --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'",
+             --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'",
             "root must demote to a non-root uid: {cmd}"
         );
         assert!(
@@ -1610,7 +1621,7 @@ mod tests {
         // dormant demote arm produces, so it supplies the decision. See
         // `cosmon_core::root_spawn_policy::decide_root_spawn`.
         let decision = RootSpawnDecision::Demote { to_uid: 10001 };
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             Some("/tmp/brief.txt"),
             &decision,
@@ -1630,7 +1641,7 @@ mod tests {
     /// even under a bypass mode — the common fleet path is untouched.
     #[test]
     fn headless_command_non_root_has_no_sandbox_prefix() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             None,
             &RootSpawnDecision::SpawnAsIs,
@@ -1654,7 +1665,7 @@ mod tests {
         let read_back = std::fs::read_to_string(&path).expect("briefing file readable");
         assert_eq!(read_back, briefing, "briefing bytes must round-trip");
 
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             Some(&path),
             &RootSpawnDecision::SpawnAsIs,
@@ -1675,7 +1686,7 @@ mod tests {
     /// the `rm` and the redirect survive the outer shell round-trip.
     #[test]
     fn briefing_path_with_spaces_is_quoted() {
-        let cmd = build_headless_command(
+        let cmd = render_command(
             PermissionMode::BypassPermissions,
             Some("/tmp/My Dir/brief.txt"),
             &RootSpawnDecision::SpawnAsIs,

@@ -316,12 +316,14 @@ for the four, because it is a property of the boundary, not of the harness:
 | --- | --- | --- |
 | Writes | The worktree's files and its branch. | Any path the worker's user can write: the main checkout, the galaxy state store (a worker must write it), `$HOME`, other worktrees. |
 | Network | Nothing: the pane has the host's network. | Any outbound connection the harness or a tool opens, unless a separate egress policy applies. |
-| Credentials | Nothing beyond what the pane's environment holds. | The worker's user environment: provider keys, git identity, SSH agent, cloud credentials. |
+| Credentials | Claude and Codex disable account connectors by default (ADR-194). | The shell retains the user's rights, including provider keys, Git identity, SSH agent, cloud credentials and installed commands that can access the same accounts. |
 | Processes | The pane's process tree dies with the pane. | A process the worker detaches. |
 | Review | `cs done` merges only the branch. | Anything the worker did outside the branch. |
 
-Changing a default is a separate decision; this section and the receipt only
-make the current choice readable.
+To pass through login connectors, set `pass_account_connectors = true` under
+`[adapters.claude]` or `[adapters.codex]` in the galaxy's `.cosmon/config.toml`.
+For one Codex mission, use `cs tackle <id> --adapter codex --harness features.apps=true`.
+The connector default leaves locally configured MCP servers and Codex plugins unchanged.
 
 ## Conformance
 

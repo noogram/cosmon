@@ -79,8 +79,13 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
         // the same `--add-dir` grant. `session_config` alone leaves
         // `writable_roots` empty and the resumed worker hangs on its own
         // completion write.
-        let config =
-            super::respawn_session_config(&socket, worker_id.as_str(), &workdir, worker.clearance);
+        let config = super::respawn_session_config(
+            &super::resolve_config_from_context(ctx),
+            &socket,
+            worker_id.as_str(),
+            &workdir,
+            worker.clearance,
+        );
 
         spawn_claude_session(&config)
             .map_err(|e| anyhow::anyhow!("failed to respawn Claude session: {e}"))?;
@@ -229,6 +234,7 @@ mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
 
         let config = super::super::respawn_session_config(
+            &tmp.path().join(".cosmon/config.toml"),
             "cosmon",
             "worker-1",
             &workdir.to_string_lossy(),
@@ -250,6 +256,7 @@ mod tests {
     fn thawed_worker_without_a_cosmon_ancestor_grants_nothing() {
         let tmp = TempDir::new().unwrap();
         let config = super::super::respawn_session_config(
+            &tmp.path().join(".cosmon/config.toml"),
             "cosmon",
             "worker-1",
             &tmp.path().to_string_lossy(),

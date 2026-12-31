@@ -606,6 +606,8 @@ pub struct CodexSessionConfig {
     /// `true` restores pass-through for an installation that intentionally
     /// bills codex by API key.
     pub pass_api_key: bool,
+    /// Apply the selected adapter's account policy on shell and supervised launches.
+    pub settings: cosmon_core::worker_argv::WorkerSettings,
     /// Isolated Codex home containing this member's measured `hooks.json`
     /// form. `None` keeps a non-member launch byte-identical.
     pub work_hook_home: Option<PathBuf>,
@@ -655,12 +657,16 @@ pub struct GitIdentity {
 #[must_use]
 pub fn build_codex_command(config: &CodexSessionConfig) -> String {
     let bin = shell_escape(&config.binary.to_string_lossy());
+    let connectors = config
+        .settings
+        .codex_connector_args(&[&config.extra_args, &config.harness_args]);
     let cmd = match config.mode {
         CodexMode::Exec => {
             let mut cmd = bin;
             cmd.push_str(" exec");
             push_writable_roots(&mut cmd, &config.writable_roots);
             push_harness_args(&mut cmd, &config.harness_args);
+            push_harness_args(&mut cmd, &connectors);
             for token in
                 cosmon_core::worker_argv::codex_work_hook_args(config.work_hook_home.is_some())
             {
@@ -689,6 +695,7 @@ pub fn build_codex_command(config: &CodexSessionConfig) -> String {
             let mut cmd = format!("RUST_LOG={INTERACTIVE_LOG_LEVEL} {bin}");
             push_writable_roots(&mut cmd, &config.writable_roots);
             push_harness_args(&mut cmd, &config.harness_args);
+            push_harness_args(&mut cmd, &connectors);
             for token in
                 cosmon_core::worker_argv::codex_work_hook_args(config.work_hook_home.is_some())
             {
@@ -748,6 +755,11 @@ pub fn supervised_worker_args(config: &CodexSessionConfig) -> Vec<String> {
         args.extend(["--add-dir".to_owned(), root.to_string_lossy().into_owned()]);
     }
     args.extend(config.harness_args.iter().cloned());
+    args.extend(
+        config
+            .settings
+            .codex_connector_args(&[&config.extra_args, &config.harness_args]),
+    );
     args.extend(cosmon_core::worker_argv::codex_work_hook_args(
         config.work_hook_home.is_some(),
     ));
@@ -1577,9 +1589,45 @@ mod tests {
             writable_roots: vec![],
             harness_args: vec![],
             pass_api_key: false,
+            settings: cosmon_core::worker_argv::WorkerSettings::default(),
             work_hook_home: None,
             mol_dir: None,
             parent_mol_id: None,
+        }
+    }
+
+    #[test]
+    fn account_connectors_respect_operator_tokens_in_both_modes() {
+        for mode in [CodexMode::Interactive, CodexMode::Exec] {
+            for (tokens, defaults) in [
+                (vec![], 1),
+                (vec!["--enable", "apps"], 0),
+                (vec!["--disable", "apps"], 0),
+                (vec!["--enable=apps"], 0),
+                (vec!["--disable=apps"], 0),
+                (vec!["-c", "features.apps=true"], 0),
+                (vec!["--config=features.apps=false"], 0),
+                (vec!["-c", "features.apps_extra=true"], 1),
+                (vec!["--enable", "plugins"], 1),
+            ] {
+                let extra: Vec<String> = tokens.into_iter().map(str::to_owned).collect();
+                let c = cfg(mode, None, extra.clone());
+                let args = supervised_worker_args(&c);
+                assert!(args.ends_with(&extra), "{args:?}");
+                let expected = defaults + usize::from(extra == ["--disable", "apps"]);
+                assert_eq!(
+                    args.windows(2)
+                        .filter(|p| *p == ["--disable", "apps"])
+                        .count(),
+                    expected,
+                    "{args:?}"
+                );
+                assert_eq!(
+                    build_codex_command(&c).matches("--disable apps").count(),
+                    expected,
+                    "{extra:?}"
+                );
+            }
         }
     }
 
@@ -1806,7 +1854,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         let c = cfg(CodexMode::Exec, Some("do the thing"), vec![]);
         assert_eq!(
             build_codex_command(&c),
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec --disable apps \
              --dangerously-bypass-approvals-and-sandbox 'do the thing'"
         );
     }
@@ -1816,7 +1864,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         let c = cfg(CodexMode::Exec, Some("it's done"), vec![]);
         assert_eq!(
             build_codex_command(&c),
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec --disable apps \
              --dangerously-bypass-approvals-and-sandbox 'it'\\''s done'"
         );
     }
@@ -1902,6 +1950,8 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
             supervised_worker_args(&c),
             [
                 "exec",
+                "--disable",
+                "apps",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "do it"
             ]
@@ -2040,7 +2090,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         let cmd = build_codex_command(&c);
         assert_eq!(
             cmd,
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex --disable apps \
              -p cosmon-worker-polecat-codex \
              --dangerously-bypass-approvals-and-sandbox --no-alt-screen"
         );
@@ -2059,7 +2109,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         );
         assert_eq!(
             build_codex_command(&c),
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex --disable apps \
              -p cosmon-worker-polecat-codex \
              -m gpt-5 --no-alt-screen"
         );

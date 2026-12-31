@@ -131,10 +131,23 @@ impl Rig {
 
     /// Nucleate a molecule and dispatch it on `adapter`.
     fn dispatch(&self, adapter: &str) {
+        self.dispatch_with(adapter, &[]);
+    }
+
+    fn dispatch_with(&self, adapter: &str, extra: &[&str]) {
         let value: Value =
             serde_json::from_slice(&self.cs(&["--json", "nucleate", "witness"]).stdout).unwrap();
         let id = value["id"].as_str().expect("molecule id").to_owned();
-        self.cs(&["tackle", &id, "--adapter", adapter, "--name", adapter]);
+        let mut args = vec![
+            "tackle",
+            id.as_str(),
+            "--adapter",
+            adapter,
+            "--name",
+            adapter,
+        ];
+        args.extend_from_slice(extra);
+        self.cs(&args);
     }
 
     /// Every `sandbox_posture_selected` line of the galaxy's event log.
@@ -266,6 +279,9 @@ fn an_agy_dispatch_records_its_sandbox_posture() {
     adapter_fakes::fake_agy(&rig.bins, &rig.record(), 0, None);
     rig.dispatch("agy");
     let r = sole_receipt(&rig, "agy");
+    let argv = adapter_fakes::recorded_argv(&rig.record(), "argv");
+    assert!(!argv.is_empty());
+    assert!(!argv.iter().any(|a| a == "--settings" || a == "--disable"));
     assert_eq!(r.requested, OFF);
     assert_eq!(r.realized, OFF);
     assert_eq!(r.argv_fragment, "--dangerously-skip-permissions");
@@ -338,4 +354,95 @@ fn an_adapter_without_a_posture_writes_no_receipt() {
         .args(["tackle", &id, "--adapter", "aider", "--name", "aider"])
         .output();
     assert!(rig.raw_posture_lines().is_empty());
+}
+
+#[test]
+fn claude_account_connectors_on_tackle_and_thaw() {
+    for (socket, config, pass) in [
+        ("connector-off", "", false),
+        (
+            "connector-on",
+            "[adapters.claude]\npass_account_connectors = true",
+            true,
+        ),
+    ] {
+        let Some(rig) = Rig::new(socket, config) else {
+            return;
+        };
+        adapter_fakes::fake_claude(&rig.bins, &rig.record(), rig.root.path(), "fake-model");
+        rig.dispatch("claude");
+        let argv = adapter_fakes::recorded_argv(&rig.record(), "argv");
+        let settings: Vec<_> = argv.windows(2).filter(|p| p[0] == "--settings").collect();
+        assert_eq!(settings.len(), 1, "{argv:?}");
+        let doc: Value = serde_json::from_slice(&fs::read(&settings[0][1]).unwrap()).unwrap();
+        assert_eq!(
+            doc.get("disableClaudeAiConnectors"),
+            (!pass).then_some(&Value::Bool(true))
+        );
+        assert!(doc["hooks"]["UserPromptSubmit"]
+            .to_string()
+            .contains("briefing-receipt-hook"));
+        rig.cs(&["freeze", "claude", "--timeout", "1"]);
+        fs::remove_file(rig.record().join("argv")).unwrap();
+        rig.cs(&["thaw", "claude"]);
+        let argv = adapter_fakes::recorded_argv(&rig.record(), "argv");
+        assert!(argv.iter().any(|a| a == "--permission-mode"), "{argv:?}");
+        let settings: Vec<_> = argv
+            .windows(2)
+            .filter(|p| p[0] == "--settings")
+            .map(|p| p[1].as_str())
+            .collect();
+        if pass {
+            assert!(settings.is_empty());
+        } else {
+            assert_eq!(settings, [r#"{"disableClaudeAiConnectors":true}"#]);
+        }
+    }
+}
+
+#[test]
+fn codex_account_connectors_respect_galaxy_and_mission_choices() {
+    for (socket, config, harness, explicit, count) in [
+        ("apps-off", "", false, false, 1),
+        (
+            "apps-on",
+            "[adapters.codex]\npass_account_connectors=true",
+            false,
+            false,
+            0,
+        ),
+        ("apps-pin", "", true, true, 0),
+        (
+            "apps-extra",
+            "[adapters.codex]\nextra_args=['-c','features.apps=true']",
+            false,
+            true,
+            0,
+        ),
+    ] {
+        let Some(rig) = Rig::new(socket, config) else {
+            return;
+        };
+        adapter_fakes::fake_codex(&rig.bins, &rig.record(), "fake-model");
+        let extra: &[&str] = if harness {
+            &["--harness", "features.apps=true"]
+        } else {
+            &[]
+        };
+        rig.dispatch_with("codex", extra);
+        let argv = adapter_fakes::recorded_argv(&rig.record(), "argv");
+        assert!(!argv.is_empty());
+        assert_eq!(
+            argv.windows(2)
+                .filter(|p| *p == ["--disable", "apps"])
+                .count(),
+            count,
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv.windows(2).any(|p| p == ["-c", "features.apps=true"]),
+            explicit,
+            "{argv:?}"
+        );
+    }
 }

@@ -206,6 +206,10 @@ fn library_dispatch_carries_permission_mode_and_browser_strip() {
         Some(DEFAULT_PERMISSION_MODE),
         "a worker with no stated mode must get the fleet default, never none: {argv:?}"
     );
+    assert_eq!(
+        argv[position(&argv, "--settings") + 1],
+        r#"{"disableClaudeAiConnectors":true}"#
+    );
     let strip = position(&argv, "--disallowedTools");
     let value = argv.get(strip + 1).expect("the strip must carry a value");
     for server in OPERATOR_BOUND_BROWSER_MCPS {
@@ -256,7 +260,12 @@ impl WorkerLaunchPolicy for RootContainerPolicy {
         );
         LaunchPosture {
             permission_mode: None,
-            receipt_overlay: Some(self.overlay.clone()),
+            settings: cosmon_core::worker_argv::WorkerSettings::default()
+                .write_overlay(serde_json::json!({}), |doc| {
+                    assert_eq!(doc["disableClaudeAiConnectors"], true);
+                    Ok::<_, ()>(self.overlay.clone())
+                })
+                .unwrap(),
             root_spawn: Some(RootSpawnDecision::Demote { to_uid: 10001 }),
         }
     }
@@ -649,6 +658,12 @@ fn library_dispatch_selects_the_codex_worker_profile_overlay() {
 
     let (command, argv) = recorded_launch(&backend, &mol.id);
     assert_eq!(command, "codex", "the codex arm was exercised: {argv:?}");
+    assert_eq!(
+        argv.windows(2)
+            .filter(|pair| *pair == ["--disable", "apps"])
+            .count(),
+        1
+    );
     let flag = position(&argv, "-p");
     assert_eq!(
         argv.get(flag + 1).map(String::as_str),
@@ -656,4 +671,40 @@ fn library_dispatch_selects_the_codex_worker_profile_overlay() {
         "the in-process codex launch must select the worker's own profile \
          overlay, named from its session as on the `cs tackle` path: {argv:?}"
     );
+}
+
+#[derive(Debug)]
+struct PassConnectors;
+
+impl WorkerLaunchPolicy for PassConnectors {
+    fn posture(&self, _ctx: &LaunchContext<'_>) -> LaunchPosture {
+        let entry = cosmon_core::config::AdapterEntry {
+            pass_account_connectors: Some(true),
+            ..cosmon_core::config::AdapterEntry::default()
+        };
+        LaunchPosture {
+            settings: cosmon_core::worker_argv::WorkerSettings::from_entry(Some(&entry)),
+            ..LaunchPosture::default()
+        }
+    }
+}
+
+#[test]
+fn library_dispatch_honors_the_account_connectors_port() {
+    shadow_env();
+    for adapter in ["claude", "codex"] {
+        let (_dir, project, _store, mol) = fixture("task-20261231-c194");
+        let backend = MockBackend::new();
+        let executor = LibraryExecutor::new(&project, backend.clone())
+            .with_launch_policy(std::sync::Arc::new(PassConnectors));
+        let pin = DispatchPin {
+            adapter: Some(adapter.to_owned()),
+            ..claude_pin()
+        };
+        executor.dispatch_with_pin(&mol.id, &pin).expect("dispatch");
+        let (command, argv) = recorded_launch(&backend, &mol.id);
+        assert_eq!(command, adapter);
+        assert!(!argv.iter().any(|a| a == "--settings"));
+        assert!(!argv.windows(2).any(|p| p == ["--disable", "apps"]));
+    }
 }
