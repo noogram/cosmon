@@ -3816,6 +3816,17 @@ mod tests {
     }
 
     #[test]
+    fn account_connectors_require_a_boolean() {
+        for adapter in ["claude", "codex"] {
+            let section = format!("[adapters.{adapter}]\n");
+            assert!(ProjectConfig::parse(&section).is_ok());
+            assert!(
+                ProjectConfig::parse(&format!("{section}pass_account_connectors = 'yes'")).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn adapters_default_only_no_entries() {
         let config = ProjectConfig::parse(
             r#"

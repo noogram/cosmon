@@ -1584,6 +1584,41 @@ mod tests {
     }
 
     #[test]
+    fn account_connectors_respect_operator_tokens_in_both_modes() {
+        for mode in [CodexMode::Interactive, CodexMode::Exec] {
+            for (tokens, defaults) in [
+                (vec![], 1),
+                (vec!["--enable", "apps"], 0),
+                (vec!["--disable", "apps"], 0),
+                (vec!["--enable=apps"], 0),
+                (vec!["--disable=apps"], 0),
+                (vec!["-c", "features.apps=true"], 0),
+                (vec!["--config=features.apps=false"], 0),
+                (vec!["-c", "features.apps_extra=true"], 1),
+                (vec!["--enable", "plugins"], 1),
+            ] {
+                let extra: Vec<String> = tokens.into_iter().map(str::to_owned).collect();
+                let c = cfg(mode, None, extra.clone());
+                let args = supervised_worker_args(&c);
+                assert!(args.ends_with(&extra), "{args:?}");
+                let expected = defaults + usize::from(extra == ["--disable", "apps"]);
+                assert_eq!(
+                    args.windows(2)
+                        .filter(|p| *p == ["--disable", "apps"])
+                        .count(),
+                    expected,
+                    "{args:?}"
+                );
+                assert_eq!(
+                    build_codex_command(&c).matches("--disable apps").count(),
+                    expected,
+                    "{extra:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn spawn_config_round_trips_fields() {
         let c = cfg(CodexMode::Exec, Some("hello"), vec![]).clone();
         assert_eq!(c.session_name, "polecat-codex");
@@ -1806,7 +1841,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         let c = cfg(CodexMode::Exec, Some("do the thing"), vec![]);
         assert_eq!(
             build_codex_command(&c),
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec --disable apps \
              --dangerously-bypass-approvals-and-sandbox 'do the thing'"
         );
     }
@@ -1816,7 +1851,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         let c = cfg(CodexMode::Exec, Some("it's done"), vec![]);
         assert_eq!(
             build_codex_command(&c),
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec --disable apps \
              --dangerously-bypass-approvals-and-sandbox 'it'\\''s done'"
         );
     }
@@ -1902,6 +1937,8 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
             supervised_worker_args(&c),
             [
                 "exec",
+                "--disable",
+                "apps",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "do it"
             ]
@@ -2040,7 +2077,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         let cmd = build_codex_command(&c);
         assert_eq!(
             cmd,
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex --disable apps \
              -p cosmon-worker-polecat-codex \
              --dangerously-bypass-approvals-and-sandbox --no-alt-screen"
         );
@@ -2059,7 +2096,7 @@ printf '%s\000' "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" "${GIT_AUTHOR
         );
         assert_eq!(
             build_codex_command(&c),
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex \
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex --disable apps \
              -p cosmon-worker-polecat-codex \
              -m gpt-5 --no-alt-screen"
         );

@@ -1340,7 +1340,7 @@ mod tests {
             cmd,
             "{ rm -f /tmp/cosmon-briefing-polecat-42.txt; \
              claude --permission-mode bypassPermissions \
-             --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' -p; } \
+             --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' -p; } \
              < /tmp/cosmon-briefing-polecat-42.txt"
         );
         assert!(
@@ -1389,7 +1389,7 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "claude --permission-mode acceptEdits --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
+            "claude --permission-mode acceptEdits --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
         );
         assert!(!cmd.contains(" -p"), "no briefing → no -p: {cmd}");
     }
@@ -1569,7 +1569,7 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "claude --permission-mode acceptEdits --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
+            "claude --permission-mode acceptEdits --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'"
         );
         assert!(!cmd.contains("--add-dir"));
         assert!(!cmd.contains("--allowedTools"));
@@ -1591,7 +1591,7 @@ mod tests {
             cmd,
             "setpriv --reuid 10001 --regid 10001 --clear-groups -- \
              claude --permission-mode bypassPermissions \
-             --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'",
+             --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome'",
             "root must demote to a non-root uid: {cmd}"
         );
         assert!(

@@ -220,6 +220,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn account_connectors_are_disabled_in_the_rpp_receipt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = policy_with_worker_home(dir.path());
+        policy.cs_bin = Some(dir.path().join("cs"));
+        let molecule = cosmon_core::id::MoleculeId::new("task-20260925-bd51").expect("id");
+        let worker = cosmon_core::id::WorkerId::new("worker-bd51").expect("worker");
+        let posture = policy.posture(&LaunchContext {
+            molecule: &molecule,
+            worker: &worker,
+            adapter: "claude",
+            worktree: dir.path(),
+        });
+        let path = posture.receipt_overlay.expect("receipt");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).expect("overlay")).expect("json");
+        assert_eq!(doc["disableClaudeAiConnectors"], true);
+        assert!(doc["hooks"]["UserPromptSubmit"].is_array());
+    }
+
     /// Run the policy's consent pre-grant for `adapter` in `worktree`.
     fn pregrant(policy: &RppWorkerLaunch, adapter: &str, worktree: &Path) -> Result<(), String> {
         let molecule = cosmon_core::id::MoleculeId::new("task-20260925-bd51").expect("id");

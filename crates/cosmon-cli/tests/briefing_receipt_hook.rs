@@ -213,7 +213,7 @@ fn the_spawn_command_installs_the_overlay_and_names_the_compiled_binary() {
 /// pre-existing session, and every adapter but Claude Code — must spawn without
 /// receipt settings while retaining the foreground-worker `exec` boundary.
 #[test]
-fn a_worker_without_an_overlay_spawns_byte_identically() {
+fn a_worker_without_an_overlay_gets_inline_connector_settings() {
     let cmd = build_claude_command(
         "/state/mol-A",
         "task-20260801-8620",
@@ -233,10 +233,10 @@ fn a_worker_without_an_overlay_spawns_byte_identically() {
          COSMON_MOL_DIR=/state/mol-A \
          COSMON_PARENT_MOL_ID=task-20260801-8620 \
          exec /usr/local/bin/claude --permission-mode bypassPermissions \
-         --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
+         --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
          2> /state/mol-A/worker.stderr"
     );
-    assert!(!cmd.contains("--settings"));
+    assert_eq!(cmd.matches("--settings").count(), 1);
 }
 
 /// **The guard from RESULTS Table 6, and the one this whole file exists to

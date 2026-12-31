@@ -352,6 +352,8 @@ mod tests {
             vec![
                 "--permission-mode",
                 "bypassPermissions",
+                "--settings",
+                r#"{"disableClaudeAiConnectors":true}"#,
                 "--disallowedTools",
                 "mcp__playwright-extension mcp__claude-in-chrome",
             ],
@@ -407,6 +409,8 @@ mod tests {
                 "Bash",
                 "Edit",
                 "Write",
+                "--settings",
+                r#"{"disableClaudeAiConnectors":true}"#,
                 "--disallowedTools",
                 "mcp__playwright-extension mcp__claude-in-chrome",
             ],

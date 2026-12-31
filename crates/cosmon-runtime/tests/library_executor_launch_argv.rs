@@ -206,6 +206,10 @@ fn library_dispatch_carries_permission_mode_and_browser_strip() {
         Some(DEFAULT_PERMISSION_MODE),
         "a worker with no stated mode must get the fleet default, never none: {argv:?}"
     );
+    assert_eq!(
+        argv[position(&argv, "--settings") + 1],
+        r#"{"disableClaudeAiConnectors":true}"#
+    );
     let strip = position(&argv, "--disallowedTools");
     let value = argv.get(strip + 1).expect("the strip must carry a value");
     for server in OPERATOR_BOUND_BROWSER_MCPS {
@@ -649,6 +653,12 @@ fn library_dispatch_selects_the_codex_worker_profile_overlay() {
 
     let (command, argv) = recorded_launch(&backend, &mol.id);
     assert_eq!(command, "codex", "the codex arm was exercised: {argv:?}");
+    assert_eq!(
+        argv.windows(2)
+            .filter(|pair| *pair == ["--disable", "apps"])
+            .count(),
+        1
+    );
     let flag = position(&argv, "-p");
     assert_eq!(
         argv.get(flag + 1).map(String::as_str),

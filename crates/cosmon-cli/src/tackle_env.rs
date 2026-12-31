@@ -658,7 +658,7 @@ mod tests {
              COSMON_MOL_DIR=/tmp/state/mol-X \
              COSMON_PARENT_MOL_ID=task-20260522-62c3 \
              exec /usr/local/bin/claude --permission-mode bypassPermissions \
-             --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
+             --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
              2> /tmp/state/mol-X/worker.stderr"
         );
         assert!(!cmd.contains("CLAUDE_CONFIG_DIR"));
