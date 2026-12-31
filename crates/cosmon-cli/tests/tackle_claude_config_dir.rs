@@ -47,7 +47,7 @@ fn absent_cb_and_env_yields_byte_identical_legacy_command() {
          COSMON_MOL_DIR=/state/mol-A \
          COSMON_PARENT_MOL_ID=task-20260522-62c3 \
          exec /usr/local/bin/claude --permission-mode bypassPermissions \
-         --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
+         --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
          2> /state/mol-A/worker.stderr"
     );
     assert!(!cmd.contains("CLAUDE_CONFIG_DIR"));
@@ -127,7 +127,7 @@ fn env_fallback_when_cb_fails() {
     // headless browser-MCP strip (task-20260704-f153) sits just before it.
     assert!(cmd.ends_with(
         "claude --permission-mode bypassPermissions \
-         --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
+         --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
          2> /state/mol-A/worker.stderr"
     ));
 }

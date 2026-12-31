@@ -240,6 +240,7 @@ fn cross_adapter_event_lineage_equivalence_modulo_adapter_name(
         telemetry: Some(tc.clone()),
         pre_existing_worker: None,
         writable_roots: vec![],
+        settings: cosmon_core::worker_argv::WorkerSettings::default(),
     })?;
     assert!(
         claude::check_alive(&socket.0, wc.as_str(), Some(&tc))?,
@@ -408,6 +409,7 @@ fn cross_adapter_event_lineage_early_kill_emits_terminal_without_consume(
         telemetry: Some(t.clone()),
         pre_existing_worker: None,
         writable_roots: vec![],
+        settings: cosmon_core::worker_argv::WorkerSettings::default(),
     })?;
     // Immediate kill — no probe, no consume_briefing.
     claude::kill_session(&socket.0, w.as_str(), Some(&t))?;

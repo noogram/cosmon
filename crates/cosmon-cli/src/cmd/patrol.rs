@@ -583,6 +583,7 @@ fn build_recommendations(
 /// Uses the worker's clearance to determine the permission mode.
 /// Returns `true` if the session was successfully created.
 fn respawn_worker(
+    ctx: &Context,
     worker: &cosmon_state::WorkerData,
     project_root: Option<&std::path::Path>,
     backend: &TmuxBackend,
@@ -595,8 +596,13 @@ fn respawn_worker(
     // molecule and writes the same out-of-worktree state, so it needs the same
     // `--add-dir` grant the tackle path emits. Without it the backstop revives
     // a worker straight back into the permission-prompt hang.
-    let config =
-        super::respawn_session_config("cosmon", worker.id.as_str(), &workdir, worker.clearance);
+    let config = super::respawn_session_config(
+        &super::resolve_config_from_context(ctx),
+        "cosmon",
+        worker.id.as_str(),
+        &workdir,
+        worker.clearance,
+    );
 
     if spawn_claude_session(&config).is_err() {
         return false;
@@ -746,7 +752,7 @@ pub fn run(ctx: &Context, args: &Args) -> anyhow::Result<()> {
                     {
                         continue;
                     }
-                    if respawn_worker(worker, project_root.as_deref(), be) {
+                    if respawn_worker(ctx, worker, project_root.as_deref(), be) {
                         worker.restart_count += 1;
                         worker.status = WorkerStatus::Active;
                         worker.updated_at = Utc::now();
@@ -4146,6 +4152,7 @@ mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
 
         let config = super::super::respawn_session_config(
+            &tmp.path().join(".cosmon/config.toml"),
             "cosmon",
             "worker-1",
             &workdir.to_string_lossy(),
@@ -4161,12 +4168,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn patrol_account_connectors_follow_the_dispatching_galaxy() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        for (adapter, pass, disabled) in [
+            ("claude", false, true),
+            ("codex", true, true),
+            ("claude", true, false),
+        ] {
+            std::fs::write(
+                &path,
+                format!("[adapters.{adapter}]\npass_account_connectors={pass}"),
+            )
+            .unwrap();
+            let config = super::super::respawn_session_config(
+                &path,
+                "test",
+                "worker",
+                &tmp.path().to_string_lossy(),
+                Clearance::Write,
+            );
+            let flags = cosmon_transport::claude::claude_flags_fragment(&config);
+            assert_eq!(flags.matches("--settings").count(), usize::from(disabled));
+            assert_eq!(
+                flags.contains(r#"--settings '{"disableClaudeAiConnectors":true}'"#),
+                disabled,
+                "{flags}"
+            );
+        }
+    }
+
     /// A workdir with no `.cosmon/` ancestor (a bare checkout) grants nothing,
     /// leaving the respawn command byte-identical to the pre-fix shape.
     #[test]
     fn patrol_respawned_worker_without_a_cosmon_ancestor_grants_nothing() {
         let tmp = TempDir::new().unwrap();
         let config = super::super::respawn_session_config(
+            &tmp.path().join(".cosmon/config.toml"),
             "cosmon",
             "worker-1",
             &tmp.path().to_string_lossy(),

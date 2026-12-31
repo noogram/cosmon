@@ -211,7 +211,7 @@ where
 /// then `CB_SESSION_ROLE=worker`, `CB_DEPTH=<parent+1>`, and the
 /// always-present `COSMON_MOL_DIR` and `COSMON_PARENT_MOL_ID`. The
 /// final command is
-/// `<env> exec <claude_bin> --permission-mode <perm_mode> --disallowedTools '…' 2> <stderr>`,
+/// `<env> exec <claude_bin> --permission-mode <perm_mode> [--settings <file-or-json>] --disallowedTools '…' 2> <stderr>`,
 /// where the `--disallowedTools` fragment removes the operator-bound
 /// browser MCP servers (see [`OPERATOR_BOUND_BROWSER_MCPS`]) that would
 /// otherwise deadlock a headless worker. The explicit `exec` makes the worker
@@ -324,7 +324,7 @@ pub fn build_claude_command<C, F>(
     perm_mode: &str,
     writable_roots: &[std::path::PathBuf],
     decision: &RootSpawnDecision,
-    receipt_overlay: Option<&std::path::Path>,
+    settings: Option<&cosmon_core::worker_argv::WorkerSettings>,
     harness_args: &[String],
     cb_runner: C,
     env_lookup: F,
@@ -390,7 +390,7 @@ where
     let launch = cosmon_core::worker_argv::ClaudeLaunch::new(perm_mode)
         .with_model(model.as_deref())
         .with_writable_roots(writable_roots)
-        .with_receipt_overlay(receipt_overlay)
+        .with_settings(settings)
         .with_harness_args(harness_args);
     let flags = launch
         .render()
@@ -599,6 +599,9 @@ mod tests {
     fn the_shell_command_carries_exactly_the_shared_launch_tokens() {
         let roots = vec![std::path::PathBuf::from("/repo/.cosmon")];
         let overlay = std::path::PathBuf::from("/run/receipts/w/settings.json");
+        let settings = cosmon_core::worker_argv::WorkerSettings::default()
+            .write_overlay(serde_json::json!({}), |_| Ok::<_, ()>(overlay))
+            .unwrap();
         let harness = vec!["--fallback-model".to_owned(), "sonnet".to_owned()];
         let cmd = build_claude_command(
             "/tmp/state/mol-X",
@@ -607,14 +610,14 @@ mod tests {
             "bypassPermissions",
             &roots,
             &RootSpawnDecision::SpawnAsIs,
-            Some(overlay.as_path()),
+            Some(&settings),
             &harness,
             cb_absent,
             |_| None,
         );
         let expected = cosmon_core::worker_argv::ClaudeLaunch::new("bypassPermissions")
             .with_writable_roots(&roots)
-            .with_receipt_overlay(Some(overlay.as_path()))
+            .with_settings(Some(&settings))
             .with_harness_args(&harness)
             .render()
             .iter()
@@ -658,7 +661,7 @@ mod tests {
              COSMON_MOL_DIR=/tmp/state/mol-X \
              COSMON_PARENT_MOL_ID=task-20260522-62c3 \
              exec /usr/local/bin/claude --permission-mode bypassPermissions \
-             --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
+             --settings '{\"disableClaudeAiConnectors\":true}' --disallowedTools 'mcp__playwright-extension mcp__claude-in-chrome' \
              2> /tmp/state/mol-X/worker.stderr"
         );
         assert!(!cmd.contains("CLAUDE_CONFIG_DIR"));

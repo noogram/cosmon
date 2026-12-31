@@ -2475,6 +2475,19 @@ pub struct AdapterEntry {
     /// ```
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_api_key: Option<bool>,
+
+    /// Let this adapter use the connectors attached to its login (ADR-194).
+    /// Absent or false disables them for Claude and Codex workers. This does
+    /// not restrict shell access or MCP servers configured on the machine.
+    ///
+    /// ```toml
+    /// [adapters.claude]
+    /// pass_account_connectors = true
+    /// [adapters.codex]
+    /// pass_account_connectors = true
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_account_connectors: Option<bool>,
 }
 
 impl AdapterEntry {
@@ -3813,6 +3826,17 @@ mod tests {
         let adapters = config.adapters.expect("adapters section present");
         let codex = adapters.entry("codex").expect("codex entry");
         assert_eq!(codex.pass_api_key, Some(true));
+    }
+
+    #[test]
+    fn account_connectors_require_a_boolean() {
+        for adapter in ["claude", "codex"] {
+            let section = format!("[adapters.{adapter}]\n");
+            assert!(ProjectConfig::parse(&section).is_ok());
+            assert!(
+                ProjectConfig::parse(&format!("{section}pass_account_connectors = 'yes'")).is_err()
+            );
+        }
     }
 
     #[test]

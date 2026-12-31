@@ -49,6 +49,7 @@ fn config(mode: CodexMode, prompt: Option<&str>, extra_args: Vec<String>) -> Cod
         writable_roots: vec![],
         harness_args: vec![],
         pass_api_key: false,
+        settings: cosmon_core::worker_argv::WorkerSettings::default(),
         work_hook_home: None,
         mol_dir: None,
         parent_mol_id: None,
@@ -87,7 +88,7 @@ fn interactive_default_is_quiet_steerable_and_promptless() {
     ));
     assert_eq!(
         cmd,
-        "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex \
+        "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex --disable apps \
          -p cosmon-worker-polecat-codex \
          --dangerously-bypass-approvals-and-sandbox --no-alt-screen"
     );
@@ -122,7 +123,7 @@ fn exec_mode_is_the_batch_shape() {
     let cmd = build_codex_command(&config(CodexMode::Exec, Some("run the batch job"), vec![]));
     assert_eq!(
         cmd,
-        "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec \
+        "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec --disable apps \
          --dangerously-bypass-approvals-and-sandbox 'run the batch job'"
     );
 }
@@ -134,7 +135,7 @@ fn exec_mode_escapes_prompt_apostrophe() {
     let cmd = build_codex_command(&config(CodexMode::Exec, Some("it's a batch"), vec![]));
     assert_eq!(
         cmd,
-        "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec \
+        "env -u OPENAI_API_KEY -u CODEX_API_KEY codex exec --disable apps \
          --dangerously-bypass-approvals-and-sandbox 'it'\\''s a batch'"
     );
 }
@@ -183,7 +184,7 @@ fn interactive_extra_args_override_replaces_defaults() {
     ));
     assert_eq!(
         cmd,
-        "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex \
+        "env -u OPENAI_API_KEY -u CODEX_API_KEY RUST_LOG=error codex --disable apps \
          -p cosmon-worker-polecat-codex \
          --sandbox workspace-write -m gpt-5-codex"
     );

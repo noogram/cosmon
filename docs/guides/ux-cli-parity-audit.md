@@ -2,6 +2,13 @@
 
 # CLI and UI parity audit
 
+## Account connectors
+
+The adapter registry in `cs --help` describes the Claude and Codex connector
+default and the per-adapter `pass_account_connectors` option. Codex also accepts
+`--harness features.apps=true` for one dispatch. The native UI has no separate
+connector control.
+
 ## Peek refresh
 
 Interactive `cs peek` now reuses unchanged molecule state and skips expired presence files without changing flags, keys, refresh periods or output.

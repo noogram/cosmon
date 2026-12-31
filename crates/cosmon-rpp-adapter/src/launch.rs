@@ -34,6 +34,7 @@
 use std::path::{Path, PathBuf};
 
 use cosmon_core::root_spawn_policy::{decide_root_spawn, resolve_demote_target, RootSpawnDecision};
+use cosmon_core::worker_argv::WorkerSettings;
 use cosmon_runtime::{LaunchContext, LaunchPosture, WorkerLaunchPolicy};
 
 use crate::worker_env::WorkerEnvelope;
@@ -51,6 +52,8 @@ const CLAUDE_ADAPTERS: &[&str] = &["claude"];
 pub struct RppWorkerLaunch {
     /// The root under which per-worker receipt stations live.
     receipt_root: PathBuf,
+    /// Resolve only the tenant’s own adapter opt-ins.
+    config_path: PathBuf,
     /// The `cs` binary the receipt hook command invokes, when one resolves on
     /// `PATH`. `None` disables the overlay — see the module docs for why that
     /// is a lost signal and not a failed dispatch.
@@ -74,6 +77,7 @@ impl RppWorkerLaunch {
         let running_uid = nix::unistd::Uid::effective().as_raw();
         let demote_target = resolve_demote_target(|k| std::env::var(k).ok());
         Self {
+            config_path: envelope.tenant_root.join(".cosmon/config.toml"),
             receipt_root: cosmon_transport::briefing_receipt::receipt_root(),
             cs_bin: which_on_path("cs"),
             root_spawn: decide_root_spawn(running_uid, demote_target),
@@ -95,7 +99,11 @@ impl RppWorkerLaunch {
     /// anything. Nothing here may fail a spawn: the hook is an extra signal on
     /// top of the composer read, never a replacement for it, and a worker that
     /// spawns without the overlay keeps the pre-receipt behaviour exactly.
-    fn mint_overlay(&self, ctx: &LaunchContext<'_>) -> Option<PathBuf> {
+    fn mint_overlay(
+        &self,
+        ctx: &LaunchContext<'_>,
+        settings: &WorkerSettings,
+    ) -> Option<WorkerSettings> {
         use cosmon_transport::briefing_receipt as receipt;
 
         let cs_bin = self.cs_bin.as_ref()?;
@@ -106,14 +114,16 @@ impl RppWorkerLaunch {
         // clean even if its predecessor died mid-dispatch.
         station.prune(std::time::Duration::from_secs(0));
         let overlay = station.dir().join("settings.json");
-        receipt::write_settings_overlay(&overlay, cs_bin, &station).ok()?;
-        Some(overlay)
+        receipt::write_worker_overlay(&overlay, cs_bin, &station, false, settings).ok()
     }
 }
 
 impl WorkerLaunchPolicy for RppWorkerLaunch {
     fn posture(&self, ctx: &LaunchContext<'_>) -> LaunchPosture {
-        let receipt_overlay = self.mint_overlay(ctx);
+        let config = cosmon_filestore::load_project_config(&self.config_path).unwrap_or_default();
+        let settings =
+            WorkerSettings::from_entry(config.adapters.as_ref().and_then(|a| a.entry(ctx.adapter)));
+        let receipt_overlay = self.mint_overlay(ctx, &settings);
         if receipt_overlay.is_none() {
             tracing::warn!(
                 target: "cosmon_rpp_adapter::launch",
@@ -129,7 +139,7 @@ impl WorkerLaunchPolicy for RppWorkerLaunch {
             // `cosmon_core::worker_argv` so the two dispatch paths cannot pick
             // different defaults.
             permission_mode: None,
-            receipt_overlay,
+            settings: receipt_overlay.unwrap_or(settings),
             root_spawn: Some(self.root_spawn.clone()),
         }
     }
@@ -213,11 +223,54 @@ mod tests {
     /// else — the adapter's own environment must play no part.
     fn policy_with_worker_home(home: &Path) -> RppWorkerLaunch {
         RppWorkerLaunch {
+            config_path: home.join(".cosmon/config.toml"),
             receipt_root: home.join("receipts"),
             cs_bin: None,
             root_spawn: RootSpawnDecision::SpawnAsIs,
             worker_env: vec![("HOME".to_owned(), home.to_string_lossy().into_owned())],
         }
+    }
+
+    #[test]
+    fn account_connectors_are_disabled_in_the_rpp_receipt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = policy_with_worker_home(dir.path());
+        policy.cs_bin = Some(dir.path().join("cs"));
+        let molecule = cosmon_core::id::MoleculeId::new("task-20260925-bd51").expect("id");
+        let worker = cosmon_core::id::WorkerId::new("worker-bd51").expect("worker");
+        let ctx = LaunchContext {
+            molecule: &molecule,
+            worker: &worker,
+            adapter: "claude",
+            worktree: dir.path(),
+        };
+        let posture = policy.posture(&ctx);
+        let argv = cosmon_core::worker_argv::ClaudeLaunch::new("bypassPermissions")
+            .with_settings(Some(&posture.settings))
+            .render();
+        let sources: Vec<_> = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--settings")
+            .collect();
+        assert_eq!(sources.len(), 1);
+        let path = &sources[0][1];
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).expect("overlay")).expect("json");
+        assert_eq!(doc["disableClaudeAiConnectors"], true);
+        assert!(doc["hooks"]["UserPromptSubmit"].is_array());
+
+        std::fs::create_dir_all(dir.path().join(".cosmon")).expect("tenant config directory");
+        std::fs::write(
+            &policy.config_path,
+            "[adapters.claude]\npass_account_connectors=true",
+        )
+        .expect("tenant config");
+        let opted_in = policy.posture(&ctx);
+        let path = opted_in.settings.overlay().expect("receipt");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).expect("overlay")).expect("json");
+        assert!(doc.get("disableClaudeAiConnectors").is_none());
+        assert!(doc["hooks"]["UserPromptSubmit"].is_array());
     }
 
     /// Run the policy's consent pre-grant for `adapter` in `worktree`.
