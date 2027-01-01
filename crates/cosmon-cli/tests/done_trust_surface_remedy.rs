@@ -659,3 +659,193 @@ fn done_of_already_merged_branch_after_base_surface_change_closes_without_gate_o
         .unwrap();
     assert!(combined(&trust).contains("stale"), "{}", combined(&trust));
 }
+
+/// A galaxy whose `post_merge` hook runs `deploy/run.sh` through `cd`, and a
+/// worker's branch that changes `changed`. The script leaves `marker`.
+fn cd_hook_fixture(repo: &Path, trust_store: &Path, marker: &Path, changed: &str) -> String {
+    let script = format!("touch '{}'\n", marker.display());
+    setup_repo(
+        repo,
+        "[project]\nproject_id = \"issue-74\"\n\n[hooks]\npost_merge = 'cd deploy && sh ./run.sh'\n",
+        &[("deploy/run.sh", script.as_str()), ("src/main.py", "pass\n")],
+    );
+    let mol_id = nucleate_terminal(repo, trust_store);
+    let edited = format!("{script}# changed by the worker\n");
+    stage_branch(repo, &mol_id, &[(changed, edited.as_str())]);
+    grant_trust(repo, trust_store);
+    mol_id
+}
+
+/// The hook reaches the script through `cd`. A branch that changes the script
+/// is refused before the hook runs, and the refusal names the script.
+#[test]
+fn done_refuses_a_changed_script_that_the_hook_reaches_through_cd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let marker = out_dir.path().join("hook-ran");
+    let repo = tmp.path();
+    let mol_id = cd_hook_fixture(repo, store.path(), &marker, "deploy/run.sh");
+    let before = rev(repo, "main");
+
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert!(
+        !out.status.success(),
+        "an unreviewed hook script must be refused.\n{text}"
+    );
+    assert!(
+        text.contains("the merge changes the trusted shell surface (deploy/run.sh)"),
+        "the refusal must name the script.\n{text}"
+    );
+    assert!(!marker.exists(), "the hook must not run.\n{text}");
+    assert_eq!(rev(repo, "main"), before, "{text}");
+}
+
+/// Control: the same hook, and a branch that leaves the script alone.
+#[test]
+fn done_lands_and_runs_the_cd_hook_when_its_script_is_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let marker = out_dir.path().join("hook-ran");
+    let repo = tmp.path();
+    let mol_id = cd_hook_fixture(repo, store.path(), &marker, "src/work.py");
+
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(marker.exists(), "the trusted hook must run.\n{text}");
+}
+
+/// `cs trust` with `args`, from the repository root.
+fn trust_command(repo: &Path, trust_store: &Path, args: &[&str]) -> Output {
+    let out = cs(repo, trust_store)
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("cs trust");
+    assert!(out.status.success(), "{args:?}: {}", combined(&out));
+    out
+}
+
+/// What the surface cannot follow is said when trust is granted, one line per
+/// part, and never refuses the grant.
+#[test]
+fn trust_names_the_parts_of_a_command_it_cannot_cover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(
+        repo,
+        "[project]\nproject_id = \"issue-74\"\n\n[hooks]\npost_merge = 'sh $DEPLOY_SCRIPT'\n\n\
+         [gates]\nbuild_command = 'npm run build'\nlint_command = 'sh scripts/lint.sh'\n",
+        &[("scripts/lint.sh", "exit 0\n")],
+    );
+
+    let granted = combined(&trust_command(repo, store.path(), &["trust"]));
+    let lines: Vec<&str> = granted
+        .lines()
+        .filter(|l| l.contains("not covered"))
+        .collect();
+    assert_eq!(lines.len(), 2, "one line per part.\n{granted}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("`$DEPLOY_SCRIPT`") && l.contains("`sh $DEPLOY_SCRIPT`")),
+        "{granted}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("`npm`") && l.contains("`npm run build`")),
+        "{granted}"
+    );
+
+    let out = trust_command(repo, store.path(), &["--json", "trust", "--status"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "trusted", "a warning never refuses: {v}");
+    let mut parts: Vec<&str> = v["uncovered"]
+        .as_array()
+        .expect("uncovered array")
+        .iter()
+        .map(|u| u["part"].as_str().unwrap())
+        .collect();
+    parts.sort_unstable();
+    assert_eq!(parts, ["$DEPLOY_SCRIPT", "npm"], "{v}");
+}
+
+/// Put `hash` in the only grant of `trust_store`, as an older `cs` wrote it.
+fn rewrite_grant(trust_store: &Path, hash: &str) {
+    let grants: Vec<PathBuf> = fs::read_dir(trust_store)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    fs::write(&grants[0], format!("{hash}\n")).unwrap();
+}
+
+/// A grant made by a `cs` that did not follow `cd` reads stale after the
+/// update, and the message says so: nothing trusted changed, and this script
+/// was never covered. The hash is what that `cs` recorded for this config.
+#[test]
+fn older_grant_that_missed_a_script_says_which_one_and_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git_ok(repo, &["init", "-q", "-b", "main"]);
+    write_file(
+        repo,
+        ".cosmon/config.toml",
+        "[hooks]\npost_merge = 'cd deploy && sh ./run.sh'\n",
+    );
+    write_file(repo, ".cosmon/state/fleet.json", "{}\n");
+    write_file(repo, "deploy/run.sh", "exit 0\n");
+    grant_trust(repo, store.path());
+    rewrite_grant(
+        store.path(),
+        "27325fb58424bc364cae48634c1b57ae7bc83326120f088890cd1fdc3922c368",
+    );
+
+    let out = trust_command(repo, store.path(), &["trust", "--status"]);
+    let text = combined(&out);
+    assert!(text.contains("stale"), "{text}");
+    assert!(
+        text.contains("Nothing you trusted has changed") && text.contains("deploy/run.sh"),
+        "{text}"
+    );
+
+    // A real change is not explained away by the update.
+    grant_trust(repo, store.path());
+    write_file(repo, "deploy/run.sh", "exit 1\n");
+    let text = combined(&trust_command(repo, store.path(), &["trust", "--status"]));
+    assert!(text.contains("stale"), "{text}");
+    assert!(!text.contains("Nothing you trusted has changed"), "{text}");
+}
+
+/// A grant made by an older `cs` stays valid when the commands use none of
+/// the wider forms.
+#[test]
+fn older_grant_over_plain_commands_stays_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git_ok(repo, &["init", "-q", "-b", "main"]);
+    write_file(
+        repo,
+        ".cosmon/config.toml",
+        "[hooks]\npost_merge = 'sh scripts/deploy.sh && make'\n",
+    );
+    write_file(repo, ".cosmon/state/fleet.json", "{}\n");
+    write_file(repo, "scripts/deploy.sh", "exit 0\n");
+    write_file(repo, "Makefile", "all:\n\ttrue\n");
+    grant_trust(repo, store.path());
+    rewrite_grant(
+        store.path(),
+        "d5686fe732ae6a72bb6b343b9b9a6de1b28bc39833f6506a5cebb109c07e6e5c",
+    );
+
+    let out = trust_command(repo, store.path(), &["--json", "trust", "--status"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "trusted", "{v}");
+}
