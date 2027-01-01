@@ -87,6 +87,8 @@ fn script(path: &Path, body: &str) {
 fn done(repo: &Path, mol_id: &str) -> (bool, String) {
     let out = cs_isolated(repo)
         .args(["done", mol_id, "--no-auto-propel"])
+        // The gate declared by a fixture is its own; without trust it never runs.
+        .env("COSMON_ASSUME_TRUSTED", "1")
         .output()
         .expect("cs done");
     let text = format!(
