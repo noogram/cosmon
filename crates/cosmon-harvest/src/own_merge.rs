@@ -21,13 +21,16 @@
 //!
 //! When the two do not settle the question, the answer is that the gate is
 //! owed: running it once too often costs time, skipping it costs the base.
+//!
+//! Only a passed gate settles a merge. One that was refused and undone is off
+//! the base; if it is there again, somebody brought it back unverified.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
-use cosmon_core::event_v2::{Envelope, EventV2, MergeResult};
+use cosmon_core::event_v2::{Envelope, EventV2, MergeResult, Seq};
 use cosmon_core::id::MoleculeId;
 
 /// In a refusal: the gate refused and the merge is still on the base.
@@ -72,20 +75,53 @@ pub(crate) struct Unfinished {
     pub(crate) unverified: Vec<OwnMerge>,
     /// The journal shows a run that merged, or may have, without a verdict.
     pub(crate) journal_owes: bool,
+    /// What the journal owed before the oldest of `unverified` was made, or
+    /// owes at all when there is none: merges the reflog does not prove.
+    pub(crate) unproved: Debt,
+    /// The latest `merge_dispatched`, while no `merge_completed` answers it.
+    pub(crate) open_dispatch: Option<Seq>,
     /// A merge of this molecule on the base whose gate passed, in a run that
     /// stopped before its `post_merge` hook.
     pub(crate) passed: Option<String>,
 }
 
+/// Whether the journal owes a gate, and since when.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Debt {
+    pub(crate) owes: bool,
+    /// The dispatch of the oldest run without a verdict: no merge that is owed
+    /// its gate is older. `None` when the journal does not say.
+    pub(crate) since: Option<DateTime<Utc>>,
+}
+
+impl Debt {
+    /// Owed, by a run the journal does not date.
+    const UNDATED: Self = Self {
+        owes: true,
+        since: None,
+    };
+
+    /// Add a run to what is owed already: the older one dates the debt.
+    fn or(self, newer: Self) -> Self {
+        if self.owes {
+            self
+        } else {
+            newer
+        }
+    }
+}
+
 /// What the journal says about one molecule, read in order.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Journal {
-    owes: bool,
-    /// When the latest verdict that settles every earlier merge was written:
-    /// the gate passed, or the merge was undone.
+    debt: Debt,
+    /// When the gate last passed, which settles every earlier merge.
     settled_at: Option<DateTime<Utc>>,
     /// The gate passed and no `post_merge` outcome follows.
     hook_due: bool,
+    open_dispatch: Option<Seq>,
+    /// The second of each dispatch, and what was owed just before it.
+    dispatches: Vec<(i64, Debt)>,
 }
 
 /// The `GIT_REFLOG_ACTION` of a merge `cs done` makes for `branch`.
@@ -111,11 +147,15 @@ pub(crate) fn unfinished(
     let settled = journal.settled_at.map_or(i64::MIN, |at| at.timestamp());
     let mut unverified = Vec::new();
     let mut passed = None;
+    let mut unproved = journal.debt;
     for (at, own) in own_merges_on_base(repo_root, base, molecule) {
         // The reflog counts in seconds, so a merge and its verdict often share
         // one. A newer merge in that same second still has its open
         // `merge_dispatched`, and the journal then owes the gate.
         if at > settled {
+            if unverified.is_empty() {
+                unproved = journal.owed_before(at);
+            }
             unverified.push(own);
         } else if journal.hook_due {
             passed = Some(own.merge);
@@ -123,7 +163,9 @@ pub(crate) fn unfinished(
     }
     Unfinished {
         unverified,
-        journal_owes: journal.owes,
+        journal_owes: journal.debt.owes,
+        unproved,
+        open_dispatch: journal.open_dispatch,
         passed,
     }
 }
@@ -187,7 +229,7 @@ fn parse_reflog_line(line: &str, molecule: &MoleculeId) -> Option<(i64, OwnMerge
 /// that does not exist records no run.
 fn read_journal(events_path: &Path, molecule: &MoleculeId) -> Journal {
     let unreadable = Journal {
-        owes: true,
+        debt: Debt::UNDATED,
         ..Journal::default()
     };
     let file = match std::fs::File::open(events_path) {
@@ -196,53 +238,76 @@ fn read_journal(events_path: &Path, molecule: &MoleculeId) -> Journal {
         Err(_) => return unreadable,
     };
     let mut journal = Journal::default();
-    let mut owed_before_dispatch = false;
     for line in BufReader::new(file).split(b'\n') {
         let Ok(line) = line else {
             return unreadable;
         };
         let line = String::from_utf8_lossy(&line);
         if line.contains(molecule.as_str()) {
-            journal.read_line(&line, molecule, &mut owed_before_dispatch);
+            journal.read_line(&line, molecule);
         }
     }
     journal
 }
 
 impl Journal {
-    fn read_line(&mut self, line: &str, molecule: &MoleculeId, owed_before: &mut bool) {
+    fn read_line(&mut self, line: &str, molecule: &MoleculeId) {
         let Ok(envelope) = serde_json::from_str::<Envelope>(line) else {
-            self.owes |= may_hide_a_merge_event(line);
+            if may_hide_a_merge_event(line) {
+                self.debt = self.debt.or(Debt::UNDATED);
+            }
             return;
         };
         match envelope.event {
             EventV2::MergeDispatched { molecule: id, .. } if id == *molecule => {
-                *owed_before = self.owes;
-                self.owes = true;
+                self.dispatches
+                    .push((envelope.timestamp.timestamp(), self.debt));
+                self.debt = self.debt.or(Debt {
+                    owes: true,
+                    since: Some(envelope.timestamp),
+                });
+                self.open_dispatch = Some(envelope.seq);
             }
             EventV2::MergeCompleted {
                 molecule: id,
                 result,
                 ..
-            } if id == *molecule => match Verdict::of(&result) {
-                Verdict::Passed => {
-                    self.owes = false;
-                    self.settled_at = Some(envelope.timestamp);
-                    self.hook_due = true;
+            } if id == *molecule => {
+                self.open_dispatch = None;
+                match Verdict::of(&result) {
+                    Verdict::Passed => {
+                        self.debt = Debt::default();
+                        self.settled_at = Some(envelope.timestamp);
+                        self.hook_due = true;
+                    }
+                    Verdict::Undone => {
+                        self.debt = Debt::default();
+                        self.hook_due = false;
+                    }
+                    Verdict::Kept => self.debt = self.debt.or(Debt::UNDATED),
+                    Verdict::NothingMerged => {
+                        self.debt = self
+                            .dispatches
+                            .last()
+                            .map_or_else(Debt::default, |(_, before)| *before);
+                    }
                 }
-                Verdict::Undone => {
-                    self.owes = false;
-                    self.settled_at = Some(envelope.timestamp);
-                    self.hook_due = false;
-                }
-                Verdict::Kept => self.owes = true,
-                Verdict::NothingMerged => self.owes = *owed_before,
-            },
+            }
             EventV2::PostMergeHook { molecule: id, .. } if id == *molecule => {
                 self.hook_due = false;
             }
             _ => {}
         }
+    }
+
+    /// What was owed when the run that merged at the second `at` started. Two
+    /// runs in one second are not told apart: the later one counts, because it
+    /// owes what the earlier one left.
+    fn owed_before(&self, at: i64) -> Debt {
+        self.dispatches
+            .iter()
+            .rfind(|(sent, _)| *sent <= at)
+            .map_or(self.debt, |(_, before)| *before)
     }
 }
 
@@ -335,10 +400,14 @@ mod tests {
     }
 
     fn owes(lines: &[String]) -> bool {
+        debt(lines).owes
+    }
+
+    fn debt(lines: &[String]) -> Debt {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("events.jsonl");
         std::fs::write(&path, lines.join("\n") + "\n").expect("journal");
-        read_journal(&path, &id()).owes
+        read_journal(&path, &id()).debt
     }
 
     #[test]
@@ -401,10 +470,10 @@ mod tests {
     fn a_journal_that_cannot_be_opened_owes_the_gate_and_a_missing_one_does_not() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert!(
-            read_journal(dir.path(), &id()).owes,
+            read_journal(dir.path(), &id()).debt.owes,
             "a directory is not readable as a journal"
         );
-        assert!(!read_journal(&dir.path().join("absent"), &id()).owes);
+        assert!(!read_journal(&dir.path().join("absent"), &id()).debt.owes);
     }
 
     #[test]
@@ -531,5 +600,47 @@ mod tests {
         let (found, own) = unfinished_after(minute(2), &lines);
         assert_eq!(found.unverified, [own]);
         assert_eq!(found.passed, None);
+    }
+
+    /// The debt is dated by the oldest run without a verdict, and by none when
+    /// a line that may hide an older one cannot be read.
+    #[test]
+    fn a_debt_is_as_old_as_the_first_run_without_a_verdict() {
+        let since = |lines: &[String]| debt(lines).since.map(|since| since.timestamp());
+        let kept = format!("error:cause; {BASE_RESTORED}; {EARLIER_MERGE_REMAINS}");
+        let twice = [dispatched(1), dispatched(2), completed(3, &kept)];
+        assert_eq!(since(&twice), Some(minute(1)));
+        let settled = [dispatched(1), completed(2, "ok"), dispatched(3)];
+        assert_eq!(since(&settled), Some(minute(3)));
+
+        let mut torn = completed(1, "ok");
+        torn.truncate(torn.len() - 4);
+        let after_torn = [torn, dispatched(2)];
+        assert!(owes(&after_torn));
+        assert_eq!(since(&after_torn), None);
+    }
+
+    /// The reflog proves the merge of the second run. What the first one left
+    /// is not explained by it.
+    #[test]
+    fn a_merge_the_reflog_proves_does_not_explain_an_older_run() {
+        let lines = [dispatched(1), dispatched(3)];
+        let (found, own) = unfinished_after(minute(4), &lines);
+        assert_eq!(found.unverified, [own]);
+        assert!(found.unproved.owes, "the first run is still unexplained");
+
+        let (found, _) = unfinished_after(minute(2), &lines);
+        assert!(!found.unproved.owes, "nothing came before the first run");
+    }
+
+    /// A rerun may let a dispatch stand only while nothing answered it: every
+    /// reader of the journal pairs one completion with one dispatch.
+    #[test]
+    fn a_dispatch_is_open_until_a_completion_answers_it() {
+        let kept = format!("error:cause; {ROLLBACK_FAILED}: the base moved");
+        let open = |lines: &[String]| unfinished_after(minute(2), lines).0.open_dispatch;
+        assert_eq!(open(&[dispatched(1)]), Some(Seq(1)));
+        assert_eq!(open(&[dispatched(1), completed(3, &kept)]), None);
+        assert_eq!(open(&[]), None);
     }
 }
