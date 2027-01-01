@@ -52,7 +52,8 @@ adopting an identical convention — and get the same shape of fix.
 2. Reads the ADR files the **branch added** relative to base
    (`git diff --diff-filter=A <base>...HEAD -- docs/adr/`).
 3. For each added ADR whose number the base already owns, assigns the next
-   free number (`max(used) + 1`, monotonic, order-independent), renames the
+   free number (`max(used) + 1`, monotonic, order-independent; `used` holds the
+   numbers of the base and those the branch's other ADRs keep), renames the
    file (`git mv`), rewrites the file's **own title self-reference**
    (`# ADR-NNN` → `# ADR-MMM`), and commits the change on the worker's branch.
 4. Merges. The landing is now number-disjoint and needs no manual surgery.

@@ -35,6 +35,7 @@ this stage.
 - fix: **Changes what a refused scan leaves behind.** The confidentiality scan now comes before the molecule is recorded as merged. A refusal still leaves the merge on the base, but the molecule stays open and its dependents wait. Remove the term on the branch or on the base and rerun `cs done`: it runs the gate and the scan again over the same files, then the `post_merge` hook, which used to be lost.
 - fix: **`DEPLOY GAP` after every landing.** After a `post_merge` hook, `cs done` compared the installed `cs` with the repository it had merged, whatever that repository was, and warned in every galaxy but cosmon's own. The comparison now runs only where `crates/cosmon-cli/Cargo.toml` declares the `cs` binary. Elsewhere there is no warning, and the `post_merge_hook` event has no `deploy_verified` field. A `cs` older than this release cannot read such an event and skips it.
 - fix: **Deleted untracked files.** In a repository with `status.showUntrackedFiles=no`, `cs done --if-completed` took a worktree with untracked files for a clean one and removed it, and the files with it. `cs done` and `cs purge` now ask git for untracked files whatever the setting says. New files under `.cosmon/state/` are committed in such a repository too.
+- fix: **Keeps an ADR number that is free.** When several ADRs of a branch were added and one collided with the base, `cs done` could give it the number of the next one and move that one as well. Every file whose number is free now keeps it, and only the others get new numbers.
 
 ## [0.13.0] — 2026-12-27
 
