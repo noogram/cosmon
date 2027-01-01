@@ -4627,15 +4627,13 @@ fn run_with_remote_before_lock(
                 // binary which commit it was built from and assert it matches
                 // the just-merged HEAD; warn loudly on divergence, never
                 // silently succeed. Sibling guard to the multiplicity check.
-                let deploy = verify_deploy(&repo_root);
-                let (note, warn_lines) = format_deploy_verification(&deploy);
-                if let Some(note) = note {
-                    actions.push(note);
-                }
-                if let Some(lines) = warn_lines {
-                    for line in lines {
-                        warnings.push(line);
-                    }
+                // Only the repository `cs` is built from has an answer: the
+                // hook of any other galaxy deploys something else.
+                let deploy = builds_cs(&repo_root).then(|| verify_deploy(&repo_root));
+                if let Some(deploy) = &deploy {
+                    let (note, warn_lines) = format_deploy_verification(deploy);
+                    actions.extend(note);
+                    warnings.extend(warn_lines.into_iter().flatten());
                 }
                 // Durable, harvest-path-independent witness (task-20260720-912f).
                 // When the hook actually ran, fold the deploy-verification verdict
@@ -4651,7 +4649,8 @@ fn run_with_remote_before_lock(
                         hook_cmd,
                         cosmon_core::event_v2::PostMergeHookResult::Ran {
                             exit_code,
-                            deploy_verified: matches!(deploy, DeployVerification::Match { .. }),
+                            deploy_verified: deploy
+                                .map(|deploy| matches!(deploy, DeployVerification::Match { .. })),
                         },
                         merge_dispatch_seq,
                         &mut warnings,
@@ -9427,6 +9426,46 @@ fn classify_deploy_trees(deployed_tree: &str, head_tree: &str) -> DeployVerifica
             head_tree_short: short(head_tree),
         }
     }
+}
+
+/// The manifest of the crate that builds `cs`, in the repository it lives in.
+const CS_MANIFEST: &str = "crates/cosmon-cli/Cargo.toml";
+
+/// Whether the merged tree holds the source of `cs`, which is what gives
+/// [`verify_deploy`] a meaning.
+///
+/// The sign is the crate itself: a tracked [`CS_MANIFEST`] that declares a
+/// binary named `cs`. A fork, a renamed clone, a worktree and the scrubbed
+/// public projection all carry it, and nothing has to be configured. It is read
+/// from HEAD, so an uncommitted file does not count. It is wrong for a fork
+/// that moved the crate or renamed the binary (the check is then silently off)
+/// and for a repository that tracks a copy of the whole workspace at its root
+/// without deploying it (the check then warns as it did everywhere).
+fn builds_cs(repo_root: &Path) -> bool {
+    git_stdout(
+        repo_root,
+        &["cat-file", "blob", &format!("HEAD:{CS_MANIFEST}")],
+    )
+    .is_some_and(|manifest| declares_cs(&manifest))
+}
+
+/// Whether a Cargo manifest declares a binary named `cs`.
+fn declares_cs(manifest: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        bin: Vec<Binary>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Binary {
+        name: Option<String>,
+    }
+    toml::from_str::<Manifest>(manifest).is_ok_and(|manifest| {
+        manifest
+            .bin
+            .iter()
+            .any(|binary| binary.name.as_deref() == Some("cs"))
+    })
 }
 
 /// Ask the deployed `cs` binary what source it was built from and compare
@@ -14730,6 +14769,27 @@ mod tests {
         let note = note.expect("inconclusive still records why it was skipped");
         assert!(note.contains("deploy unverified"));
         assert!(note.contains("no `cs` found on PATH"));
+    }
+
+    /// The sign is read from this workspace, so that moving the crate or
+    /// renaming its binary fails here instead of switching the check off.
+    #[test]
+    fn this_workspace_is_recognized_as_the_source_of_cs() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = std::fs::read_to_string(workspace.join(CS_MANIFEST)).unwrap();
+        assert!(declares_cs(&manifest));
+    }
+
+    #[test]
+    fn a_manifest_without_a_binary_named_cs_is_not_the_source_of_cs() {
+        for manifest in [
+            "",
+            "not a manifest",
+            "[package]\nname = \"cs\"\n",
+            "[package]\nname = \"cosmon-cli\"\n\n[[bin]]\nname = \"other\"\n",
+        ] {
+            assert!(!declares_cs(manifest), "{manifest}");
+        }
     }
 
     #[test]
