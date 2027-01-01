@@ -729,3 +729,141 @@ fn an_abort_git_refuses_is_reported_with_a_way_out_that_works() {
     assert_eq!(status(repo), "");
     assert_eq!(rev(repo, "main"), before);
 }
+
+/// A letter that no file system decomposes: the name read back holds the bytes
+/// written, on every platform.
+const ACCENTED: &str = "\u{153}uvre";
+
+fn commit_in(dir: &Path, file: &str, body: &str) {
+    let path = dir.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    git_ok(dir, &["add", file]);
+    git_ok(dir, &["commit", "-qm", &format!("change {file}")]);
+}
+
+fn on_base(repo: &Path, path: &str) -> bool {
+    git(repo, &["cat-file", "-e", &format!("main:{path}")])
+        .status
+        .success()
+}
+
+/// Every branch writes `molecule/<name>`, so a file left there collides with
+/// the next branch that uses the same name.
+#[test]
+fn an_accented_artifact_is_relocated_like_any_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    commit_in(&worktree, &format!("molecule/{ACCENTED}.md"), "review\n");
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "{text}");
+    assert!(
+        on_base(repo, &format!("molecule/{mol_id}/{ACCENTED}.md")),
+        "the artifact must be under its molecule: {text}"
+    );
+    assert!(!on_base(repo, &format!("molecule/{ACCENTED}.md")), "{text}");
+}
+
+#[test]
+fn an_accented_adr_whose_number_is_taken_is_renumbered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    commit_in(
+        &worktree,
+        &format!("docs/adr/001-{ACCENTED}.md"),
+        "# ADR-001 worker\n",
+    );
+    commit_in(repo, "docs/adr/001-base.md", "# ADR-001 base\n");
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "{text}");
+    assert!(
+        on_base(repo, &format!("docs/adr/002-{ACCENTED}.md")),
+        "the second ADR-001 must get a free number: {text}"
+    );
+    assert!(
+        !on_base(repo, &format!("docs/adr/001-{ACCENTED}.md")),
+        "{text}"
+    );
+}
+
+/// The base has the old title, so the new one is a rename, not a second ADR.
+#[test]
+fn an_adr_that_only_changes_title_keeps_its_number() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    git_ok(repo, &["config", "diff.renames", "true"]);
+    fs::create_dir_all(repo.join("docs/adr")).unwrap();
+    fs::write(repo.join("docs/adr/001-old.md"), "# ADR-001 title\n").unwrap();
+    git_ok(repo, &["add", "docs"]);
+    let worktree = stage_worker(repo, &mol_id);
+    git_ok(
+        &worktree,
+        &["mv", "docs/adr/001-old.md", "docs/adr/001-new.md"],
+    );
+    git_ok(&worktree, &["commit", "-qm", "new title"]);
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "{text}");
+    assert!(
+        on_base(repo, "docs/adr/001-new.md"),
+        "the ADR must keep its number: {text}"
+    );
+}
+
+/// Both sides appended to the same journal, which is not a real conflict.
+#[test]
+fn a_journal_in_an_accented_directory_is_still_merged_line_by_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    let journal = format!("{ACCENTED}/events.jsonl");
+    let worker = "{\"timestamp\":\"1\",\"by\":\"worker\"}\n";
+    let base = "{\"timestamp\":\"2\",\"by\":\"base\"}\n";
+    commit_in(&worktree, &journal, worker);
+    commit_in(repo, &journal, base);
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "two appends are not a conflict: {text}");
+    assert_eq!(
+        fs::read_to_string(repo.join(&journal)).unwrap(),
+        format!("{worker}{base}")
+    );
+}
+
+#[test]
+fn an_accented_untracked_file_is_rescued_from_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    fs::write(worktree.join(format!("{ACCENTED}.txt")), "only copy\n").unwrap();
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--force", "--no-auto-propel"])
+        .output()
+        .expect("cs done --force");
+    let rescued = repo
+        .join(".cosmon/state/fleets/default/molecules")
+        .join(&mol_id)
+        .join("rescued")
+        .join(format!("{ACCENTED}.txt"));
+    assert_eq!(
+        fs::read_to_string(rescued).ok().as_deref(),
+        Some("only copy\n"),
+        "the only copy must be in the molecule directory: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

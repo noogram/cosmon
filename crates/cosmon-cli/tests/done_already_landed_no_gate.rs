@@ -1016,3 +1016,43 @@ fn a_run_that_died_before_its_merge_does_not_widen_the_next_one() {
     let text = g.assert_script_refused(&base);
     assert!(!text.contains(OLDER_MERGE_REMAINS), "{text}");
 }
+
+/// Moving a trusted script away changes the shell surface as much as editing
+/// it, and git reports the move under the new path alone by default.
+#[test]
+fn a_trusted_script_moved_away_is_reviewed_like_an_edited_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(
+        repo,
+        "[project]\nproject_id = \"moved-script\"\n\n[hooks]\npost_merge = \"sh scripts/deploy.sh\"\n",
+        &[("scripts/deploy.sh", "true\n")],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    let branch = stage_branch(repo, &mol_id, &[("docs/note.md", "note\n")]);
+    git_ok(repo, &["config", "diff.renames", "true"]);
+    git_ok(repo, &["checkout", "-q", &branch]);
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    git_ok(repo, &["mv", "scripts/deploy.sh", "docs/deploy.txt"]);
+    git_ok(repo, &["commit", "-qm", "worker: move the script"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+    grant_trust(repo, store.path());
+    let base = git(repo, &["rev-parse", "main"]).stdout;
+
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert!(
+        !out.status.success(),
+        "the script left the trusted shell surface without a review:\n{text}"
+    );
+    assert!(
+        text.contains("trusted shell surface") && text.contains("scripts/deploy.sh"),
+        "the refusal must name the script:\n{text}"
+    );
+    assert_eq!(
+        git(repo, &["rev-parse", "main"]).stdout,
+        base,
+        "the merge must be undone:\n{text}"
+    );
+}

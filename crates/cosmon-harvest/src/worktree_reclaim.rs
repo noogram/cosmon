@@ -1231,6 +1231,22 @@ mod tests {
         assert!(f.worktree.join("note.txt").is_file());
     }
 
+    /// The operator looks for the file under the name the report gives.
+    #[test]
+    fn an_ignored_note_is_reported_under_its_own_name() {
+        let f = fixture("collapsed");
+        let observer = f.observer();
+        std::fs::create_dir(f.worktree.join("\u{153}uvres")).unwrap();
+        std::fs::write(f.worktree.join("\u{153}uvres/note.txt"), "the only copy").unwrap();
+        match observer.ignored_durable(&f.worktree) {
+            IgnoredDurableObservation::Present(paths) => assert!(
+                paths.contains(&"\u{153}uvres/note.txt".to_owned()),
+                "{paths:?}"
+            ),
+            other => panic!("expected Present, got {other:?}"),
+        }
+    }
+
     /// A registered, clean, merged, note-free worktree is advisorily
     /// eligible — and still nothing removes it.
     #[test]

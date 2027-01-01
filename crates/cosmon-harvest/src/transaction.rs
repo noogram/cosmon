@@ -11725,6 +11725,47 @@ mod tests {
         );
     }
 
+    /// The old path of a moved source is listed next to the new one. When the
+    /// crate that held it is gone there is nothing left to compile there, and
+    /// checking the workspace answers for the move. When a crate outside the
+    /// workspace still stands around it, nothing looks at that crate.
+    #[test]
+    fn post_merge_scope_tells_a_crate_that_is_gone_from_one_left_unchecked() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\nexclude = [\"tools/helper\"]\n",
+        )
+        .unwrap();
+        write_member(root, "app", "app", &[]);
+        write_member(root, "helper", "tools/helper", &[]);
+        let metadata = cargo_metadata_bounded(root, far_deadline())
+            .unwrap()
+            .unwrap();
+        let scope_of = |file: &str| {
+            assert!(!root.join(file).exists(), "fixture: {file} must be gone");
+            post_merge_compile_scope(root, &metadata, &[PathBuf::from(file)])
+        };
+
+        let gone = scope_of("old/src/lib.rs");
+        assert!(
+            matches!(
+                gone,
+                CheckDecision::Check {
+                    whole_workspace: true,
+                    ..
+                }
+            ),
+            "the workspace must be checked without the crate that left: {gone:?}"
+        );
+        let unchecked = scope_of("tools/helper/src/gone.rs");
+        assert!(
+            matches!(unchecked, CheckDecision::Unverified { .. }),
+            "the crate that lost this file is not checked by the workspace: {unchecked:?}"
+        );
+    }
+
     /// A changed `.rs` in a second workspace inside the same repo is a deferred
     /// (OUT) multi-workspace topology — root metadata resolves only the root
     /// workspace, so the second workspace's file maps to no member and must be a
@@ -12876,6 +12917,29 @@ mod tests {
         );
     }
 
+    /// A landing outside `cs done` that moved a file changed both paths.
+    #[test]
+    fn outside_landing_lists_the_old_path_of_a_moved_file() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        let steps: [&[&str]; 6] = [
+            &["config", "diff.renames", "true"],
+            &["checkout", "-q", "-b", "feat/x"],
+            &["mv", "README.md", "MOVED.md"],
+            &["commit", "-q", "-m", "move"],
+            &["checkout", "-q", "main"],
+            &["merge", "-q", "--no-ff", "--no-edit", "feat/x"],
+        ];
+        for step in steps {
+            assert!(git(repo, step).status.success(), "git {step:?}");
+        }
+        assert_eq!(
+            outside_landing(repo, "feat/x", "main").changed,
+            Some(vec![PathBuf::from("MOVED.md"), PathBuf::from("README.md")])
+        );
+    }
+
     #[test]
     fn shell_surface_changes_takes_both_sides_of_the_merge() {
         let changed = vec![
@@ -13669,6 +13733,81 @@ mod tests {
         assert!(
             !diff_text.contains("state.json"),
             "gitignored state.json must NOT be in flush commit"
+        );
+    }
+
+    /// The flush commits from a copy of the index. The index itself must then
+    /// hold that commit, next to what the operator staged elsewhere, and also
+    /// when an earlier run died between the two.
+    #[test]
+    fn a_flush_brings_the_index_in_line_and_keeps_what_was_staged() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        commit_file(repo, "operator.txt", "base\n", "operator file");
+        std::fs::write(repo.join("operator.txt"), "staged\n").unwrap();
+        assert!(git(repo, &["add", "operator.txt"]).status.success());
+        let journal = ".cosmon/state/events.jsonl";
+        std::fs::create_dir_all(repo.join(".cosmon/state")).unwrap();
+        std::fs::write(repo.join(journal), "line\n").unwrap();
+        let staged = || {
+            let out = git(repo, &["diff", "--cached", "--name-only"]);
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        assert!(flush_state_dir_changes(repo).unwrap());
+        assert_eq!(staged(), "operator.txt\n");
+
+        // What such a run leaves: committed, on disk, absent from the index.
+        assert!(git(repo, &["rm", "-q", "--cached", journal])
+            .status
+            .success());
+        assert!(!flush_state_dir_changes(repo).unwrap());
+        assert_eq!(staged(), "operator.txt\n");
+    }
+
+    /// A new file in the state that looks like source is refused, and it is
+    /// staged nowhere but in the copy of the index the commit is made from.
+    #[test]
+    fn a_flush_refuses_a_new_source_file_in_an_accented_directory() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        let dir = repo.join(".cosmon/state/\u{153}uvre");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+        let before = git(repo, &["rev-parse", "HEAD"]).stdout;
+
+        let refusal = flush_state_dir_changes(repo).unwrap_err().to_string();
+        assert!(
+            refusal.contains("drift guard") && refusal.contains("\u{153}uvre/Cargo.toml"),
+            "{refusal}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "HEAD"]).stdout, before);
+    }
+
+    /// git takes any bytes as a name and so does the flush. Linux only: other
+    /// file systems refuse to create this file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_state_file_whose_name_is_not_utf8_is_flushed_as_it_is() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        let state = repo.join(".cosmon/state");
+        std::fs::create_dir_all(&state).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.md");
+        std::fs::write(state.join(name), "text\n").unwrap();
+
+        assert!(flush_state_dir_changes(repo).unwrap());
+        let listed = git(repo, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+        assert!(
+            listed
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|path| path == b".cosmon/state/caf\xe9.md"),
+            "the name must be committed byte for byte"
         );
     }
 
@@ -15430,6 +15569,33 @@ mod tests {
         assert!(
             msg.contains("chore(state): track artifacts for task-20260413-art1 (test topic)"),
             "commit message mismatch: {msg}"
+        );
+    }
+
+    /// Linux only: other file systems refuse to create this file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_artifact_whose_name_is_not_utf8_is_committed_as_it_is() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        let mol_id = MoleculeId::new("task-20260410-ffff").unwrap();
+        let mol_dir = repo.join("artifacts");
+        std::fs::create_dir_all(&mol_dir).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.md");
+        std::fs::write(mol_dir.join(name), "text\n").unwrap();
+        let events = repo.join("events.jsonl");
+
+        let committed = commit_molecule_artifacts(repo, &mol_dir, &events, &mol_id, "", &[]);
+        assert!(committed.unwrap(), "the artifact must be committed");
+        let listed = git(repo, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+        assert!(
+            listed
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|path| path == b"artifacts/caf\xe9.md"),
+            "the name must be committed byte for byte"
         );
     }
 

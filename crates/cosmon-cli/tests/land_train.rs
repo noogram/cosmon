@@ -2038,3 +2038,38 @@ paths = ['.worktrees/gen/']"#,
     t.assert_refused_naming(&out, "stale generated files", &t.base);
     t.assert_refused_naming(&out, ".worktrees/gen/new", &t.base);
 }
+
+/// A member moves a formula out of the trusted shell surface. The train is
+/// refused under the path the surface loses, which git leaves out of the diff
+/// when it pairs the two sides of a move.
+#[test]
+fn a_train_moving_a_file_out_of_the_shell_surface_is_refused() {
+    const FORMULA: &str = ".cosmon/formulas/task-work.formula.toml";
+    let fx = Fixture::new("", true);
+    git_ok(&fx.repo, &["config", "diff.renames", "true"]);
+    let granted = fx.cs().arg("trust").output().unwrap();
+    assert!(granted.status.success(), "{}", combined(&granted));
+    let (fx, a, b, _, hb) = two_members(fx);
+    git_ok(&fx.repo, &["checkout", "-q", &format!("feat/{a}")]);
+    fs::create_dir(fx.repo.join("docs")).unwrap();
+    git_ok(&fx.repo, &["mv", FORMULA, "docs/task-work.toml"]);
+    git_ok(&fx.repo, &["commit", "-qm", "move the formula"]);
+    git_ok(&fx.repo, &["checkout", "-q", "main"]);
+    let ha = rev(&fx.repo, &format!("feat/{a}"));
+    let base = rev(&fx.repo, "main");
+    fx.merge_member_into_train(&a);
+    fx.merge_member_into_train(&b);
+    let tip = rev(&fx.repo, "train");
+    let t = Train {
+        fx,
+        a,
+        b,
+        ha,
+        hb,
+        base: base.clone(),
+        tip,
+    };
+
+    t.assert_refused_naming(&t.check(), FORMULA, &base);
+    t.assert_refused_naming(&t.land(), FORMULA, &base);
+}
