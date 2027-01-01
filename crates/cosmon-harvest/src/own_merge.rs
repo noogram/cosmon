@@ -428,4 +428,108 @@ mod tests {
         let by_hand = format!("4567\tmain@{{1798761600}}\tmerge feat/{ID}: Fast-forward");
         assert_eq!(parse_reflog_line(&by_hand, &id()), None);
     }
+
+    /// The minute `at` of the journal lines above, as git counts time.
+    fn minute(at: i64) -> i64 {
+        1_798_761_600 + 60 * at
+    }
+
+    /// Run git at a fixed time, cut off from the machine's configuration.
+    fn git(repo: &Path, at: i64, action: &str, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_DATE", format!("{at} +0000"))
+            .env("GIT_REFLOG_ACTION", action)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// What is unfinished when `cs done` merged at the second `merged_at` and
+    /// the journal holds `lines`, with the merge itself.
+    fn unfinished_after(merged_at: i64, lines: &[String]) -> (Unfinished, OwnMerge) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path();
+        let branch = format!("feat/{ID}");
+        git(repo, minute(0), "", &["init", "-q", "-b", "main"]);
+        let commit = ["commit", "-q", "--allow-empty", "-m", "commit"];
+        git(repo, minute(0), "commit", &commit);
+        git(repo, minute(0), "checkout", &["checkout", "-qb", &branch]);
+        git(repo, minute(0), "commit", &commit);
+        git(repo, minute(0), "checkout", &["checkout", "-q", "main"]);
+        let head = || {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["rev-parse", "main"])
+                .output()
+                .expect("spawn git");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let onto = head();
+        git(
+            repo,
+            merged_at,
+            &reflog_action(&branch, &onto),
+            &["merge", "-q", "--no-ff", "-m", "merge", &branch],
+        );
+        let own = OwnMerge {
+            merge: head(),
+            onto,
+        };
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(&events, lines.join("\n") + "\n").expect("journal");
+        (unfinished(repo, "main", &events, &id()), own)
+    }
+
+    /// The reflog counts in seconds: a verdict written in the second of the
+    /// merge is about that merge, a merge one second later is a newer one.
+    #[test]
+    fn a_passed_gate_settles_the_merges_up_to_its_own_second() {
+        let passed = [dispatched(1), completed(2, "ok")];
+
+        let (found, own) = unfinished_after(minute(2), &passed);
+        assert!(
+            found.unverified.is_empty(),
+            "the verdict is about this merge"
+        );
+        assert_eq!(found.passed, Some(own.merge), "its hook has not run");
+        assert!(!found.journal_owes);
+
+        let (found, own) = unfinished_after(minute(2) + 1, &passed);
+        assert_eq!(found.unverified, [own], "no verdict is about this merge");
+        assert_eq!(found.passed, None);
+    }
+
+    /// When a newer merge shares the second of an older verdict, the reflog
+    /// cannot tell them apart. The dispatch of the newer one is still open.
+    #[test]
+    fn a_newer_merge_in_the_second_of_an_older_verdict_still_owes_its_gate() {
+        let lines = [dispatched(1), completed(2, "ok"), dispatched(2)];
+        let (found, _) = unfinished_after(minute(2), &lines);
+        assert!(found.journal_owes);
+    }
+
+    /// A refused merge that was undone is not on the base. When it is there
+    /// again, somebody brought it back, and no gate has passed on it.
+    #[test]
+    fn an_undone_merge_that_is_back_on_the_base_is_unverified() {
+        let undone = format!("error:cause; {BASE_RESTORED}");
+        let lines = [dispatched(1), completed(3, &undone)];
+        let (found, own) = unfinished_after(minute(2), &lines);
+        assert_eq!(found.unverified, [own]);
+        assert_eq!(found.passed, None);
+    }
 }

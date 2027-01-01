@@ -1681,6 +1681,18 @@ impl InterruptedGate {
     /// run on it exits with the code in `signals/verdict`. Every run adds a
     /// line to `signals/gate-runs`, every `post_merge` one to `signals/hooks`.
     fn new() -> Self {
+        let galaxy = Self::prepared(|_, _| {});
+        assert_eq!(
+            galaxy.rev("main^1"),
+            galaxy.base,
+            "fixture: the merge must sit directly on the base"
+        );
+        galaxy
+    }
+
+    /// [`Self::new`] with a step before the first run, given the repository and
+    /// the worker's branch. It must leave `main` checked out.
+    fn prepared(prepare: impl FnOnce(&Path, &str)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("galaxy");
         let signals = tmp.path().join("signals");
@@ -1713,6 +1725,7 @@ impl InterruptedGate {
         );
         let mol_id = nucleate_terminal(&repo);
         let (branch, base) = stage_clean_merge(&repo, &mol_id);
+        prepare(&repo, &branch);
         let galaxy = Self {
             _tmp: tmp,
             repo,
@@ -1752,8 +1765,8 @@ impl InterruptedGate {
         child.wait().unwrap();
         fs::write(self.signals.join("release"), "").unwrap();
         assert_eq!(
-            self.rev("main^1"),
-            self.base,
+            self.rev("main^2"),
+            self.rev(&self.branch),
             "fixture: the killed run must have left its merge on the base"
         );
         assert!(self.merged_at().is_null(), "fixture: nothing is stamped");
@@ -1787,15 +1800,24 @@ impl InterruptedGate {
         fs::read_to_string(self.signals.join(signal)).map_or(0, |body| body.lines().count())
     }
 
-    /// The results of this molecule's `merge_completed` events, in order.
-    fn merge_results(&self) -> Vec<String> {
+    /// This molecule's merge events, in the order of the journal.
+    fn merge_events(&self) -> Vec<serde_json::Value> {
         fs::read_to_string(self.repo.join(".cosmon/state/events.jsonl"))
             .unwrap()
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| {
-                event["type"] == "merge_completed" && event["molecule"] == self.mol_id.as_str()
+                (event["type"] == "merge_dispatched" || event["type"] == "merge_completed")
+                    && event["molecule"] == self.mol_id.as_str()
             })
+            .collect()
+    }
+
+    /// The results of this molecule's `merge_completed` events, in order.
+    fn merge_results(&self) -> Vec<String> {
+        self.merge_events()
+            .iter()
+            .filter(|event| event["type"] == "merge_completed")
             .map(|event| event["result"].as_str().unwrap_or_default().to_owned())
             .collect()
     }
@@ -1934,4 +1956,127 @@ fn a_run_that_died_after_its_gate_passed_is_finished_without_a_second_gate() {
     assert_eq!(g.lines("hooks"), 1, "the hook is still owed: {report}");
     assert!(!g.merged_at().is_null(), "{report}");
     assert!(!report.contains("landed_outside_cs_done"), "{report}");
+}
+
+/// The gate refused the merge and the merge was undone. Bringing that same
+/// merge back, as a pull does when somebody had pushed it, does not make it a
+/// landing by somebody else: its gate still has not passed.
+#[test]
+fn a_refused_merge_brought_back_to_the_base_still_owes_its_gate() {
+    let g = InterruptedGate::new();
+    let merge = g.rev("main");
+    let refused = g.rerun("7");
+    assert!(!refused.status.success(), "{}", all_output(&refused));
+    assert_eq!(g.rev("main"), g.base, "fixture: the merge was undone");
+
+    git_ok(&g.repo, &["merge", "-q", "--ff-only", &merge]);
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+    assert!(
+        !rerun.status.success(),
+        "the molecule was closed on the merge its gate refused: {report}"
+    );
+    assert_eq!(g.lines("gate-runs"), 3, "the gate must run again: {report}");
+    assert!(g.merged_at().is_null(), "{report}");
+    assert!(!g.rev(&g.branch).is_empty(), "the branch must stay");
+}
+
+/// The galaxy tracks its journal and the worker's branch changed it, so the
+/// merge wrote that file. A line appended by the rerun would be a local edit of
+/// it and would stop the rerun from undoing the merge. The dispatch of the
+/// killed run still stands, and the verdict of the rerun answers it.
+#[test]
+fn a_rerun_does_not_block_its_own_undo_when_the_merge_wrote_the_journal() {
+    let g = InterruptedGate::prepared(|repo, branch| {
+        let journal = ".cosmon/state/events.jsonl";
+        git_ok(repo, &["add", "-f", journal]);
+        git_ok(repo, &["commit", "-qm", "track the journal"]);
+        git_ok(repo, &["checkout", "-q", branch]);
+        git_ok(repo, &["rebase", "-q", "main"]);
+        let lines = fs::read_to_string(repo.join(journal)).unwrap();
+        let mut added: serde_json::Value =
+            serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+        added["emitter_id"] = "written-by-the-worker".into();
+        fs::write(repo.join(journal), format!("{added}\n{lines}")).unwrap();
+        git_ok(repo, &["commit", "-qam", "worker journal line"]);
+        git_ok(repo, &["checkout", "-q", "main"]);
+    });
+    let onto = g.rev("main^1");
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+
+    assert!(!rerun.status.success(), "{report}");
+    assert_eq!(g.lines("gate-runs"), 2, "{report}");
+    assert_eq!(
+        g.rev("main"),
+        onto,
+        "the rerun must be able to undo the merge: {report}"
+    );
+    let events = g.merge_events();
+    let kinds: Vec<_> = events.iter().map(|event| &event["type"]).collect();
+    assert_eq!(
+        kinds,
+        ["merge_dispatched", "merge_completed"],
+        "one dispatch, answered once: {report}"
+    );
+    assert_eq!(
+        events[1]["causal_parent"], events[0]["seq"],
+        "the verdict must name the dispatch it answers: {report}"
+    );
+}
+
+/// A run that died before it merged, then a landing by hand, then somebody
+/// else's Rust file outside every workspace member. Nothing on the base is
+/// wrong, but the owed gate covers that file and the cargo check cannot. The
+/// refusal must name a way out, and that way out must work.
+#[test]
+fn an_owed_gate_that_cannot_check_a_file_names_a_way_out_that_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo_with_config(repo, "");
+    let mol_id = nucleate_terminal(repo);
+    let (branch, _) = stage_clean_merge(repo, &mol_id);
+
+    let events = repo.join(".cosmon/state/events.jsonl");
+    let journal = fs::read_to_string(&events).unwrap();
+    let last: serde_json::Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    let dispatched = serde_json::json!({
+        "seq": last["seq"].as_u64().unwrap() + 1,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "type": "merge_dispatched",
+        "molecule": mol_id.as_str(),
+        "branch": branch.as_str(),
+    });
+    fs::write(&events, format!("{journal}{dispatched}\n")).unwrap();
+
+    git_ok(repo, &["merge", "-q", "--no-ff", "--no-edit", &branch]);
+    fs::create_dir_all(repo.join("outside")).unwrap();
+    fs::write(repo.join("outside/other.rs"), "pub fn other() {}\n").unwrap();
+    git_ok(repo, &["add", "outside"]);
+    git_ok(repo, &["commit", "-qm", "somebody else's file"]);
+
+    let done = || {
+        cs_isolated(repo)
+            .args(["done", &mol_id, "--no-auto-propel"])
+            .output()
+            .unwrap()
+    };
+    let refused = done();
+    let report = all_output(&refused);
+    assert!(!refused.status.success(), "{report}");
+    assert!(report.contains("outside/other.rs"), "{report}");
+    assert!(
+        report.contains("[gates].integrity_command") && report.contains("cs trust"),
+        "the refusal must name a way out: {report}"
+    );
+
+    let config = repo.join(".cosmon/config.toml");
+    let declared = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{declared}\n[gates]\nintegrity_command = 'test -f outside/other.rs'\n"),
+    )
+    .unwrap();
+    let closed = done();
+    assert!(closed.status.success(), "{}", all_output(&closed));
 }
