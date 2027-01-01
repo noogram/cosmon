@@ -76,6 +76,8 @@ pub mod base_branch;
 pub mod done_authority;
 // The jailed-`sh` seam for repository-supplied hook commands.
 pub mod egress_delegate;
+// Every list of paths read from git, byte for byte.
+mod git_paths;
 // The census of everywhere `cs` can put text in a worker's composer
 // (COSMON #26 residual).
 //
@@ -89,6 +91,9 @@ pub mod injection_provenance;
 // The lineage trailers (`Mol-Id`, `Mission-Id`, `Depends-On`, `Base-Sync`)
 // a completion merge stamps onto its merge commit.
 pub mod lineage;
+// What an earlier `cs done` left unfinished on the base: the merge whose gate
+// never passed, told apart from a landing by somebody else.
+mod own_merge;
 // Paths and identifiers the transaction resolves from a `HarvestContext`.
 pub mod paths;
 // The pilot-lease gesture guard: on a leased mission, only the holder may

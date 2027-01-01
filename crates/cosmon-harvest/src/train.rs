@@ -781,19 +781,8 @@ fn check_shell_surface(
     train_base: &str,
     tip: &str,
 ) -> anyhow::Result<()> {
-    let out = git(repo_root)
-        .args(["diff", "-z", "--name-only", train_base, tip])
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git diff {train_base} {tip} failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let changed: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let changed = crate::git_paths::changed(git(repo_root), [train_base, tip])
+        .map_err(|e| anyhow::anyhow!("git diff {train_base} {tip} failed: {e}"))?;
     if changed.is_empty() {
         return Ok(());
     }
@@ -1208,7 +1197,8 @@ fn expand_split_index(repo_root: &Path, scratch: &Path, index: &Path) -> anyhow:
     Ok(())
 }
 
-fn git_path(repo_root: &Path, option: &[&str]) -> anyhow::Result<PathBuf> {
+/// A path git answers with, such as the index, byte for byte.
+pub(crate) fn git_path(repo_root: &Path, option: &[&str]) -> anyhow::Result<PathBuf> {
     let out = git(repo_root)
         .args(["rev-parse", "--path-format=absolute"])
         .args(option)

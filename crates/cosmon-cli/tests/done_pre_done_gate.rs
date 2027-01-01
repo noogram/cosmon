@@ -53,6 +53,9 @@ fn cs_isolated(repo: &Path) -> Command {
     let mut cmd = cs();
     cmd.env("COSMON_STATE_DIR", &state_dir)
         .env("COSMON_CONFIG", &config_path)
+        // A cargo configuration may send build files to a shared cache. The
+        // gate's `cargo check` must leave nothing outside this repository.
+        .env("CARGO_BUILD_BUILD_DIR", repo.join("target"))
         .current_dir(&state_dir);
     cmd
 }
@@ -1656,5 +1659,518 @@ fn rollback_never_discards_a_commit_it_did_not_write() {
             .status
             .success(),
         "the worker branch must be preserved"
+    );
+}
+
+/// How long a test waits for a process it started. A run that needs longer is
+/// reported as a failure, never waited for.
+const PROCESS_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A galaxy whose first `cs done` was killed while its gate ran, so the merge
+/// is on the base and nobody knows whether it is sound.
+struct InterruptedGate {
+    _tmp: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    /// Outside the repository, so it never shows up as a local change.
+    signals: std::path::PathBuf,
+    mol_id: String,
+    branch: String,
+    /// The base before the first `cs done`.
+    base: String,
+}
+
+impl InterruptedGate {
+    /// The gate waits on its first run until it is released. From the second
+    /// run on it exits with the code in `signals/verdict`. Every run adds a
+    /// line to `signals/gate-runs`, every `post_merge` one to `signals/hooks`.
+    fn new() -> Self {
+        let galaxy = Self::prepared(|_, _| {});
+        assert_eq!(
+            galaxy.rev("main^1"),
+            galaxy.base,
+            "fixture: the merge must sit directly on the base"
+        );
+        galaxy
+    }
+
+    /// [`Self::new`] with a step before the first run, given the repository and
+    /// the worker's branch. It must leave `main` checked out.
+    fn prepared(prepare: impl FnOnce(&Path, &str)) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("galaxy");
+        let signals = tmp.path().join("signals");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&signals).unwrap();
+        let gate = tmp.path().join("gate.sh");
+        fs::write(
+            &gate,
+            format!(
+                "cd '{}' || exit 9\n\
+                 echo run >> gate-runs\n\
+                 if [ ! -e first ]; then\n\
+                 \ttouch first\n\
+                 \ti=0\n\
+                 \twhile [ ! -e release ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 \texit 0\n\
+                 fi\n\
+                 exit \"$(cat verdict)\"\n",
+                signals.display()
+            ),
+        )
+        .unwrap();
+        setup_repo_with_config(
+            &repo,
+            &format!(
+                "\n[gates]\nintegrity_command = 'sh \"{}\"'\n\n[hooks]\npost_merge = 'echo ran >> \"{}\"'\n",
+                gate.display(),
+                signals.join("hooks").display()
+            ),
+        );
+        let mol_id = nucleate_terminal(&repo);
+        let (branch, base) = stage_clean_merge(&repo, &mol_id);
+        prepare(&repo, &branch);
+        let galaxy = Self {
+            _tmp: tmp,
+            repo,
+            signals,
+            mol_id,
+            branch,
+            base,
+        };
+        galaxy.kill_the_first_run_during_its_gate();
+        galaxy
+    }
+
+    fn kill_the_first_run_during_its_gate(&self) {
+        // The gate outlives the killed `cs done`; with a pipe it would keep
+        // the output open, so the output goes to a file.
+        let log = fs::File::create(self.signals.join("first-run.log")).unwrap();
+        let mut child = cs_isolated(&self.repo)
+            .args(["done", &self.mol_id, "--no-auto-propel"])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !self.signals.join("first").exists() {
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || started.elapsed() >= PROCESS_BOUND {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the first run never reached its gate ({ended:?}): {}",
+                    fs::read_to_string(self.signals.join("first-run.log")).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::write(self.signals.join("release"), "").unwrap();
+        assert_eq!(
+            self.rev("main^2"),
+            self.rev(&self.branch),
+            "fixture: the killed run must have left its merge on the base"
+        );
+        assert!(self.merged_at().is_null(), "fixture: nothing is stamped");
+    }
+
+    fn rerun(&self, verdict: &str) -> std::process::Output {
+        fs::write(self.signals.join("verdict"), verdict).unwrap();
+        cs_isolated(&self.repo)
+            .args(["done", &self.mol_id, "--no-auto-propel"])
+            .output()
+            .unwrap()
+    }
+
+    fn rev(&self, spec: &str) -> String {
+        String::from_utf8_lossy(&git(&self.repo, &["rev-parse", "--verify", spec]).stdout)
+            .trim()
+            .to_owned()
+    }
+
+    fn merged_at(&self) -> serde_json::Value {
+        let state = self
+            .repo
+            .join(".cosmon/state/fleets/default/molecules")
+            .join(&self.mol_id)
+            .join("state.json");
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        state["merged_at"].clone()
+    }
+
+    fn lines(&self, signal: &str) -> usize {
+        fs::read_to_string(self.signals.join(signal)).map_or(0, |body| body.lines().count())
+    }
+
+    /// The results of this molecule's `merge_completed` events, in order.
+    fn merge_results(&self) -> Vec<String> {
+        fs::read_to_string(self.repo.join(".cosmon/state/events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["type"] == "merge_completed" && event["molecule"] == self.mol_id.as_str()
+            })
+            .map(|event| event["result"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
+fn all_output(out: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A `cs done` killed during its gate leaves its merge on the base. The next
+/// one owes that merge the gate, and undoes it when the gate refuses.
+#[test]
+fn a_rerun_after_an_interrupted_gate_runs_it_and_undoes_the_merge_it_refuses() {
+    let g = InterruptedGate::new();
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+
+    assert!(
+        !rerun.status.success(),
+        "a merge whose gate never passed was closed: {report}"
+    );
+    assert_eq!(g.lines("gate-runs"), 2, "the gate must run again: {report}");
+    assert!(g.merged_at().is_null(), "{report}");
+    assert_eq!(g.rev("main"), g.base, "the base must be back: {report}");
+    assert!(
+        !g.repo.join("worker.txt").exists(),
+        "the worker's file must leave the checkout: {report}"
+    );
+    assert!(!g.rev(&g.branch).is_empty(), "the branch must stay");
+    assert!(
+        g.merge_results().iter().all(|r| !r.starts_with("ok")),
+        "the journal claims a verified merge: {:?}",
+        g.merge_results()
+    );
+    assert_eq!(g.lines("hooks"), 0, "nothing landed, nothing to deploy");
+    assert!(
+        !report.contains("landed_outside_cs_done"),
+        "cosmon's own merge was attributed to somebody else: {report}"
+    );
+}
+
+#[test]
+fn a_rerun_after_an_interrupted_gate_closes_the_molecule_once_the_gate_passes() {
+    let g = InterruptedGate::new();
+    let merge = g.rev("main");
+    let rerun = g.rerun("0");
+    let report = all_output(&rerun);
+
+    assert!(rerun.status.success(), "{report}");
+    assert_eq!(
+        g.lines("gate-runs"),
+        2,
+        "the molecule was closed without its gate: {report}"
+    );
+    assert_eq!(
+        g.lines("hooks"),
+        1,
+        "the deploy the killed run owed must happen once: {report}"
+    );
+    assert_eq!(g.rev("main"), merge, "the merge is kept, not repeated");
+    assert!(!g.merged_at().is_null(), "{report}");
+    assert_eq!(g.merge_results(), ["ok"], "{report}");
+    assert!(g.rev(&g.branch).is_empty(), "teardown deletes the branch");
+    assert!(!report.contains("landed_outside_cs_done"), "{report}");
+}
+
+/// Somebody committed on top of the unverified merge. The gate still runs; a
+/// refusal must not discard that commit, and the next run asks again.
+#[test]
+fn a_refusal_on_rerun_keeps_a_commit_made_on_top_of_the_merge() {
+    let g = InterruptedGate::new();
+    fs::write(g.repo.join("foreign.txt"), "foreign\n").unwrap();
+    git_ok(&g.repo, &["add", "foreign.txt"]);
+    git_ok(&g.repo, &["commit", "-qm", "foreign writer"]);
+    let foreign = g.rev("main");
+
+    for run in 2..=3 {
+        let rerun = g.rerun("7");
+        let report = all_output(&rerun);
+        assert!(!rerun.status.success(), "run {run}: {report}");
+        assert_eq!(g.lines("gate-runs"), run, "run {run}: {report}");
+        assert_eq!(g.rev("main"), foreign, "run {run}: {report}");
+        assert!(report.contains("NOT rolled back"), "run {run}: {report}");
+        assert!(g.merged_at().is_null(), "run {run}: {report}");
+    }
+
+    let rerun = g.rerun("0");
+    assert!(rerun.status.success(), "{}", all_output(&rerun));
+    assert!(!g.merged_at().is_null());
+}
+
+/// Without a reflog git cannot prove whose merge it is. The journal still
+/// shows a run that never finished, so the gate runs; its refusal leaves the
+/// base alone instead of undoing a merge that may be somebody else's.
+#[test]
+fn without_a_reflog_the_gate_runs_and_its_refusal_leaves_the_base_alone() {
+    let g = InterruptedGate::new();
+    let merge = g.rev("main");
+    fs::remove_file(g.repo.join(".git/logs/refs/heads/main")).unwrap();
+
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+    assert!(!rerun.status.success(), "{report}");
+    assert_eq!(g.lines("gate-runs"), 2, "{report}");
+    assert_eq!(g.rev("main"), merge, "{report}");
+    assert!(report.contains("NOT rolled back"), "{report}");
+    assert!(g.merged_at().is_null(), "{report}");
+}
+
+/// The gate passed and the run died before it stamped the molecule. What is
+/// still owed is the hook and the stamp, not the gate.
+#[test]
+fn a_run_that_died_after_its_gate_passed_is_finished_without_a_second_gate() {
+    let g = InterruptedGate::new();
+    let events = g.repo.join(".cosmon/state/events.jsonl");
+    let journal = fs::read_to_string(&events).unwrap();
+    let dispatched = journal
+        .lines()
+        .rfind(|line| line.contains("\"merge_dispatched\""))
+        .unwrap();
+    let mut passed: serde_json::Value = serde_json::from_str(dispatched).unwrap();
+    passed["type"] = "merge_completed".into();
+    passed["result"] = "ok".into();
+    passed["seq"] = (passed["seq"].as_u64().unwrap() + 1).into();
+    passed["timestamp"] = chrono::Utc::now().to_rfc3339().into();
+    fs::write(&events, format!("{journal}{passed}\n")).unwrap();
+
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+    assert!(rerun.status.success(), "{report}");
+    assert_eq!(g.lines("gate-runs"), 1, "the gate had passed: {report}");
+    assert_eq!(g.lines("hooks"), 1, "the hook is still owed: {report}");
+    assert!(!g.merged_at().is_null(), "{report}");
+    assert!(!report.contains("landed_outside_cs_done"), "{report}");
+}
+
+/// The gate refused the merge and the merge was undone. Bringing that same
+/// merge back, as a pull does when somebody had pushed it, does not make it a
+/// landing by somebody else: its gate still has not passed.
+#[test]
+fn a_refused_merge_brought_back_to_the_base_still_owes_its_gate() {
+    let g = InterruptedGate::new();
+    let merge = g.rev("main");
+    let refused = g.rerun("7");
+    assert!(!refused.status.success(), "{}", all_output(&refused));
+    assert_eq!(g.rev("main"), g.base, "fixture: the merge was undone");
+
+    git_ok(&g.repo, &["merge", "-q", "--ff-only", &merge]);
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+    assert!(
+        !rerun.status.success(),
+        "the molecule was closed on the merge its gate refused: {report}"
+    );
+    assert_eq!(g.lines("gate-runs"), 3, "the gate must run again: {report}");
+    assert!(g.merged_at().is_null(), "{report}");
+    assert!(!g.rev(&g.branch).is_empty(), "the branch must stay");
+}
+
+/// The galaxy tracks its journal and the worker's branch changed it, so the
+/// merge wrote that file. Every `cs done` appends to it before it reaches the
+/// undo, which is then refused: nothing is lost, and a rerun would end the same
+/// way. The message must give only the commands that undo the merge, and they
+/// must work.
+#[test]
+fn a_refused_merge_that_wrote_the_journal_is_undone_by_hand_not_by_a_rerun() {
+    let journal = ".cosmon/state/events.jsonl";
+    let g = InterruptedGate::prepared(|repo, branch| {
+        git_ok(repo, &["add", "-f", journal]);
+        git_ok(repo, &["commit", "-qm", "track the journal"]);
+        git_ok(repo, &["checkout", "-q", branch]);
+        git_ok(repo, &["rebase", "-q", "main"]);
+        let lines = fs::read_to_string(repo.join(journal)).unwrap();
+        let mut added: serde_json::Value =
+            serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+        added["emitter_id"] = "written-by-the-worker".into();
+        fs::write(repo.join(journal), format!("{added}\n{lines}")).unwrap();
+        git_ok(repo, &["commit", "-qam", "worker journal line"]);
+        git_ok(repo, &["checkout", "-q", "main"]);
+    });
+    let merge = g.rev("main");
+    let onto = g.rev("main^1");
+    let rerun = g.rerun("7");
+    let report = all_output(&rerun);
+
+    assert!(!rerun.status.success(), "{report}");
+    assert_eq!(g.lines("gate-runs"), 2, "{report}");
+    assert_eq!(g.rev("main"), merge, "the merge must stay: {report}");
+    assert!(g.merged_at().is_null(), "{report}");
+    assert!(
+        report.contains("NOT rolled back") && report.contains(journal),
+        "the message must name the journal as what is in the way: {report}"
+    );
+    assert!(
+        !report.contains("runs the gate again"),
+        "a rerun fails each time and must not be offered: {report}"
+    );
+    assert!(
+        report.contains("appending to its journal"),
+        "the message must say why a rerun does not help: {report}"
+    );
+    assert!(
+        report.contains("`git stash push -- <files>`")
+            && report.contains(&format!("`git reset --keep {onto}`")),
+        "the message must say what to do by hand: {report}"
+    );
+
+    git_ok(&g.repo, &["stash", "push", "-q", "--", journal]);
+    git_ok(&g.repo, &["reset", "-q", "--keep", &onto]);
+    assert_eq!(g.rev("main"), onto, "the base must be back");
+    assert!(
+        !g.repo.join("worker.txt").exists(),
+        "the worker's file must leave the checkout"
+    );
+    assert!(!g.rev(&g.branch).is_empty(), "the branch must stay");
+}
+
+/// A run that died before it merged, then a landing by hand, then somebody
+/// else's Rust file outside every workspace member. Nothing on the base is
+/// wrong, but the owed gate covers that file and the cargo check cannot. The
+/// refusal must name a way out, and that way out must work.
+#[test]
+fn an_owed_gate_that_cannot_check_a_file_names_a_way_out_that_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo_with_config(repo, "");
+    let mol_id = nucleate_terminal(repo);
+    let (branch, _) = stage_clean_merge(repo, &mol_id);
+
+    let events = repo.join(".cosmon/state/events.jsonl");
+    let journal = fs::read_to_string(&events).unwrap();
+    let last: serde_json::Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    let dispatched = serde_json::json!({
+        "seq": last["seq"].as_u64().unwrap() + 1,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "type": "merge_dispatched",
+        "molecule": mol_id.as_str(),
+        "branch": branch.as_str(),
+    });
+    fs::write(&events, format!("{journal}{dispatched}\n")).unwrap();
+
+    git_ok(repo, &["merge", "-q", "--no-ff", "--no-edit", &branch]);
+    fs::create_dir_all(repo.join("outside")).unwrap();
+    fs::write(repo.join("outside/other.rs"), "pub fn other() {}\n").unwrap();
+    git_ok(repo, &["add", "outside"]);
+    git_ok(repo, &["commit", "-qm", "somebody else's file"]);
+
+    let done = || {
+        cs_isolated(repo)
+            .args(["done", &mol_id, "--no-auto-propel"])
+            .output()
+            .unwrap()
+    };
+    let refused = done();
+    let report = all_output(&refused);
+    assert!(!refused.status.success(), "{report}");
+    assert!(report.contains("outside/other.rs"), "{report}");
+    assert!(
+        report.contains("[gates].integrity_command") && report.contains("cs trust"),
+        "the refusal must name a way out: {report}"
+    );
+
+    let config = repo.join(".cosmon/config.toml");
+    let declared = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{declared}\n[gates]\nintegrity_command = 'test -f outside/other.rs'\n"),
+    )
+    .unwrap();
+    let closed = done();
+    assert!(closed.status.success(), "{}", all_output(&closed));
+}
+
+/// The worker moves a module from `app` to `lib` and leaves `mod` behind in
+/// `app`. Only `app` is broken, so the gate refuses only if it looks at the
+/// crate that lost the file and not just at the one that gained it.
+#[test]
+fn a_module_moved_between_crates_puts_the_crate_it_left_through_the_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo, None);
+    git_ok(repo, &["config", "diff.renames", "true"]);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("app/src/lib.rs"), "pub mod moved;\n").unwrap();
+    fs::write(repo.join("app/src/moved.rs"), "pub fn moved() {}\n").unwrap();
+    fs::create_dir_all(repo.join("lib/src")).unwrap();
+    fs::write(
+        repo.join("lib/Cargo.toml"),
+        "[package]\nname = \"done-gate-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("lib/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let mol_id = nucleate_terminal(repo);
+    git_ok(repo, &["add", "lib"]);
+    let (branch, _) = stage_clean_merge(repo, &mol_id);
+    git_ok(repo, &["checkout", "-q", &branch]);
+    git_ok(repo, &["mv", "app/src/moved.rs", "lib/src/moved.rs"]);
+    fs::write(repo.join("lib/src/lib.rs"), "pub mod moved;\n").unwrap();
+    git_ok(repo, &["commit", "-qam", "move the module to lib"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .output()
+        .expect("cs done");
+    let text = all_output(&out);
+    assert!(
+        !out.status.success(),
+        "app no longer compiles, so the merge must be refused: {text}"
+    );
+    assert!(
+        text.contains("cargo check") && text.contains("done-gate-fixture"),
+        "the gate must be what refused, on the crate that lost the file: {text}"
+    );
+    assert!(
+        !git(repo, &["cat-file", "-e", "main:lib/src/moved.rs"])
+            .status
+            .success(),
+        "the merge must be undone: {text}"
+    );
+}
+
+/// Renaming a crate removes every source of its old directory. Those sources
+/// belong to no crate any more, which must not read as a crate left unchecked.
+#[test]
+fn a_renamed_crate_still_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo, None);
+    let mol_id = nucleate_terminal(repo);
+    let (branch, _) = stage_clean_merge(repo, &mol_id);
+    git_ok(repo, &["checkout", "-q", &branch]);
+    git_ok(repo, &["mv", "app", "application"]);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"application\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    git_ok(repo, &["commit", "-qam", "rename the crate"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .output()
+        .expect("cs done");
+    let text = all_output(&out);
+    assert!(out.status.success(), "a renamed crate must land: {text}");
+    assert!(
+        git(repo, &["cat-file", "-e", "main:application/src/lib.rs"])
+            .status
+            .success(),
+        "{text}"
     );
 }
