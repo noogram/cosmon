@@ -5575,6 +5575,20 @@ mod tests {
         assert_eq!(back, evt);
     }
 
+    /// Lines written before the verdict became optional carry it in every
+    /// repository, and must load as they are.
+    #[test]
+    fn a_hook_that_ran_reads_with_and_without_a_deploy_verdict() {
+        for line in [
+            serde_json::json!({ "disposition": "ran", "exit_code": 0 }),
+            serde_json::json!({ "disposition": "ran", "exit_code": 0, "deploy_verified": true }),
+            serde_json::json!({ "disposition": "ran", "exit_code": 3, "deploy_verified": false }),
+        ] {
+            let read: PostMergeHookResult = serde_json::from_value(line.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), line);
+        }
+    }
+
     #[test]
     fn emitter_kind_unknown_string_falls_back_to_unknown() {
         // Forward-compatibility: a future writer using a vocabulary this
