@@ -885,10 +885,11 @@ impl PublishIdentityConfig {
 /// say X") fails by construction; the deterministic merge gate is the
 /// structural floor that does not.
 ///
-/// `cs done` reads every file matched by `publish_globs` in the merged
-/// tree, case-folds it, and aborts the merge if any `forbidden_substrings`
-/// entry appears. Both lists are matched as literal (case-folded)
-/// substrings — same obvious-to-a-tired-agent rule as the remote guard.
+/// `cs done` reads the files the landing brought among those `publish_globs`
+/// matches, case-folds them, and refuses to close the molecule if any
+/// `forbidden_substrings` entry appears; the merge stays on the base. The
+/// entries are matched as literal (case-folded) substrings — same
+/// obvious-to-a-tired-agent rule as the remote guard.
 ///
 /// **Scope is intentionally NARROW** — only files matched by
 /// `publish_globs`, never a `grep -r` of the whole tree. Internal docs
