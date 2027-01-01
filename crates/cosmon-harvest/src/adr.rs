@@ -379,6 +379,30 @@ mod tests {
         assert_eq!(plan[0].new_number, 121);
     }
 
+    /// The branch's `118` is free on the base. Giving that number to the file
+    /// that collides would move a second ADR nobody asked to move.
+    #[test]
+    fn a_free_number_is_kept_when_another_file_collides() {
+        let added = ["117-a.md", "118-b.md"].map(str::to_owned);
+        let plan = plan_renumber(&[1, 117], &added);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert_eq!(plan[0].old_path, "117-a.md");
+        assert_eq!(plan[0].new_path, "119-a.md");
+    }
+
+    /// `117-a` collides with the base and `118-c` with its neighbour. `118-b`
+    /// lies between them and keeps the number it holds.
+    #[test]
+    fn a_free_number_between_two_collisions_is_kept() {
+        let added = ["117-a.md", "118-b.md", "118-c.md"].map(str::to_owned);
+        let plan = plan_renumber(&[1, 117], &added);
+        let moves: Vec<(&str, &str)> = plan
+            .iter()
+            .map(|p| (p.old_path.as_str(), p.new_path.as_str()))
+            .collect();
+        assert_eq!(moves, [("117-a.md", "119-a.md"), ("118-c.md", "120-c.md")]);
+    }
+
     #[test]
     fn plan_is_noop_when_no_collision() {
         let base = vec![1, 2, 117, 118, 119];
