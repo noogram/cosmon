@@ -293,3 +293,40 @@ Falsifiers (`crates/cosmon-cli/tests/done_already_landed_no_gate.rs`):
 `a_real_merge_by_cs_done_with_fresh_trust_runs_the_gate`,
 `post_merge_hook_runs_after_a_real_merge_and_not_after_an_already_landed_closure`,
 `pre_done_under_stale_trust_is_refused_with_its_own_wording`.
+
+## Amendment 2027-01-01 — A merge by an earlier `cs done` still owes its gate
+
+The amendment of 2026-11-17 stands: a branch landed outside `cs done` gets no
+gate. This note says which landings are outside. Until now every branch found on
+the base counted, including one that `cs done` had merged itself before it was
+killed during the gate, or whose refused merge it could not undo.
+
+- **Evidence.** `cs done` merges with the reflog action
+  `cs done <molecule> onto <previous base>`. Git writes that entry together with
+  the ref, and a landing by hand does not carry it. The event journal is the
+  second record: a `merge_dispatched` with no `merge_completed`, or a completion
+  saying that the merge stayed on the base.
+- **Rule.** The gate runs when the base holds such a merge of this molecule that
+  is later than its last passed or undone gate, or when the journal shows a run
+  without a verdict. It also runs when a journal line about the molecule cannot
+  be read. Otherwise the landing is outside `cs done`.
+- **What runs.** The #109 surface check and the cascade, over the range from the
+  base before the oldest such merge to HEAD. Without a reflog entry the range
+  starts at the first parent of the landing commit, else at the fork point, else
+  it covers every file. Then `merge_completed`, `merged_at`, the `post_merge`
+  hook and the teardown.
+- **Refusal.** The merge is undone only when the base holds exactly the merge the
+  reflog names. Otherwise the base is left alone, and the next run asks again.
+- **Gate passed, closure missing.** A run that died between the two is finished
+  without a second gate; the hook it had not reached runs.
+- **Limits.** A landing by hand after a `cs done` that died before it merged gets
+  a gate it did not need. A merge made by a release without the reflog entry is
+  gated on the strength of the journal and never undone automatically. On such a
+  rerun the surface is read from the merged tree, so a delegated script the merge
+  deleted is not named.
+
+Falsifiers: `a_rerun_after_an_interrupted_gate_runs_it_and_undoes_the_merge_it_refuses`
+and its neighbours in `crates/cosmon-cli/tests/done_pre_done_gate.rs`,
+`a_rerun_after_a_refused_rollback_runs_the_gate_again_and_undoes_the_merge` in
+`done_rollback_scope.rs`, and the two landings by hand after a `cs done` in
+`done_already_landed_no_gate.rs`.

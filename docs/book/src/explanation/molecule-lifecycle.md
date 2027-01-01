@@ -149,9 +149,23 @@ If a file the merge wrote was edited while the gate ran, undoing the merge
 would lose that edit. `cs done` then moves nothing: the merge stays on the
 base, the report says `NOT rolled back`, names the files, and gives the two
 commands that finish the rollback by hand (`git stash push`, then
-`git reset --keep`). Run them before rerunning `cs done <id>`, which would
-otherwise find the branch already on the base and close the molecule without
-running the gate.
+`git reset --keep`). You can also put the edits aside and rerun
+`cs done <id>`: it runs the gate again and undoes the merge if the gate refuses.
+
+A merge made by `cs done` is never closed without its gate. If `cs done` is
+killed while the gate runs, its merge stays on the base. The next
+`cs done <id>` recognizes that merge, runs the shell-surface check and the gate
+over what it brought, and then closes the molecule or undoes the merge. The
+action list names the merge as `merged_by_an_earlier_cs_done`. If somebody
+committed on top of it meanwhile, a refusal leaves the base as it is and says
+so. A branch that somebody else landed still gets no gate.
+
+If git merges the files but cannot write the commit, because a hook or a
+signature refused, `cs done` aborts that merge. If a merge is already in
+progress in the base checkout, `cs done` names it, changes nothing and exits
+with code **1**. Only commits present when `cs done` made its checks are merged:
+a commit added to the branch later stays there, `cs done` exits with code **1**,
+and a rerun checks and merges it.
 
 The molecule stays harvestable: its status is unchanged, and its branch,
 worktree, and tmux session are preserved. Fix the cause of the gate refusal on
