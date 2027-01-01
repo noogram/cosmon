@@ -6689,9 +6689,16 @@ const STATE_DIR: &str = ".cosmon/state/";
 /// refuse one file of many, or the commit once all of them are staged, and the
 /// operator's index must not keep the part that was done.
 fn commit_state_dir_changes(repo_root: &Path, message: &str) -> anyhow::Result<bool> {
-    // Short-circuit when `.cosmon/state/` has no pending changes.
+    // Short-circuit when `.cosmon/state/` has no pending changes. New files
+    // count, also where `status.showUntrackedFiles` hides them.
     let status = git_on_index(repo_root, None)
-        .args(["status", "--porcelain", "--", STATE_DIR])
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            STATE_DIR,
+        ])
         .output()?;
     anyhow::ensure!(
         status.status.success(),

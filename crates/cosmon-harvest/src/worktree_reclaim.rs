@@ -569,6 +569,10 @@ impl WorktreeObservationPort for GitWorktreeObserver<'_> {
 /// fail-open each — an empty list on a failed `git status`, and a warning
 /// followed by removal. Two copies of a safety question drift; this is one
 /// copy, and its failure arm is a value the caller cannot mistake for clean.
+///
+/// Untracked files are asked for by name: `status.showUntrackedFiles=no` hides
+/// them from a bare `git status`, and the removal this answer allows deletes
+/// them.
 #[must_use]
 pub fn observe_dirty(worktree: &Path) -> DirtyObservation {
     if !worktree.is_dir() {
@@ -578,7 +582,7 @@ pub fn observe_dirty(worktree: &Path) -> DirtyObservation {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--untracked-files=normal"])
         .output();
     let out = match out {
         Ok(out) => out,
