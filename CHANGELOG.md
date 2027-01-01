@@ -22,6 +22,9 @@ this stage.
 - **Changes a default.** Claude and Codex workers now start with account
   connectors off. Set `pass_account_connectors = true` under
   `[adapters.claude]` or `[adapters.codex]` to restore access for that adapter.
+- fix: **Work could be lost.** When the post-merge gate refused a merge, `cs done` put the base back with a hard reset of the checkout. That erased uncommitted edits of tracked files the merge never touched, and deleted the state files `cs done` had committed just before the merge, among them the archive entries of other molecules. The rollback now undoes the merge and nothing else: local edits stay, and the `chore(state): flush before merge` commit stays on the base.
+- fix: **Changes what a refused gate can leave behind.** When a file the merge wrote was edited while the gate ran, `cs done` no longer erases the edit. It leaves the merge on the base, says `NOT rolled back`, names the files and gives the commands that undo the merge by hand. Run them before the next `cs done` of that molecule, which would otherwise find the branch already on the base and close it without a gate.
+- fix: After a refused `cs done --review-shell`, the trust grant from before the merge is put back as it was. A shell file edited while the gate ran now reads as stale.
 
 ## [0.13.0] — 2026-12-27
 

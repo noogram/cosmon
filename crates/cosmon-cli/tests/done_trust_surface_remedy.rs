@@ -298,6 +298,59 @@ fn reviewed_shell_gate_failure_restores_original_grant() {
     );
 }
 
+/// The rollback keeps local edits, so it must not grant trust over them: a
+/// shell file changed while the gate ran was reviewed by nobody.
+#[test]
+fn reviewed_shell_gate_failure_does_not_trust_an_edit_made_during_the_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let formula = ".cosmon/formulas/task-work.formula.toml";
+    let gate = format!("echo '# edited during the gate' >> {formula}\nexit 7\n");
+    setup_repo(
+        repo,
+        GATED_CONFIG,
+        &[
+            ("scripts/gate.sh", gate.as_str()),
+            ("src/main.py", "pass\n"),
+        ],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    stage_branch(
+        repo,
+        &mol_id,
+        &[
+            ("scripts/lint.sh", "exit 0\n"),
+            (
+                ".cosmon/config.toml",
+                "[project]\nproject_id = \"issue-74\"\n\n[gates]\nintegrity_command = 'sh scripts/gate.sh && sh scripts/lint.sh'\n",
+            ),
+        ],
+    );
+    grant_trust(repo, store.path());
+    let before = rev(repo, "main");
+
+    let result = reviewed_done(repo, store.path(), &mol_id, &format!("trust {mol_id}\n"));
+    let text = combined(&result);
+    assert!(text.contains("exited 7"), "the gate must run.\n{text}");
+    assert_eq!(rev(repo, "main"), before, "{text}");
+    assert!(
+        fs::read_to_string(repo.join(formula))
+            .unwrap()
+            .ends_with("# edited during the gate\n"),
+        "the edit must survive the rollback.\n{text}"
+    );
+    let trust = cs(repo, store.path())
+        .args(["trust", "--status"])
+        .output()
+        .expect("trust status");
+    assert!(
+        combined(&trust).contains("stale"),
+        "an edit nobody reviewed must not be trusted.\n{}",
+        combined(&trust)
+    );
+}
+
 /// The existing worker-self-harvest guard also covers the new review option.
 #[test]
 fn worker_cannot_review_own_shell_surface() {

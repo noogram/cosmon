@@ -1148,7 +1148,11 @@ fn fast_forward(
 
 /// Git's `read-tree --dry-run` still takes an index lock. Give it its own
 /// index and preserve the original mtime for Git's racy-clean checks.
-fn copy_index(repo_root: &Path) -> anyhow::Result<tempfile::TempDir> {
+///
+/// Shared with the rollback of `cs done`, which asks the same question before
+/// it moves the base back. The copy is the file `index` in the returned
+/// directory.
+pub(crate) fn copy_index(repo_root: &Path) -> anyhow::Result<tempfile::TempDir> {
     let path = git_path(repo_root, &["--git-path", "index"])?;
     let scratch = tempfile::tempdir()?;
     if path.try_exists()? {

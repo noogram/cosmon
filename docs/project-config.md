@@ -273,8 +273,11 @@ fail_closed_on_unverified = false      # also roll back the "nothing declared" c
 ### `integrity_command` and the post-merge cascade (`cs done`, ADR-158)
 
 `cs done` runs a fast integrity gate on the **combined** tree after a branch
-merges but before the landing is observable to the scheduler — if it fails, main
-is reset to its pre-merge revision and the DONE is refused. Cosmon owns *when*
+merges but before the landing is observable to the scheduler — if it fails, the
+merge is undone on main and the DONE is refused. Only the merge is undone:
+uncommitted edits in the checkout stay, and if one overlaps a file the merge
+wrote, `cs done` leaves the merge in place and says how to finish by hand. A
+gate command should therefore not rewrite tracked files. Cosmon owns *when*
 to run it; the galaxy declares *what* it means, through a cascade (highest wins):
 
 1. `integrity_command` — run verbatim from the repo root; exit 0 = verified,
@@ -290,7 +293,7 @@ to run it; the galaxy declares *what* it means, through a cascade (highest wins)
    (`fail_closed = expected || fail_closed_on_unverified`):
    - **A gate was expected** (cargo resolved the workspace, or a command was
      declared) but a code diff still went unchecked → **fail closed by default**:
-     main is reset, the DONE is refused, `error:` witness, non-zero exit. This
+     the merge is undone, the DONE is refused, `error:` witness, non-zero exit. This
      protects cosmon's own net with no opt-in.
    - **Nothing was declared** to verify the tree → the merge lands with a durable
      `ok:unverified` witness in `events.jsonl` (out loud, never a clean-`ok` lie),

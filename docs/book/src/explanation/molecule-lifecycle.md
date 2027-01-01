@@ -139,6 +139,20 @@ action list in text and `--json` output reports
 succeeded after escalations. The text footer reads
 `base branch restored to its pre-merge revision.`
 
+The rollback undoes the merge and nothing else. Uncommitted edits in the base
+checkout stay, staged or not. So does the `chore(state): flush before merge`
+commit that `cs done` may write just before merging to record pending files
+under `.cosmon/state/`, which often belong to other molecules. The base then
+ends one commit ahead of where it was before `cs done`.
+
+If a file the merge wrote was edited while the gate ran, undoing the merge
+would lose that edit. `cs done` then moves nothing: the merge stays on the
+base, the report says `NOT rolled back`, names the files, and gives the two
+commands that finish the rollback by hand (`git stash push`, then
+`git reset --keep`). Run them before rerunning `cs done <id>`, which would
+otherwise find the branch already on the base and close the molecule without
+running the gate.
+
 The molecule stays harvestable: its status is unchanged, and its branch,
 worktree, and tmux session are preserved. Fix the cause of the gate refusal on
 the worker's branch, then rerun `cs done <id>`. Use
