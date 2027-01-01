@@ -277,7 +277,9 @@ merges but before the landing is observable to the scheduler — if it fails, th
 merge is undone on main and the DONE is refused. Only the merge is undone:
 uncommitted edits in the checkout stay, and if one overlaps a file the merge
 wrote, `cs done` leaves the merge in place and says how to finish by hand. A
-gate command should therefore not rewrite tracked files. Cosmon owns *when*
+gate command should therefore not rewrite tracked files. It may also run more
+than once for the same merge: when a `cs done` was killed during the gate, or
+left a refused merge in place, the next one runs it again. Cosmon owns *when*
 to run it; the galaxy declares *what* it means, through a cascade (highest wins):
 
 1. `integrity_command` — run verbatim from the repo root; exit 0 = verified,
@@ -436,7 +438,7 @@ post_merge = "just install"
 | Field | When it runs | On non-zero exit |
 |-------|--------------|------------------|
 | `pre_done` | **Before** `cs done` merges a worker branch (blocking gate) | **Aborts** teardown — nothing merged or torn down |
-| `post_merge` | **After** `cs done` successfully merges a worker branch | Warns only — the merge already landed |
+| `post_merge` | **After** `cs done` successfully merges a worker branch, or finishes an earlier `cs done` that was interrupted before the hook | Warns only — the merge already landed |
 
 Both hooks run from the repository root. The asymmetry in the last column
 is structural, not stylistic: a hook may abort only while the operation it

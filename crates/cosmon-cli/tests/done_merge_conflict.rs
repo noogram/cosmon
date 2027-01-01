@@ -19,7 +19,10 @@
 //! The hermetic unit tests in `cmd::done` cover the merge-decision layer
 //! (`try_merge_with_escalation`); this file proves the command-level wiring.
 
+#![cfg(unix)]
+
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -60,6 +63,40 @@ fn git_ok(repo: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn rev(repo: &Path, spec: &str) -> String {
+    let out = git(repo, &["rev-parse", "--verify", spec]);
+    assert!(out.status.success(), "no revision {spec}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn status(repo: &Path) -> String {
+    String::from_utf8_lossy(&git(repo, &["status", "--porcelain"]).stdout)
+        .trim_end()
+        .to_owned()
+}
+
+/// Write an executable shell script.
+fn script(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn done(repo: &Path, mol_id: &str) -> (bool, String) {
+    let out = cs_isolated(repo)
+        .args(["done", mol_id, "--no-auto-propel"])
+        // The gate declared by a fixture is its own; without trust it never runs.
+        .env("COSMON_ASSUME_TRUSTED", "1")
+        .output()
+        .expect("cs done");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
 }
 
 /// Init a git repo with a `.cosmon` project whose state is **gitignored** —
@@ -302,4 +339,393 @@ fn cs_done_reports_git_error_and_dirty_checkout_paths() {
             .any(|path| path.as_str().unwrap_or("").contains("shared.txt"))),
         "dirty checkout path missing: {response}"
     );
+}
+
+/// A base with `base.txt` and `unrelated.txt`, and a worker branch in its own
+/// worktree that changes `base.txt` and adds `worker.txt`.
+fn stage_worker(repo: &Path, mol_id: &str) -> std::path::PathBuf {
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    fs::write(repo.join("unrelated.txt"), "base\n").unwrap();
+    git_ok(repo, &["add", ".gitignore", "base.txt", "unrelated.txt"]);
+    git_ok(repo, &["commit", "-qm", "base"]);
+    let worktree = repo.join(".worktrees").join(mol_id);
+    git_ok(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            &format!("feat/{mol_id}"),
+            worktree.to_str().unwrap(),
+        ],
+    );
+    fs::write(worktree.join("base.txt"), "worker\n").unwrap();
+    fs::write(worktree.join("worker.txt"), "worker\n").unwrap();
+    git_ok(&worktree, &["add", "-A"]);
+    git_ok(&worktree, &["commit", "-qm", "worker change"]);
+    worktree
+}
+
+/// Declare a post-merge gate that passes and leaves a marker. The marker is
+/// under `.cosmon/`, which the fixture ignores.
+fn declare_gate(repo: &Path) -> std::path::PathBuf {
+    let marker = repo.join(".cosmon/gate-ran");
+    fs::write(
+        repo.join(".cosmon/config.toml"),
+        format!(
+            "[project]\nproject_id = \"test-done-conflict\"\n\n[gates]\nintegrity_command = 'touch \"{}\"'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    marker
+}
+
+/// A `commit-msg` hook that exits 1 makes git stop after it merged the files
+/// and before it wrote the commit. Nothing of that may stay behind: a later
+/// `git commit` would complete the merge with no gate.
+#[test]
+fn a_merge_git_could_not_commit_is_taken_back_and_lands_on_a_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    stage_worker(repo, &mol_id);
+    let marker = declare_gate(repo);
+    let before = rev(repo, "main");
+    fs::write(repo.join("unrelated.txt"), "base\npilot edit\n").unwrap();
+    let hook = repo.join(".git/hooks/commit-msg");
+    script(&hook, "#!/bin/sh\necho refused by the hook >&2\nexit 1\n");
+    // A machine-wide `core.hooksPath` would hide the fixture's hook.
+    let hooks = repo.join(".git/hooks");
+    git_ok(repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(!ok, "{text}");
+    assert!(
+        !repo.join(".git/MERGE_HEAD").exists(),
+        "a half-done merge was left behind: {text}"
+    );
+    assert_eq!(
+        status(repo),
+        " M unrelated.txt",
+        "only the edit that was there before may remain: {text}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("unrelated.txt")).unwrap(),
+        "base\npilot edit\n"
+    );
+    assert_eq!(rev(repo, "main"), before, "{text}");
+    assert!(text.contains("refused by the hook"), "{text}");
+    assert!(
+        !text.contains("git commit"),
+        "git's advice to complete the merge must not reach the operator: {text}"
+    );
+
+    fs::remove_file(&hook).unwrap();
+    assert!(!marker.exists(), "no gate for a merge that never was");
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "{text}");
+    assert!(marker.exists(), "the rerun must run the gate: {text}");
+    assert_eq!(rev(repo, "main^1"), before, "{text}");
+    assert_eq!(status(repo), " M unrelated.txt", "{text}");
+}
+
+/// Somebody is in the middle of a merge. `cs done` names it and leaves it
+/// alone; telling the operator to commit would complete a merge nobody gated.
+#[test]
+fn a_merge_already_in_progress_is_refused_and_left_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    stage_worker(repo, &mol_id);
+    let before = rev(repo, "main");
+    // The worst case: the merge in progress is the worker's own branch.
+    git_ok(
+        repo,
+        &["merge", "--no-ff", "--no-commit", &format!("feat/{mol_id}")],
+    );
+    let in_progress = rev(repo, "MERGE_HEAD");
+    let checkout = status(repo);
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("already in progress") && text.contains(&in_progress),
+        "the refusal must name the merge in progress: {text}"
+    );
+    assert!(
+        !text.contains("commit or stash") && !text.contains("git commit"),
+        "the refusal must not advise to commit: {text}"
+    );
+    assert_eq!(rev(repo, "MERGE_HEAD"), in_progress);
+    assert_eq!(status(repo), checkout, "{text}");
+    assert_eq!(rev(repo, "main"), before, "{text}");
+}
+
+/// Put a `git` first in the PATH of `cs done` that runs `late` once, just
+/// before the real `git merge`, and answer the PATH to use.
+fn git_with_a_step_before_merge(repo: &Path, late: &str) -> std::ffi::OsString {
+    git_with_a_step_before(repo, "[ \"$3\" = merge ]", late)
+}
+
+/// Same, before the first git command for which the shell test `when` holds.
+/// `cs done` calls `git -C <dir> <command> ...`, so `$3` is the command.
+fn git_with_a_step_before(repo: &Path, when: &str, late: &str) -> std::ffi::OsString {
+    let bin = repo.join(".cosmon/bin");
+    let armed = bin.join("armed");
+    script(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\n\
+             export PATH=\"$DONE_REAL_PATH\"\n\
+             if {when} && [ -e '{armed}' ]; then\n\
+             \trm '{armed}'\n\
+             \t{late}\n\
+             fi\n\
+             exec git \"$@\"\n",
+            armed = armed.display()
+        ),
+    );
+    fs::write(&armed, "").unwrap();
+    let real = std::env::var_os("PATH").unwrap();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&real))).unwrap()
+}
+
+/// What lands is the head `cs done` checked. A commit the worker adds between
+/// the checks and `git merge` passed none of them.
+#[test]
+fn a_commit_added_after_the_checks_does_not_land() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    let branch = format!("feat/{mol_id}");
+    let checked = rev(repo, &branch);
+    let path = git_with_a_step_before_merge(
+        repo,
+        &format!(
+            "(cd '{}' && echo late > late.txt && git add late.txt && git commit -qm late) >&2",
+            worktree.display()
+        ),
+    );
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .env("DONE_REAL_PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", path)
+        .output()
+        .expect("cs done");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_ne!(rev(repo, &branch), checked, "fixture: the late commit");
+    assert!(
+        !git(repo, &["cat-file", "-e", "main:late.txt"])
+            .status
+            .success(),
+        "a commit nobody checked landed: {text}"
+    );
+    assert_eq!(rev(repo, "main^2"), checked, "{text}");
+    assert_eq!(
+        String::from_utf8_lossy(&git(repo, &["log", "-1", "--format=%s", "main"]).stdout).trim(),
+        format!("Merge branch '{branch}'"),
+        "the subject the provenance check reads must not change"
+    );
+    assert!(
+        !out.status.success(),
+        "work is left on the branch, so this is not a clean close: {text}"
+    );
+    assert!(
+        text.contains("rerun `cs done") && !text.contains("git merge"),
+        "the late commit must go through cs done, not be merged by hand: {text}"
+    );
+}
+
+/// The commits `cs done` itself adds to the branch after the checks are part
+/// of what it merges.
+#[test]
+fn the_relocation_and_renumbering_made_by_cs_done_still_land() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    for (dir, file, body) in [
+        (
+            worktree.as_path(),
+            "docs/adr/001-worker.md",
+            "# ADR-001 worker\n",
+        ),
+        (worktree.as_path(), "molecule/review.md", "review\n"),
+        (repo, "docs/adr/001-base.md", "# ADR-001 base\n"),
+    ] {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        git_ok(dir, &["add", file]);
+        git_ok(dir, &["commit", "-qm", &format!("add {file}")]);
+    }
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "{text}");
+    for path in [
+        format!("molecule/{mol_id}/review.md"),
+        "docs/adr/002-worker.md".to_owned(),
+        "docs/adr/001-base.md".to_owned(),
+        "worker.txt".to_owned(),
+    ] {
+        assert!(
+            git(repo, &["cat-file", "-e", &format!("main:{path}")])
+                .status
+                .success(),
+            "{path} must be on the base: {text}"
+        );
+    }
+}
+
+/// A worker's commit that copies the subject and the directory of one of
+/// cosmon's own, made after the checks and before `cs done` picks what to
+/// merge. It passed no check, so it does not land.
+#[test]
+fn a_commit_that_imitates_a_relocation_does_not_land() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    let branch = format!("feat/{mol_id}");
+    let checked = rev(repo, &branch);
+    // The relocation starts by listing `molecule/`.
+    let path = git_with_a_step_before(
+        repo,
+        "[ \"$3\" = ls-files ] && [ \"$5\" = molecule/ ]",
+        &format!(
+            "(cd '{}' && mkdir -p molecule/{mol_id} && echo forged > molecule/{mol_id}/forged.md \
+             && git add molecule && git commit -qm \
+             'chore(done): relocate workspace artifacts to molecule/{mol_id}/') >&2",
+            worktree.display()
+        ),
+    );
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .env("DONE_REAL_PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", path)
+        .output()
+        .expect("cs done");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_ne!(rev(repo, &branch), checked, "fixture: the forged commit");
+    assert_eq!(
+        rev(repo, "main^2"),
+        checked,
+        "a commit nobody checked landed: {text}"
+    );
+    assert!(
+        !out.status.success(),
+        "work is left on the branch, so this is not a clean close: {text}"
+    );
+}
+
+/// A `commit-msg` hook that puts a ticket in front of every subject does not
+/// make the relocation `cs done` committed somebody else's.
+#[test]
+fn a_hook_that_rewrites_subjects_does_not_hide_the_relocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    fs::create_dir_all(worktree.join("molecule")).unwrap();
+    fs::write(worktree.join("molecule/review.md"), "review\n").unwrap();
+    git_ok(&worktree, &["add", "molecule"]);
+    git_ok(&worktree, &["commit", "-qm", "add a review"]);
+    let hooks = repo.join(".git/hooks");
+    script(
+        &hooks.join("commit-msg"),
+        "#!/bin/sh\n{ printf '[PROJ-1] '; cat \"$1\"; } > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    );
+    git_ok(repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+    let (ok, text) = done(repo, &mol_id);
+    assert!(ok, "one run must be enough: {text}");
+    assert!(
+        git(
+            repo,
+            &[
+                "cat-file",
+                "-e",
+                &format!("main:molecule/{mol_id}/review.md")
+            ]
+        )
+        .status
+        .success(),
+        "the relocated file must be on the base: {text}"
+    );
+    assert!(
+        !git(repo, &["cat-file", "-e", "main:molecule/review.md"])
+            .status
+            .success(),
+        "the file must not land where every branch writes it: {text}"
+    );
+    let subject = git(repo, &["log", "-1", "--format=%s", "main^2"]);
+    assert!(
+        String::from_utf8_lossy(&subject.stdout).starts_with("[PROJ-1] chore(done): relocate"),
+        "fixture: the hook must have rewritten the subject"
+    );
+}
+
+/// A hook changes a file the merge wrote, then refuses the commit. Git then
+/// refuses to abort too, and goes on refusing until that file is put back. Both
+/// messages must say so, and what they say must work.
+#[test]
+fn an_abort_git_refuses_is_reported_with_a_way_out_that_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = nucleate_terminal(repo);
+    stage_worker(repo, &mol_id);
+    let before = rev(repo, "main");
+    let hooks = repo.join(".git/hooks");
+    script(
+        &hooks.join("commit-msg"),
+        "#!/bin/sh\necho late >> worker.txt\nexit 1\n",
+    );
+    git_ok(repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+    for run in 1..=2 {
+        let (ok, text) = done(repo, &mol_id);
+        assert!(!ok, "run {run}: {text}");
+        assert!(
+            repo.join(".git/MERGE_HEAD").exists(),
+            "fixture: git must have refused the abort: {text}"
+        );
+        assert!(
+            text.contains("git restore -- <file>") && text.contains("git merge --abort"),
+            "run {run}: the message must say how to abort: {text}"
+        );
+        assert!(
+            !text.contains("git commit"),
+            "run {run}: nothing may advise to complete the merge: {text}"
+        );
+    }
+
+    assert!(
+        !git(repo, &["merge", "--abort"]).status.success(),
+        "fixture: the abort alone must fail"
+    );
+    git_ok(repo, &["restore", "--", "worker.txt"]);
+    git_ok(repo, &["merge", "--abort"]);
+    assert_eq!(status(repo), "");
+    assert_eq!(rev(repo, "main"), before);
 }

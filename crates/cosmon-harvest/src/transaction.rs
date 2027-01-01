@@ -74,6 +74,7 @@ use cosmon_filestore::harvest_authority::{FileConsumptionLedger, FileHarvestJour
 use cosmon_filestore::FileStore;
 
 use crate::authorization_facts::{AuthorizationFacts, AuthorizationSources};
+use crate::own_merge::{self, Unfinished};
 use crate::worktree_reclaim::observe_dirty;
 use cosmon_state::{MoleculeData, StateStore};
 use cosmon_transport::TmuxBackend;
@@ -1162,19 +1163,31 @@ fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
 /// An expired reflog can retain commits after losing the creation entry.
 /// An unrecognized oldest entry does not establish a fork point.
 fn branch_creation_oid(repo_root: &Path, branch: &str) -> Option<String> {
+    branch_creation(repo_root, branch).map(|(oid, _)| oid)
+}
+
+/// The commit the branch was created at, and when, in seconds: git's reflog
+/// counts no finer.
+fn branch_creation(repo_root: &Path, branch: &str) -> Option<(String, i64)> {
     let log = git_stdout(
         repo_root,
         &[
             "reflog",
             "show",
-            "--format=%H%x09%gs",
+            "--no-show-signature",
+            "--date=unix",
+            "--format=%H%x09%gd%x09%gs",
             &format!("refs/heads/{branch}"),
         ],
     )?;
-    let (oid, action) = log.lines().last()?.split_once('\t')?;
-    action
+    let mut fields = log.lines().last()?.splitn(3, '\t');
+    let oid = fields.next()?;
+    let (_, at) = fields.next()?.rsplit_once("@{")?;
+    let at = at.strip_suffix('}')?.parse().ok()?;
+    fields
+        .next()?
         .starts_with("branch: Created from ")
-        .then(|| oid.to_owned())
+        .then(|| (oid.to_owned(), at))
 }
 
 /// Establish how `branch` reached `base` without `cs done`.
@@ -1277,6 +1290,238 @@ fn outside_landing(repo_root: &Path, branch: &str, base: &str) -> OutsideLanding
         fork,
         changed,
     }
+}
+
+/// Who put the branch on the base, which decides what `cs done` still owes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Landing {
+    /// This run merged it, or has not looked yet: everything is owed.
+    ThisRun,
+    /// Somebody else did (ADR-190 §1.1). There is no tree `cs done` produced,
+    /// so the gate, the surface check made on its behalf and the deploy hook
+    /// stand down (ADR-158, "No merge, nothing to verify").
+    Outside,
+    /// An earlier `cs done` did, its gate passed, and it stopped before the
+    /// closure. The hook and the stamp are owed, the gate is not.
+    Verified {
+        /// The revision that merge produced.
+        merge: String,
+    },
+    /// An earlier `cs done` merged it, or may have, and no gate passed.
+    Unverified {
+        /// The latest merge the reflog proves to be cosmon's.
+        merge: Option<String>,
+        /// The start of the range the gate must cover.
+        base: String,
+        /// What to restore when the gate refuses. `None` unless the base holds
+        /// exactly `merge`.
+        undo: Option<String>,
+    },
+}
+
+impl Landing {
+    /// Whether the surface check and the gate must run before the closure.
+    fn needs_gate(&self) -> bool {
+        matches!(self, Self::ThisRun | Self::Unverified { .. })
+    }
+}
+
+/// Classify a branch `cs done` found on the base without merging anything.
+///
+/// Only evidence that somebody else landed it, or that its gate passed, spares
+/// the gate. `stamped` says that the molecule was closed once already: nothing
+/// of that closure is then owed.
+fn classify_landing(
+    repo_root: &Path,
+    branch: &str,
+    base: &str,
+    unfinished: &Unfinished,
+    stamped: bool,
+) -> Landing {
+    if let (Some(oldest), Some(latest)) =
+        (unfinished.unverified.first(), unfinished.unverified.last())
+    {
+        let holds_exactly_it = git_head(repo_root).is_ok_and(|head| head == latest.merge);
+        return Landing::Unverified {
+            merge: Some(latest.merge.clone()),
+            base: owed_range_start(repo_root, branch, base, unfinished)
+                .unwrap_or_else(|| oldest.onto.clone()),
+            undo: holds_exactly_it.then(|| latest.onto.clone()),
+        };
+    }
+    if unfinished.journal_owes && !branch_never_had_commits(repo_root, branch, base) {
+        return Landing::Unverified {
+            merge: None,
+            base: landed_range_start(repo_root, branch, base),
+            undo: None,
+        };
+    }
+    match unfinished.passed.as_ref().filter(|_| !stamped) {
+        Some(merge) => Landing::Verified {
+            merge: merge.clone(),
+        },
+        None => Landing::Outside,
+    }
+}
+
+/// Where the range starts that the gate owes to merges of earlier runs, or
+/// `None` when nothing is owed.
+///
+/// The reflog gives the exact base of a merge it names. An older merge that
+/// only the journal knows about came after the branch was created, if that
+/// creation is older than the run that made it; the range then starts there.
+/// Otherwise nothing bounds it, and the range is every file.
+fn owed_range_start(
+    repo_root: &Path,
+    branch: &str,
+    base: &str,
+    unfinished: &Unfinished,
+) -> Option<String> {
+    let proved = unfinished.unverified.first().map(|own| own.onto.clone());
+    if !unfinished.unproved.owes {
+        return proved;
+    }
+    let created = unfinished.unproved.since.and_then(|since| {
+        branch_creation(repo_root, branch).filter(|(oid, at)| {
+            *at < since.timestamp() && branch_is_ancestor_of(repo_root, oid, base)
+        })
+    });
+    let Some((created, _)) = created else {
+        return Some(empty_tree(repo_root));
+    };
+    // A run that died before its merge, or was refused before it, left nothing.
+    let before = proved.as_deref().unwrap_or(base);
+    if branch_reached(repo_root, branch, &created, before) {
+        Some(created)
+    } else {
+        proved
+    }
+}
+
+/// Whether `base` holds a commit the branch has pointed to since it was
+/// `created`.
+///
+/// Every head is read from the reflog, not only the present one: a worker who
+/// amended a commit after it was merged leaves a branch that shares nothing
+/// with that merge. A reflog that cannot be read answers yes.
+fn branch_reached(repo_root: &Path, branch: &str, created: &str, base: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    let heads = git_stdout(
+        repo_root,
+        &[
+            "reflog",
+            "show",
+            "--no-show-signature",
+            "--format=%H",
+            &reference,
+        ],
+    );
+    heads.is_none_or(|heads| {
+        heads.lines().any(|head| {
+            branch_is_ancestor_of(repo_root, head, base)
+                && !branch_is_ancestor_of(repo_root, head, created)
+        })
+    })
+}
+
+/// The tree without files: a range that starts there holds every file.
+fn empty_tree(repo_root: &Path) -> String {
+    git_stdout(repo_root, &["hash-object", "-t", "tree", "/dev/null"]).map_or_else(
+        || "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
+        |oid| oid.trim().to_owned(),
+    )
+}
+
+/// Where the range of a landing starts when no reflog entry says so: the first
+/// parent of the commit that merged the branch, or the fork point after a
+/// fast-forward. When neither is known it is the empty tree, so that the gate
+/// checks every file rather than none.
+fn landed_range_start(repo_root: &Path, branch: &str, base: &str) -> String {
+    let evidence = outside_landing(repo_root, branch, base);
+    let tip = branch_head_oid(repo_root, branch).ok().flatten();
+    // A fast-forward lands the tip itself, whose first parent is the worker's
+    // previous commit.
+    let merged_by = evidence
+        .landing
+        .filter(|landing| Some(landing) != tip.as_ref());
+    merged_by
+        .and_then(|landing| {
+            git_stdout(
+                repo_root,
+                &["rev-parse", "--verify", &format!("{landing}^1")],
+            )
+        })
+        .or_else(|| evidence.fork.map(|(fork, _)| fork))
+        .map_or_else(|| empty_tree(repo_root), |oid| oid.trim().to_owned())
+}
+
+/// The commit `cs done` merges: the `admitted` head every check ran on, plus
+/// the commits `cs done` has added itself since (artifact relocation, ADR
+/// renumbering), which `own` lists.
+///
+/// They are known by their ids and by nothing else: anybody can copy a subject,
+/// and a hook can change one. A commit somebody else adds after them is left on
+/// the branch: it passed no check. One added before them cannot be told out of
+/// the merge, so that is refused. `None` when there is no branch.
+fn head_to_merge(
+    repo_root: &Path,
+    branch: &str,
+    admitted: Option<&str>,
+    own: &[String],
+) -> anyhow::Result<Option<String>> {
+    let Some(admitted) = admitted else {
+        return Ok(None);
+    };
+    let mut head = admitted.to_owned();
+    for commit in own {
+        let parents = git_stdout(
+            repo_root,
+            &["log", "-1", "--no-show-signature", "--format=%P", commit],
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!("teardown aborted: could not read {commit}, which `cs done` made")
+        })?;
+        anyhow::ensure!(
+            parents.trim() == head,
+            "teardown aborted: a commit was added to {branch} while `cs done` prepared the \
+             merge, and it passed none of the checks. Nothing was merged; rerun `cs done {}`.",
+            branch.strip_prefix("feat/").unwrap_or(branch)
+        );
+        commit.clone_into(&mut head);
+    }
+    Ok(Some(head))
+}
+
+/// Commit `paths`, and only them, on the worker's branch and add the id of the
+/// commit to `own`.
+///
+/// The id is the one git prints for the commit it has just written. Reading the
+/// branch afterwards could name a commit the worker made in between.
+fn commit_own_rewrite(
+    worktree: &str,
+    message: &str,
+    paths: &[String],
+    own: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let commit = Command::new("git")
+        .args(["-C", worktree, "-c", "core.abbrev=no", "commit", "-m"])
+        .args([message, "--"])
+        .args(paths)
+        .output()?;
+    anyhow::ensure!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr).trim()
+    );
+    // `[<branch> <id>] <subject>`. Git sends what hooks print to stderr.
+    let said = String::from_utf8_lossy(&commit.stdout);
+    let id = said
+        .split_once(']')
+        .and_then(|(head, _)| head.split_whitespace().last())
+        .filter(|id| id.len() >= 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow::anyhow!("git did not name the commit it made: {}", said.trim()))?;
+    own.push(id.to_owned());
+    Ok(())
 }
 
 /// The warning printed when a closure skipped the gate: which trusted-shell
@@ -3074,13 +3319,10 @@ fn run_with_remote_before_lock(
     // Track whether merge succeeded — gates branch deletion (FIX 2).
     let mut merge_succeeded = false;
 
-    // Set when `cs done` found the branch already reachable from the base and
-    // moved nothing (`pre_merge_head..HEAD` is empty): the branch was landed
-    // outside `cs done`. There is then no tree `cs done` produced, so the
-    // post-merge gate, the surface check made on the gate's behalf and the
-    // `post_merge` deploy hook all stand down (ADR-158, "No merge, nothing to
-    // verify"). Holds the landing commit, recorded as evidence.
-    let mut landed_outside: Option<String> = None;
+    // Who put the branch on the base. It decides whether the post-merge gate,
+    // the surface check made on the gate's behalf and the `post_merge` deploy
+    // hook run: see [`Landing`].
+    let mut landing = Landing::ThisRun;
 
     // PR-B (task-20260714-aa2e): the durable `MergeCompleted` for a *successful*
     // merge is emitted ONCE, AFTER the post-merge gate — never before it. The
@@ -3095,8 +3337,10 @@ fn run_with_remote_before_lock(
 
     // The base immediately before this run's own `git merge`, after the state
     // flush: what a refused post-merge gate puts back. The merge helper that
-    // ran `git merge` reports it. `None` = this run merged nothing, so there
-    // is nothing of its own to undo.
+    // ran `git merge` reports it. When the gate is run for a merge an earlier
+    // `cs done` made, it is the base before that merge. `None` = the base does
+    // not provably hold a merge of cosmon's as its latest revision, so there is
+    // nothing that may be undone.
     let mut rollback_target: Option<String> = None;
 
     // Track whether teardown reached its terminal state with *nothing to
@@ -3371,8 +3615,9 @@ fn run_with_remote_before_lock(
     record_harvest_reason(&store, &mol_id, args, has_prior_attempt);
 
     // The base before this run wrote anything. It answers "did anything move?"
-    // (a branch landed outside `cs done`) and bounds the diff the gate and the
-    // trust check read. It is NOT the rollback target: the merge helper may
+    // (the branch was on the base already) and, unless an earlier merge is still
+    // owed its gate, bounds the diff the gate and the trust check read: see
+    // `gate_base`. It is NOT the rollback target: the merge helper may
     // first commit pending state files of other molecules, and a rollback to
     // this revision would delete them. See `rollback_target`.
     let pre_merge_head = if args.no_merge {
@@ -3389,79 +3634,6 @@ fn run_with_remote_before_lock(
         surface: crate::trust::surface_paths(&repo_root),
         grant: crate::trust::recorded_grant(&repo_root, &crate::trust::store_dir()),
     });
-
-    // Emit EventV2::MergeDispatched before the merge attempt.
-    //
-    // `state_dir`, never a fresh walk-up. A walk-up answers "the galaxy
-    // containing the current directory", which is the right answer for a CLI
-    // standing in its own galaxy and a *dangerous* one for the library
-    // caller: a server harvesting a tenant would append this molecule's merge
-    // events to the events log of whatever galaxy the adapter happens to be
-    // installed in, and then try to commit that foreign path. Observed the
-    // first time the route reached the effect (`artifact commit failed: …
-    // is outside repository`).
-    let events_path = state_dir.join("events.jsonl");
-    let merge_dispatch_seq = if args.no_merge || resuming_integrated {
-        None
-    } else {
-        cosmon_state::event_log::emit_one(
-            &events_path,
-            cosmon_core::event_v2::EventV2::MergeDispatched {
-                molecule: mol_id.clone(),
-                branch: branch_name.clone(),
-                // ADR-105 / I9': worker-driven local merges carry no
-                // federation lineage. `cs delegate` (task-20260518-e541)
-                // and the future federation writer will stamp this when
-                // the molecule originated in a sister galaxy.
-                federation_provenance: None,
-            },
-            None,
-        )
-        .ok()
-    };
-
-    // Pre-merge relocation: workers occasionally commit durable artifacts to
-    // a repo-relative `molecule/<name>` path (reviews, reports, scratch
-    // output). When several parallel branches adopt the same convention, the
-    // paths collide at merge time — three branches each overwrite
-    // `molecule/review.md` and git reports an add/add conflict on every
-    // landing after the first. Rewriting the worker's branch to
-    // `molecule/<mol-id>/<name>` before the merge makes the paths disjoint
-    // so parallel landings merge cleanly. Idempotent and non-fatal: already
-    // scoped artifacts and missing worktrees are no-ops; failures warn.
-    if !args.no_merge && !resuming_integrated {
-        match relocate_workspace_artifacts(&worktree_path, &mol_id) {
-            Ok(moved) if !moved.is_empty() => {
-                actions.push(format!("relocated_workspace_artifacts: {}", moved.len()));
-            }
-            Ok(_) => { /* nothing to relocate — silent */ }
-            Err(e) => warnings.push(format!("workspace artifact relocate failed: {e}")),
-        }
-    }
-
-    // Pre-merge ADR renumber: parallel workers branched from the same base
-    // each pick "the next ADR" and silently collide on `ADR-NNN` (RPP and
-    // LLMPort both took 117 on 2026-06-05; the operator hand-renumbered at
-    // merge). This is the same collision class as the workspace-artifact
-    // relocation above — branches adopting an identical convention — and is
-    // resolved the same way: rewrite the worker's branch to a disjoint number
-    // *before* the merge so the landing is conflict-free and no manual
-    // surgery is needed. Idempotent and non-fatal (see ADR-121).
-    if !args.no_merge && !resuming_integrated {
-        match renumber_colliding_adrs(&worktree_path, &base_branch) {
-            Ok(plans) if !plans.is_empty() => {
-                for p in &plans {
-                    actions.push(format!(
-                        "renumbered_adr: {} → ADR-{}",
-                        p.old_path,
-                        crate::adr::format_adr_number(p.new_number)
-                    ));
-                }
-            }
-            Ok(_) => { /* no ADR collision — silent */ }
-            Err(e) => warnings.push(format!("ADR renumber failed: {e}")),
-        }
-    }
 
     // Native attribution (delib-20260717-194b, F1 + F6). Compute the
     // `Co-Authored-By` trailer block ONCE, here, before the merge — so it can be
@@ -3497,38 +3669,154 @@ fn run_with_remote_before_lock(
     // and fast-forwarding it away would leave `cs mission graph` unable to join
     // this molecule to any commit. Refuse this contradictory option combination
     // before touching the branch instead of reporting a successful but
-    // lineage-stripped integration.
+    // lineage-stripped integration, and before the dispatch below is written: a
+    // run refused here merged nothing, and owes no gate to a later landing.
     if !args.no_merge {
         ensure_attribution_carrier(args.strategy, &merge_trailers)?;
+    }
+
+    // Emit EventV2::MergeDispatched before the merge attempt, and read what
+    // earlier runs left before that: our own event would read as a run that
+    // never finished.
+    //
+    // `state_dir`, never a fresh walk-up. A walk-up answers "the galaxy
+    // containing the current directory", which is the right answer for a CLI
+    // standing in its own galaxy and a *dangerous* one for the library
+    // caller: a server harvesting a tenant would append this molecule's merge
+    // events to the events log of whatever galaxy the adapter happens to be
+    // installed in, and then try to commit that foreign path. Observed the
+    // first time the route reached the effect (`artifact commit failed: …
+    // is outside repository`).
+    let events_path = state_dir.join("events.jsonl");
+    let unfinished = if args.no_merge || resuming_integrated {
+        Unfinished::default()
+    } else {
+        own_merge::unfinished(&repo_root, &base_branch, &events_path, &mol_id)
+    };
+    // What the gate and the surface check compare the merged tree with. A merge
+    // an earlier run left without its gate is part of what they must cover.
+    let owed_from = owed_range_start(&repo_root, &branch_name, &base_branch, &unfinished);
+    let mut gate_base = owed_from.clone().or_else(|| pre_merge_head.clone());
+    let admitted_head = preliminary_git
+        .as_ref()
+        .and_then(|(_, branch_head)| branch_head.as_deref());
+    let merge_dispatch_seq = if args.no_merge || resuming_integrated {
+        None
+    } else {
+        cosmon_state::event_log::emit_one(
+            &events_path,
+            cosmon_core::event_v2::EventV2::MergeDispatched {
+                molecule: mol_id.clone(),
+                branch: branch_name.clone(),
+                // ADR-105 / I9': worker-driven local merges carry no
+                // federation lineage. `cs delegate` (task-20260518-e541)
+                // and the future federation writer will stamp this when
+                // the molecule originated in a sister galaxy.
+                federation_provenance: None,
+            },
+            None,
+        )
+        .ok()
+    };
+
+    // Pre-merge relocation: workers occasionally commit durable artifacts to
+    // a repo-relative `molecule/<name>` path (reviews, reports, scratch
+    // output). When several parallel branches adopt the same convention, the
+    // paths collide at merge time — three branches each overwrite
+    // `molecule/review.md` and git reports an add/add conflict on every
+    // landing after the first. Rewriting the worker's branch to
+    // `molecule/<mol-id>/<name>` before the merge makes the paths disjoint
+    // so parallel landings merge cleanly. Idempotent and non-fatal: already
+    // scoped artifacts and missing worktrees are no-ops; failures warn.
+    let mut own_commits = Vec::new();
+    if !args.no_merge && !resuming_integrated {
+        match relocate_workspace_artifacts(&worktree_path, &mol_id, &mut own_commits) {
+            Ok(moved) if !moved.is_empty() => {
+                actions.push(format!("relocated_workspace_artifacts: {}", moved.len()));
+            }
+            Ok(_) => { /* nothing to relocate — silent */ }
+            Err(e) => warnings.push(format!("workspace artifact relocate failed: {e}")),
+        }
+    }
+
+    // Pre-merge ADR renumber: parallel workers branched from the same base
+    // each pick "the next ADR" and silently collide on `ADR-NNN` (RPP and
+    // LLMPort both took 117 on 2026-06-05; the operator hand-renumbered at
+    // merge). This is the same collision class as the workspace-artifact
+    // relocation above — branches adopting an identical convention — and is
+    // resolved the same way: rewrite the worker's branch to a disjoint number
+    // *before* the merge so the landing is conflict-free and no manual
+    // surgery is needed. Idempotent and non-fatal (see ADR-121).
+    if !args.no_merge && !resuming_integrated {
+        match renumber_colliding_adrs(&worktree_path, &base_branch, &mut own_commits) {
+            Ok(plans) if !plans.is_empty() => {
+                for p in &plans {
+                    actions.push(format!(
+                        "renumbered_adr: {} → ADR-{}",
+                        p.old_path,
+                        crate::adr::format_adr_number(p.new_number)
+                    ));
+                }
+            }
+            Ok(_) => { /* no ADR collision — silent */ }
+            Err(e) => warnings.push(format!("ADR renumber failed: {e}")),
+        }
     }
 
     // Mechanical-first escalation: see docs/architectural-invariants.md
     // On conflict, try graduated escalation: ff-only → 3-way merge → propel
     // worker to rebase+resolve → retry, bounded by max_retries.
     if !args.no_merge && !resuming_integrated {
-        let merge_result = try_merge_with_escalation(
-            ctx,
-            &store,
-            &mol_id,
-            &repo_root,
-            &branch_name,
-            &base_branch,
-            base_source,
-            args.strategy,
-            &session_name,
-            &socket,
-            !args.no_auto_propel && transport_target.is_some(),
-            args.max_retries,
-            args.propel_message.as_deref(),
-            &merge_trailers,
-            merge_subject.as_deref(),
-            protected_paths,
-            preliminary_git
-                .as_ref()
-                .and_then(|(_, branch_head)| branch_head.as_deref()),
-            remote.is_some(),
-            std::thread::sleep,
-        );
+        // What lands is the head every check above ran on, plus the commits
+        // `cs done` has just written itself, and nothing else.
+        let merge_result = head_to_merge(&repo_root, &branch_name, admitted_head, &own_commits)
+            .and_then(|head_to_merge| {
+                try_merge_with_escalation(
+                    ctx,
+                    &store,
+                    &mol_id,
+                    &repo_root,
+                    &branch_name,
+                    &base_branch,
+                    base_source,
+                    args.strategy,
+                    &session_name,
+                    &socket,
+                    !args.no_auto_propel && transport_target.is_some(),
+                    args.max_retries,
+                    args.propel_message.as_deref(),
+                    &merge_trailers,
+                    merge_subject.as_deref(),
+                    protected_paths,
+                    head_to_merge.as_deref(),
+                    remote.is_some(),
+                    std::thread::sleep,
+                )
+            })
+            .and_then(|outcome| {
+                // The comparison is on the revision, not on a flag, so a commit that
+                // did land meanwhile keeps the gate.
+                if matches!(outcome, MergeLoopOutcome::AlreadyMerged)
+                    && git_head(&repo_root).ok() == pre_merge_head
+                {
+                    landing = classify_landing(
+                        &repo_root,
+                        &branch_name,
+                        &base_branch,
+                        &unfinished,
+                        mol.merged_at.is_some(),
+                    );
+                    // The gate would read a checkout that holds half of another
+                    // merge, and an undo would have to go through it.
+                    if let (Landing::Unverified { .. }, Some(refusal)) = (
+                        &landing,
+                        merge_in_progress_refusal(&repo_root, &branch_name),
+                    ) {
+                        anyhow::bail!("teardown aborted: {refusal}");
+                    }
+                }
+                Ok(outcome)
+            });
         match merge_result {
             Ok(MergeLoopOutcome::Merged { onto }) => {
                 actions.push("merged".to_owned());
@@ -3558,22 +3846,32 @@ fn run_with_remote_before_lock(
                 // PR-B: pre-gate `Ok` removed; the single post-gate event
                 // records the verdict (or, below, that no gate ran).
                 merge_escalation_retries = Some(0);
-                // Nothing merged: HEAD is where it was before the loop. The
-                // comparison is on the revision, not on a flag, so a bookkeeping
-                // commit that did land would keep the gate.
-                if pre_merge_head.is_some() && git_head(&repo_root).ok() == pre_merge_head {
-                    let evidence = outside_landing(&repo_root, &branch_name, &base_branch);
-                    if let Some(landing) = evidence.landing.as_deref() {
-                        actions.push(format!("landed_outside_cs_done: {landing}"));
+                match &landing {
+                    Landing::ThisRun => {}
+                    Landing::Outside => {
+                        let evidence = outside_landing(&repo_root, &branch_name, &base_branch);
+                        if let Some(commit) = evidence.landing.as_deref() {
+                            actions.push(format!("landed_outside_cs_done: {commit}"));
+                        }
+                        if let Some(w) = outside_landing_warning(
+                            &evidence,
+                            &crate::trust::surface_paths(&repo_root),
+                            &base_branch,
+                        ) {
+                            warnings.push(w);
+                        }
                     }
-                    if let Some(w) = outside_landing_warning(
-                        &evidence,
-                        &crate::trust::surface_paths(&repo_root),
-                        &base_branch,
-                    ) {
-                        warnings.push(w);
+                    Landing::Verified { merge } => {
+                        actions.push(format!("merged_by_an_earlier_cs_done: {merge}"));
                     }
-                    landed_outside = Some(evidence.landing.unwrap_or_default());
+                    Landing::Unverified { merge, base, undo } => {
+                        actions.push(match merge {
+                            Some(merge) => format!("merged_by_an_earlier_cs_done: {merge}"),
+                            None => "unfinished_earlier_cs_done: its gate is run now".to_owned(),
+                        });
+                        gate_base = Some(base.clone());
+                        rollback_target.clone_from(undo);
+                    }
                 }
             }
             Ok(MergeLoopOutcome::NoBranch) => {
@@ -3748,8 +4046,19 @@ fn run_with_remote_before_lock(
         let mut replaced_trust: Option<&PreMergeTrust> = None;
         // Issue #214: the revision this invocation's own merge produced. The
         // rollback below is a compare-and-swap against it, so it can never
-        // discard a commit another writer put on the base afterwards.
-        let own_merge_head = git_head(&repo_root).ok();
+        // discard a commit another writer put on the base afterwards. A merge
+        // of an earlier run was found to be the head when it was classified.
+        let own_merge_head = match &landing {
+            Landing::Unverified { merge, .. } => merge.clone(),
+            _ => git_head(&repo_root).ok(),
+        };
+        // Undoing one merge does not undo an older one without its gate.
+        let earlier_merge_remains = match &landing {
+            Landing::ThisRun => owed_from.is_some(),
+            _ => unfinished.unverified.first().is_some_and(|oldest| {
+                unfinished.unverified.len() > 1 || owed_from.as_ref() != Some(&oldest.onto)
+            }),
+        };
         // Issue #109: a merge that changes the trusted shell surface is refused
         // unless the merged surface is itself trusted — on every gate rung.
         // Before this check the refusal was a side effect of the gate running a
@@ -3757,9 +4066,7 @@ fn run_with_remote_before_lock(
         // the cargo rung verified, or one no gate was declared for, landed a
         // new `post_merge` hook unreviewed.
         if let (Some(pmh), Some(pre)) = (
-            pre_merge_head
-                .as_deref()
-                .filter(|_| landed_outside.is_none()),
+            gate_base.as_deref().filter(|_| landing.needs_gate()),
             pre_merge_trust.as_ref(),
         ) {
             let changed = post_merge_changed_files(&repo_root, pmh).unwrap_or_default();
@@ -3786,6 +4093,7 @@ fn run_with_remote_before_lock(
                                 &repo_root,
                                 rollback_target.as_deref(),
                                 own_merge_head.as_deref(),
+                                earlier_merge_remains,
                                 merge_dispatch_seq,
                                 &actions,
                                 &e.to_string(),
@@ -3829,6 +4137,7 @@ fn run_with_remote_before_lock(
                         &repo_root,
                         rollback_target.as_deref(),
                         own_merge_head.as_deref(),
+                        earlier_merge_remains,
                         merge_dispatch_seq,
                         &actions,
                         &cause,
@@ -3839,13 +4148,21 @@ fn run_with_remote_before_lock(
             }
         }
 
-        let gate_outcome = match pre_merge_head.as_deref() {
+        let gate_outcome = match gate_base.as_deref() {
             // No merge, nothing to verify: no integrity_command, no cargo
             // check, no build_command, and no trust check on their behalf.
-            _ if landed_outside.is_some() => {
+            _ if landing == Landing::Outside => {
                 actions.push(
                     "post_merge_compile_gate: skipped — cs done merged nothing (branch already \
                      landed on the base)"
+                        .to_owned(),
+                );
+                GateOutcome::NothingToVerify
+            }
+            _ if !landing.needs_gate() => {
+                actions.push(
+                    "post_merge_compile_gate: skipped — it passed in the cs done that made the \
+                     merge"
                         .to_owned(),
                 );
                 GateOutcome::NothingToVerify
@@ -3866,6 +4183,7 @@ fn run_with_remote_before_lock(
                         &repo_root,
                         rollback_target.as_deref(),
                         own_merge_head.as_deref(),
+                        earlier_merge_remains,
                         merge_dispatch_seq,
                         &actions,
                         &e.to_string(),
@@ -3883,6 +4201,7 @@ fn run_with_remote_before_lock(
                     &repo_root,
                     rollback_target.as_deref(),
                     own_merge_head.as_deref(),
+                    earlier_merge_remains,
                     merge_dispatch_seq,
                     &actions,
                     "post-merge gate refused DONE but no pre-merge revision was captured",
@@ -3902,7 +4221,7 @@ fn run_with_remote_before_lock(
             GateOutcome::Verified { description } => {
                 actions.push(format!("post_merge_compile_gate: {description}"));
             }
-            GateOutcome::NothingToVerify if landed_outside.is_some() => {}
+            GateOutcome::NothingToVerify if !landing.needs_gate() => {}
             GateOutcome::NothingToVerify => {
                 actions.push(
                     "post_merge_compile_gate: nothing to verify (no Rust or build-structural change)"
@@ -3953,7 +4272,7 @@ fn run_with_remote_before_lock(
                         .as_ref()
                         .filter(|pre| merge_invalidated_trust(&pre.status, trust_refusal.as_ref()))
                         .map(|pre| {
-                            let changed = pre_merge_head
+                            let changed = gate_base
                                 .as_deref()
                                 .and_then(|pmh| post_merge_changed_files(&repo_root, pmh).ok())
                                 .unwrap_or_default();
@@ -3968,6 +4287,11 @@ fn run_with_remote_before_lock(
                                 &paths,
                                 command.as_deref(),
                             )
+                        })
+                        .or_else(|| {
+                            let owed = rollback_target.is_none() || earlier_merge_remains;
+                            (owed && trust_refusal.is_none())
+                                .then(|| unchecked_owed_range_remedy(&mol_id))
                         });
                     return Err(refuse_post_merge_and_rollback(
                         ctx,
@@ -3977,6 +4301,7 @@ fn run_with_remote_before_lock(
                         &repo_root,
                         rollback_target.as_deref(),
                         own_merge_head.as_deref(),
+                        earlier_merge_remains,
                         merge_dispatch_seq,
                         &actions,
                         &cause,
@@ -4152,7 +4477,8 @@ fn run_with_remote_before_lock(
             );
         }
 
-        if let (Some(hook_cmd), true) = (cfg.hooks.post_merge.as_ref(), landed_outside.is_some()) {
+        if let (Some(hook_cmd), true) = (cfg.hooks.post_merge.as_ref(), landing == Landing::Outside)
+        {
             // The hook deploys what `cs done` merged. This `cs done` merged
             // nothing, so there is nothing of its own to deploy: whoever moved
             // the base owns the deploy. Witnessed like every other skip.
@@ -4586,9 +4912,8 @@ fn run_with_remote_before_lock(
         BranchDeleteDecision::RefuseUnmerged => warnings.push(format!(
             "GUARD anti-wipe (5eba): refusing to delete branch {branch_name} — its commits are \
              NOT reachable from base `{base_branch}`. The branch is the only copy of the work. \
-             Merge it first (`git checkout {base_branch} && git merge {branch_name}`), then rerun \
-             `cs done`. This guard overrides --force; to discard the work deliberately run \
-             `git branch -D {branch_name}` by hand."
+             Rerun `cs done {mol_id}`, which checks and merges what is left. This guard overrides \
+             --force; to discard the work deliberately run `git branch -D {branch_name}` by hand."
         )),
         BranchDeleteDecision::RefuseMergeFailed => warnings.push(format!(
             "branch {branch_name} not deleted — merge did not succeed (use --force to override)"
@@ -4703,12 +5028,10 @@ fn run_with_remote_before_lock(
                 "teardown reported success but did NOT integrate the work: branch \
                  {branch_name} still has commit(s) not reachable from base `{base}`. \
                  `cs done` refuses to exit 0 on a silent no-op merge \
-                 (task-20260531-1b35). The branch is the only copy of the work — \
-                 merge it before tearing down:\n\
-                 \n    git checkout {base} && git merge {branch_name}\n\
-                 \nthen rerun `cs done {mol_id}`. If you ran `cs done` from inside a \
-                 worktree, run it from the main checkout instead. To discard the work \
-                 deliberately, delete the branch by hand."
+                 (task-20260531-1b35). The branch is the only copy of that work. A commit \
+                 added while `cs done` ran is not merged, because nothing has checked it: \
+                 rerun `cs done {mol_id}` from the main checkout, which checks and merges \
+                 what is left. To discard the work deliberately, delete the branch by hand."
             ));
         }
     }
@@ -5207,22 +5530,25 @@ fn try_merge_with_escalation(
     // definitely initialised on the only path that reaches the escalation loop.
     let mut last_conflict_files: Vec<String>;
 
-    // First attempt — purely mechanical.
-    match try_merge_branch_with_subject(
+    // First attempt — purely mechanical. It merges the admitted object, not
+    // whatever the branch names by the time git reads it.
+    let first_target = admitted_head.unwrap_or(branch);
+    match try_merge_branch_target_with_subject(
         repo_root,
         branch,
+        first_target,
         base,
         strategy,
         coauthor_trailers,
         merge_subject,
     ) {
         MergeOutcome::Merged { onto } => {
-            if verify_merge(repo_root, branch, base) {
+            if verify_merge(repo_root, first_target, base) {
                 return Ok(MergeLoopOutcome::Merged { onto });
             }
             return Err(anyhow::anyhow!(
                 "teardown aborted: merge reported success but post-merge verification failed \
-                 (branch {branch} is NOT an ancestor of base {base} after merge — \
+                 ({first_target} of {branch} is NOT an ancestor of base {base} after merge — \
                  likely silent merge to wrong branch or concurrent race; \
                  inspect `git reflog` and `git fsck --lost-found` to recover)\n\n\
                  task-20260509-94f0 mode B: a successful `git merge` advanced the \
@@ -5369,7 +5695,7 @@ fn try_merge_with_escalation(
             merge_subject,
         ) {
             MergeOutcome::Merged { onto } => {
-                if verify_merge(repo_root, branch, base) {
+                if verify_merge(repo_root, merge_target, base) {
                     record_escalation(store, mol_id, retry, "merged");
                     return Ok(MergeLoopOutcome::MergedAfterEscalation {
                         retries: retry + 1,
@@ -5378,8 +5704,8 @@ fn try_merge_with_escalation(
                 }
                 return Err(anyhow::anyhow!(
                     "teardown aborted: merge reported success after escalation but \
-                     post-merge verification failed (branch {branch} is NOT an ancestor \
-                     of base {base} — silent-merge-to-wrong-branch or concurrent race)"
+                     post-merge verification failed ({merge_target} of {branch} is NOT an \
+                     ancestor of base {base} — silent-merge-to-wrong-branch or concurrent race)"
                 ));
             }
             MergeOutcome::AlreadyMerged => {
@@ -5589,8 +5915,9 @@ enum MergeOutcome {
     ///
     /// 1. **Genuinely already merged** — the branch carried real commits
     ///    that were integrated into base via a prior `cs done` (or by
-    ///    some other path). The molecule's `merged_at` stamp will be
-    ///    `Some`.
+    ///    some other path). The molecule's `merged_at` stamp is `Some`,
+    ///    unless that `cs done` stopped before the closure or somebody else
+    ///    landed the branch: [`classify_landing`] tells these apart.
     /// 2. **Empty branch** — the worker's output lives outside the
     ///    cosmon repo (galaxy bootstrap, vault artifact, …) or the
     ///    worker never made a commit, so `base..branch` is empty *and*
@@ -5713,6 +6040,7 @@ fn try_merge_branch(
     try_merge_branch_with_subject(repo_root, branch, base, strategy, coauthor_trailers, None)
 }
 
+#[cfg(test)]
 fn try_merge_branch_with_subject(
     repo_root: &Path,
     branch: &str,
@@ -5732,9 +6060,9 @@ fn try_merge_branch_with_subject(
     )
 }
 
-// Keep the display branch separate from the Git object to merge. Escalation
-// retries use the admitted object ID, so a concurrent ref update cannot make
-// Git integrate a different head after the freshness check.
+// Keep the display branch separate from the Git object to merge. `cs done`
+// passes the admitted object ID on every attempt, so a concurrent ref update
+// cannot make Git integrate a head that no check has seen.
 #[cfg(test)]
 fn try_merge_branch_target(
     repo_root: &Path,
@@ -5800,6 +6128,13 @@ fn try_merge_branch_target_with_subject(
         return MergeOutcome::AlreadyMerged;
     }
 
+    // Somebody is in the middle of a merge. Git would refuse anyway, but only
+    // after the flush below, and the overlap check would advise to commit,
+    // which completes that merge.
+    if let Some(refusal) = merge_in_progress_refusal(repo_root, branch) {
+        return MergeOutcome::Error(refusal);
+    }
+
     // `cs done` itself writes audit events (MergeDispatched, …) to
     // `.cosmon/state/events.jsonl` via `emit_one` *before* we get here.
     // That file is tracked (selective gitignore, ADR-030), so the write
@@ -5825,6 +6160,7 @@ fn try_merge_branch_target_with_subject(
         Ok(head) => head,
         Err(e) => return MergeOutcome::Error(e.to_string()),
     };
+    let before = tracked_changes(repo_root);
 
     // Attempt the merge. The flag set depends on strategy.
     //
@@ -5839,6 +6175,10 @@ fn try_merge_branch_target_with_subject(
     let repo_arg = repo_root.to_string_lossy().to_string();
     let mut cmd = Command::new("git");
     cmd.env("LC_ALL", "C");
+    // Git writes this in the base's reflog in the same step as the ref. It is
+    // how a later run knows that this merge is cosmon's, even when this run
+    // dies before it can record anything: see `own_merge`.
+    cmd.env("GIT_REFLOG_ACTION", own_merge::reflog_action(branch, &onto));
     cmd.args(["-C", &repo_arg, "merge"]);
     match strategy {
         MergeStrategy::FfOnly => {
@@ -5874,64 +6214,209 @@ fn try_merge_branch_target_with_subject(
             }
         }
     }
-    let output = cmd.output();
-
-    match output {
-        Ok(o) if o.status.success() => MergeOutcome::Merged { onto },
-        Ok(o) => {
-            // Distinguish textual conflicts (recoverable with manual
-            // editing) from ff-only refusal (recoverable by retrying with
-            // a different strategy) from other hard errors.
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let conflicts = list_unmerged_files(repo_root);
-            if !conflicts.is_empty() {
-                // Append-only JSONL files (events.jsonl, interactions.jsonl)
-                // conflict whenever both sides append. The entries are not
-                // semantically in conflict — they are just adjacent hunks
-                // in a file that grows monotonically. Auto-resolve by
-                // unioning both sides and sorting by timestamp. See
-                // docs/events-jsonl-merge.md for the rationale.
-                if conflicts.iter().all(|f| is_append_only_jsonl(f))
-                    && auto_resolve_append_only_jsonl(
-                        repo_root,
-                        &conflicts,
-                        branch,
-                        coauthor_trailers,
-                        merge_subject,
-                    )
-                    .is_ok()
-                {
-                    return MergeOutcome::Merged { onto };
-                }
-                // Roll the merge back so the worktree is left clean — the
-                // operator can resolve the conflict at their leisure and
-                // rerun `cs done` without having to `git merge --abort`
-                // themselves.
-                let _ = Command::new("git")
-                    .args(["-C", &repo_arg, "merge", "--abort"])
-                    .output();
-                return MergeOutcome::Conflict(conflicts);
-            }
-            if stderr.contains("Not possible to fast-forward")
-                || stderr.contains("non-fast-forward")
-            {
-                MergeOutcome::NotFastForward
-            } else {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                let detail = [stderr.trim(), stdout.trim()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                MergeOutcome::Error(if detail.is_empty() {
-                    format!("git merge exited with {} without a diagnostic", o.status)
-                } else {
-                    detail
-                })
-            }
-        }
+    match cmd.output() {
+        Ok(out) if out.status.success() => MergeOutcome::Merged { onto },
+        Ok(out) => settle_failed_merge(
+            repo_root,
+            branch,
+            &onto,
+            before.as_deref(),
+            &out,
+            coauthor_trailers,
+            merge_subject,
+        ),
         Err(e) => MergeOutcome::Error(e.to_string()),
     }
+}
+
+/// What a `git merge` that exited non-zero amounts to.
+///
+/// Only a conflict confined to append-only journals is resolved here, and then
+/// the merge has landed. In every other case nothing of it stays: `onto` is
+/// the base and `before` the tracked changes from just before the attempt.
+fn settle_failed_merge(
+    repo_root: &Path,
+    branch: &str,
+    onto: &str,
+    before: Option<&str>,
+    failed: &std::process::Output,
+    coauthor_trailers: &[String],
+    merge_subject: Option<&str>,
+) -> MergeOutcome {
+    // Distinguish textual conflicts (recoverable with manual
+    // editing) from ff-only refusal (recoverable by retrying with
+    // a different strategy) from other hard errors.
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let conflicts = list_unmerged_files(repo_root);
+    if !conflicts.is_empty() {
+        // Append-only JSONL files (events.jsonl, interactions.jsonl)
+        // conflict whenever both sides append. The entries are not
+        // semantically in conflict — they are just adjacent hunks
+        // in a file that grows monotonically. Auto-resolve by
+        // unioning both sides and sorting by timestamp. See
+        // docs/events-jsonl-merge.md for the rationale.
+        if conflicts.iter().all(|f| is_append_only_jsonl(f))
+            && auto_resolve_append_only_jsonl(
+                repo_root,
+                &conflicts,
+                branch,
+                onto,
+                coauthor_trailers,
+                merge_subject,
+            )
+            .is_ok()
+        {
+            return MergeOutcome::Merged {
+                onto: onto.to_owned(),
+            };
+        }
+        // Roll the merge back so the worktree is left clean — the
+        // operator can resolve the conflict at their leisure and
+        // rerun `cs done` without having to `git merge --abort`
+        // themselves.
+        return match take_back_half_done_merge(repo_root, onto, before) {
+            Ok(_) => MergeOutcome::Conflict(conflicts),
+            Err(left) => MergeOutcome::Error(left),
+        };
+    }
+    // A hook or a signature can refuse after git merged the files.
+    let taken_back = match take_back_half_done_merge(repo_root, onto, before) {
+        Ok(taken_back) => taken_back,
+        Err(left) => {
+            return MergeOutcome::Error(format!("{left}\n{}", without_commit_advice(&stderr)))
+        }
+    };
+    if stderr.contains("Not possible to fast-forward") || stderr.contains("non-fast-forward") {
+        MergeOutcome::NotFastForward
+    } else {
+        let stdout = String::from_utf8_lossy(&failed.stdout);
+        let mut detail = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if taken_back {
+            detail = format!(
+                "git merged the files and could not write the merge commit; {} and the \
+                 checkout is as it was before.\n{}",
+                own_merge::MERGE_TAKEN_BACK,
+                without_commit_advice(&detail)
+            );
+        }
+        MergeOutcome::Error(if detail.is_empty() {
+            format!(
+                "git merge exited with {} without a diagnostic",
+                failed.status
+            )
+        } else {
+            detail
+        })
+    }
+}
+
+/// What git said, without its advice to commit: following it would land the
+/// branch without its gate.
+fn without_commit_advice(said: &str) -> String {
+    said.trim()
+        .lines()
+        .filter(|line| !line.contains("to complete the merge"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The refusal when a merge is already in progress in the checkout, or `None`.
+///
+/// It never advises to commit: that would complete a merge nobody gated, and
+/// when the merge is the molecule's own branch the next `cs done` would take it
+/// for a landing by hand.
+fn merge_in_progress_refusal(repo_root: &Path, branch: &str) -> Option<String> {
+    let merging = merge_head(repo_root)?;
+    let own = if branch_head_oid(repo_root, branch).ok().flatten().as_ref() == Some(&merging) {
+        format!(
+            " It is the head of {branch}: completing that merge by hand would land it without \
+             its gate."
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "a merge of {merging} is already in progress in {} (MERGE_HEAD).{own} `cs done` merged \
+         nothing and left it untouched. Look at it with `git status`; once it is finished by \
+         whoever started it, or given up with `git merge --abort`, rerun `cs done {}`. \
+         {ABORT_BY_HAND}",
+        repo_root.display(),
+        branch.strip_prefix("feat/").unwrap_or(branch)
+    ))
+}
+
+/// How to abort a merge when git refuses to, for the two messages that leave
+/// one in progress. Git refuses when a file the merge wrote was changed since,
+/// for example by a hook, and goes on refusing until the file is put back.
+const ABORT_BY_HAND: &str = "If `git merge --abort` fails because a file is not up to date, that \
+     file was changed after the merge wrote it: copy it elsewhere to keep the change, run \
+     `git restore -- <file>`, and abort again. Git names one such file at a time.";
+
+/// The commit a merge in progress is merging, if there is one.
+fn merge_head(repo_root: &Path) -> Option<String> {
+    git_stdout(repo_root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .map(|oid| oid.trim().to_owned())
+}
+
+/// The tracked changes of the checkout, without cosmon's own state, which
+/// other processes write at any time. `None` when git cannot say.
+fn tracked_changes(repo_root: &Path) -> Option<String> {
+    git_stdout(
+        repo_root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--",
+            ".",
+            ":(exclude).cosmon/state",
+        ],
+    )
+}
+
+/// Abort the merge git left in progress, if it did, and check that the base
+/// and the checkout are as they were `before`. Answers whether there was one.
+///
+/// The caller has checked that no merge was in progress before its own, so this
+/// one is its own. A merge left there would be completed by the next
+/// `git commit`, with no gate.
+fn take_back_half_done_merge(
+    repo_root: &Path,
+    onto: &str,
+    before: Option<&str>,
+) -> Result<bool, String> {
+    if merge_head(repo_root).is_none() {
+        return Ok(false);
+    }
+    let abort = Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge", "--abort"])
+        .output();
+    let left = match abort {
+        Err(e) => e.to_string(),
+        Ok(out) if !out.status.success() => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        Ok(_) if merge_head(repo_root).is_some() => "MERGE_HEAD is still there".to_owned(),
+        Ok(_) if git_head(repo_root).ok().as_deref() != Some(onto) => {
+            format!("the base is no longer at {onto}")
+        }
+        Ok(_) if before.is_none() || tracked_changes(repo_root).as_deref() != before => {
+            "the tracked files are not as they were before the merge".to_owned()
+        }
+        Ok(_) => return Ok(true),
+    };
+    Err(format!(
+        "{}: {left}. Look at `git status` in {} before anything else; do not complete the merge \
+         by hand, it has passed no gate. {ABORT_BY_HAND}",
+        own_merge::MERGE_LEFT_HALF_DONE,
+        repo_root.display()
+    ))
 }
 
 /// Diagnose local edits before `git merge` can reject them with an opaque
@@ -6377,6 +6862,7 @@ fn auto_resolve_append_only_jsonl(
     repo_root: &Path,
     files: &[String],
     branch: &str,
+    onto: &str,
     coauthor_trailers: &[String],
     merge_subject: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -6411,6 +6897,8 @@ fn auto_resolve_append_only_jsonl(
     // `--no-edit` keeps the pre-attribution behavior byte-identical (F9).
     // Either form prevents $EDITOR from firing.
     let mut commit_cmd = Command::new("git");
+    // This commit is what moves the base, so it carries the reflog entry.
+    commit_cmd.env("GIT_REFLOG_ACTION", own_merge::reflog_action(branch, onto));
     commit_cmd.args(["-C", &repo_arg, "commit"]);
     if coauthor_trailers.is_empty() && merge_subject.is_none() {
         commit_cmd.arg("--no-edit");
@@ -7556,9 +8044,12 @@ fn trust_surface_remedy(
 /// - the fail-*closed* `Unverified` path (`[gates].fail_closed_on_unverified`).
 ///
 /// `rollback_target` is the base immediately before `git merge`, as the merge
-/// helper reported it ([`MergeOutcome::Merged`]); `None` means this run merged
-/// nothing, and the base is then left alone. `replaced_trust` is the trust
-/// `--review-shell` replaced, when it did.
+/// helper reported it ([`MergeOutcome::Merged`]), or as the reflog recorded it
+/// for a merge an earlier `cs done` made; `None` means no merge can be proved to
+/// be cosmon's and the latest on the base, which is then left alone.
+/// `earlier_merge_remains` says that undoing this merge leaves an older one
+/// without its gate. `replaced_trust` is the trust `--review-shell` replaced,
+/// when it did.
 ///
 /// The `MergeResult::Error` witness written here is what a downstream honesty
 /// auditor reads for a rolled-back merge — never a silent absence.
@@ -7571,6 +8062,7 @@ fn refuse_post_merge_and_rollback(
     repo_root: &Path,
     rollback_target: Option<&str>,
     own_merge_head: Option<&str>,
+    earlier_merge_remains: bool,
     merge_dispatch_seq: Option<cosmon_core::event_v2::Seq>,
     actions: &[String],
     cause: &str,
@@ -7580,7 +8072,9 @@ fn refuse_post_merge_and_rollback(
     let rollback = rollback_target.ok_or_else(|| {
         anyhow::anyhow!(
             "{ROLLBACK_KEPT_BASE}: this run did not make it (the branch was already on the \
-             base), so there is nothing of its own to undo and the base was left as it is"
+             base), and the base does not provably hold an earlier merge by `cs done` as its \
+             latest revision, so it was left as it is. Fix the base or undo the merge by hand; \
+             `cs done {mol_id}` runs the gate again"
         )
     });
     let rollback_result = rollback.and_then(|head| {
@@ -7599,9 +8093,12 @@ fn refuse_post_merge_and_rollback(
                 Some(Ok(())) => "; original shell trust restored".to_owned(),
                 Some(Err(e)) => format!("; CRITICAL: could not restore original shell trust: {e}"),
             };
-            format!(
-                "{cause}; restored the base and its checkout to the pre-merge revision{restored}"
-            )
+            let remains = if earlier_merge_remains {
+                format!("; {}", own_merge::EARLIER_MERGE_REMAINS)
+            } else {
+                String::new()
+            };
+            format!("{cause}; {}{restored}{remains}", own_merge::BASE_RESTORED)
         }
         Err(reset_err) => {
             let revoked = if replaced_trust.is_some() {
@@ -7612,7 +8109,10 @@ fn refuse_post_merge_and_rollback(
             } else {
                 String::new()
             };
-            format!("{cause}; CRITICAL: rollback of the base failed: {reset_err}{revoked}")
+            format!(
+                "{cause}; {}: {reset_err}{revoked}",
+                own_merge::ROLLBACK_FAILED
+            )
         }
     };
     let _ = cosmon_state::event_log::emit_one(
@@ -7648,6 +8148,22 @@ fn refuse_post_merge_and_rollback(
     anyhow::anyhow!(reason)
 }
 
+/// The way out when the gate owed for a merge already on the base covers a file
+/// that no gate here can check.
+///
+/// Such a range also holds what others landed since, so the worker's branch may
+/// have nothing to fix, and every rerun would refuse for the same file. A
+/// declared `integrity_command` is the first rung of the gate and answers for
+/// the whole tree.
+fn unchecked_owed_range_remedy(mol_id: &MoleculeId) -> String {
+    format!(
+        "This gate also covers commits that were on the base before this run, so what went \
+         unchecked may not be this molecule's. If nothing is wrong with it, declare a command \
+         that checks the whole tree as `[gates].integrity_command` in .cosmon/config.toml, run \
+         `cs trust`, then rerun `cs done {mol_id}`: that command is then the gate."
+    )
+}
+
 /// Action label that replaces the plain `merged` entry once the post-merge
 /// gate has rolled the merge back.
 pub(crate) const MERGE_ROLLED_BACK_ACTION: &str =
@@ -7658,13 +8174,15 @@ pub(crate) const MERGE_ROLLED_BACK_ACTION: &str =
 /// `git merge` succeeds before the gate runs, so `merged` (or
 /// `merged_after_N_escalation(s)`) is already in `actions` when the refusal
 /// fires. Printed under a rollback headline it read as a landed merge, and a
-/// pilot believed it. Every merge-landed label is replaced by
+/// pilot believed it. `already_merged` is there instead when the merge undone
+/// was made by an earlier run. Every merge-landed label is replaced by
 /// [`MERGE_ROLLED_BACK_ACTION`]; other labels (escalations, hooks) are kept.
 fn actions_after_rollback(actions: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(actions.len());
     for a in actions {
-        let landed =
-            a == "merged" || (a.starts_with("merged_after_") && a.ends_with("escalation(s)"));
+        let landed = a == "merged"
+            || a == "already_merged"
+            || (a.starts_with("merged_after_") && a.ends_with("escalation(s)"));
         if landed {
             if !out.iter().any(|x| x == MERGE_ROLLED_BACK_ACTION) {
                 out.push(MERGE_ROLLED_BACK_ACTION.to_owned());
@@ -8515,7 +9033,7 @@ fn rollback_base_if_unmoved(
     anyhow::bail!(
         "{ROLLBACK_KEPT_BASE}: the checkout could not be restored, so the base names the merge \
          {own_merge_head} again. git: {cause}\n{}",
-        undo_by_hand(repo_root, target, own_merge_head)
+        undo_by_hand(repo_root, target, own_merge_head, &[])
     );
 }
 
@@ -8525,20 +9043,24 @@ fn rollback_base_if_unmoved(
 /// is written. Git names one file at most, so the full list is computed here
 /// for the operator. A question that cannot be asked counts as an obstacle.
 fn rollback_obstacle(repo_root: &Path, target: &str, own_merge_head: &str) -> Option<String> {
-    let found = match dry_run_rollback(repo_root, target, own_merge_head) {
+    let (found, files) = match dry_run_rollback(repo_root, target, own_merge_head) {
         Ok(None) => return None,
-        Ok(Some((files, detail))) => format!(
-            "uncommitted changes in the base checkout overlap files this merge wrote, and \
-             undoing the merge would lose them:\n{}\ngit: {detail}",
-            quoted_listing(&files)
+        Ok(Some((files, detail))) => (
+            format!(
+                "uncommitted changes in the base checkout overlap files this merge wrote, and \
+                 undoing the merge would lose them:\n{}\ngit: {detail}",
+                quoted_listing(&files)
+            ),
+            files,
         ),
-        Err(e) => {
-            format!("could not check whether undoing the merge would lose local changes: {e}")
-        }
+        Err(e) => (
+            format!("could not check whether undoing the merge would lose local changes: {e}"),
+            Vec::new(),
+        ),
     };
     Some(format!(
         "{found}\n{}",
-        undo_by_hand(repo_root, target, own_merge_head)
+        undo_by_hand(repo_root, target, own_merge_head, &files)
     ))
 }
 
@@ -8560,13 +9082,32 @@ fn dry_run_rollback(
     Ok(Some((files, detail)))
 }
 
-/// How the operator finishes a rollback that `cs done` refused to do.
-fn undo_by_hand(repo_root: &Path, target: &str, own_merge_head: &str) -> String {
+/// How the operator finishes a rollback that `cs done` refused to do, given
+/// the `files` in the way, or none when they are not known.
+///
+/// With the journal among them a rerun is no way out: each run appends to it
+/// before it reaches the undo. Its `git stash` also goes without
+/// `--include-untracked`, which git refuses for a tracked file below an
+/// ignored directory, where a journal often is.
+fn undo_by_hand(repo_root: &Path, target: &str, own_merge_head: &str, files: &[String]) -> String {
+    let journal_in_the_way = files.iter().any(|file| is_append_only_jsonl(file));
+    let (aside, rerun) = if journal_in_the_way {
+        (
+            "`git stash push -- <files>`, with `--include-untracked` for a file git does not track",
+            "Rerunning `cs done` does not help here: cosmon keeps appending to its journal, one \
+             of these files, which stops the undo each time.",
+        )
+    } else {
+        (
+            "`git stash push --include-untracked -- <files>`",
+            "Or only put the changes aside and rerun `cs done`: it runs the gate again, and \
+             undoes the merge if the gate refuses.",
+        )
+    };
     format!(
         "The merge {own_merge_head} is still on the base. To undo it, in {}: put these changes \
-         aside (`git stash push --include-untracked -- <files>`), then, while HEAD is still that \
-         merge, run `git reset --keep {target}`. Do this before rerunning `cs done`: it would \
-         find the branch already on the base and close the molecule without running the gate.",
+         aside ({aside}), then, while HEAD is still that merge, run `git reset --keep {target}`. \
+         {rerun}",
         repo_root.display()
     )
 }
@@ -9020,12 +9561,14 @@ fn format_deploy_verification(v: &DeployVerification) -> (Option<String>, Option
 /// commit on the worker's branch. The subsequent merge sees disjoint paths
 /// across parallel branches and lands cleanly.
 ///
-/// Returns the list of relocated paths (by their original path). Idempotent:
+/// Returns the list of relocated paths (by their original path) and adds the
+/// commit to `own`, by which [`head_to_merge`] recognizes it. Idempotent:
 /// a branch that already scopes its artifacts is a no-op. Non-fatal: caller
 /// should convert errors into warnings, not abort teardown.
 fn relocate_workspace_artifacts(
     worktree_path: &Path,
     mol_id: &MoleculeId,
+    own: &mut Vec<String>,
 ) -> anyhow::Result<Vec<String>> {
     if !worktree_path.is_dir() {
         return Ok(Vec::new());
@@ -9099,26 +9642,12 @@ fn relocate_workspace_artifacts(
         "chore(done): relocate workspace artifacts to molecule/{}/",
         mol_id.as_str()
     );
-    let mut commit_args: Vec<String> = vec![
-        "-C".into(),
-        worktree_arg.clone(),
-        "commit".into(),
-        "-m".into(),
-        msg,
-        "--".into(),
-    ];
-    for (src, dst) in &renames {
-        // Include both sides; git commit needs both to record the rename.
-        commit_args.push(src.clone());
-        commit_args.push(dst.clone());
-    }
-    let commit = Command::new("git").args(&commit_args).output()?;
-    if !commit.status.success() {
-        return Err(anyhow::anyhow!(
-            "git commit (relocate) failed: {}",
-            String::from_utf8_lossy(&commit.stderr).trim()
-        ));
-    }
+    // Include both sides; git commit needs both to record the rename.
+    let paths: Vec<String> = renames
+        .into_iter()
+        .flat_map(|(src, dst)| [src, dst])
+        .collect();
+    commit_own_rewrite(&worktree_arg, &msg, &paths, own)?;
 
     Ok(moved)
 }
@@ -9132,6 +9661,8 @@ fn relocate_workspace_artifacts(
 /// free number; the file is renamed (`git mv`), its title self-reference is
 /// rewritten, and the change is committed on the worker's branch so the
 /// subsequent merge lands without a number clash. Returns the applied plans.
+/// Each commit is added to `own` as it is made, so that one made before a later
+/// failure is still recognized by [`head_to_merge`].
 ///
 /// Defensive by construction, mirroring [`relocate_workspace_artifacts`]:
 /// a missing worktree, a non-git path, or a repo with no `docs/adr/` is a
@@ -9141,6 +9672,7 @@ fn relocate_workspace_artifacts(
 fn renumber_colliding_adrs(
     worktree_path: &Path,
     base_branch: &str,
+    own: &mut Vec<String>,
 ) -> anyhow::Result<Vec<crate::adr::RenumberPlan>> {
     if !worktree_path.is_dir() {
         return Ok(Vec::new());
@@ -9235,24 +9767,8 @@ fn renumber_colliding_adrs(
             crate::adr::format_adr_number(plan.old_number),
             crate::adr::format_adr_number(plan.new_number),
         );
-        let commit = Command::new("git")
-            .args([
-                "-C",
-                &wt,
-                "commit",
-                "-m",
-                &msg,
-                "--",
-                &plan.old_path,
-                &plan.new_path,
-            ])
-            .output()?;
-        if !commit.status.success() {
-            return Err(anyhow::anyhow!(
-                "git commit (renumber) failed: {}",
-                String::from_utf8_lossy(&commit.stderr).trim()
-            ));
-        }
+        let paths = [plan.old_path.clone(), plan.new_path.clone()];
+        commit_own_rewrite(&wt, &msg, &paths, own)?;
         applied.push(plan);
     }
 
@@ -15735,7 +16251,7 @@ mod tests {
             .success());
 
         let mol_id = MoleculeId::new("task-20260418-aaaa").unwrap();
-        let moved = relocate_workspace_artifacts(repo, &mol_id).expect("relocate");
+        let moved = relocate_workspace_artifacts(repo, &mol_id, &mut Vec::new()).expect("relocate");
         assert_eq!(moved, vec!["molecule/review.md".to_owned()]);
 
         assert!(!repo.join("molecule/review.md").exists());
@@ -15770,7 +16286,7 @@ mod tests {
             .trim()
             .to_owned();
 
-        let moved = relocate_workspace_artifacts(repo, &mol_id).expect("relocate");
+        let moved = relocate_workspace_artifacts(repo, &mol_id, &mut Vec::new()).expect("relocate");
         assert!(moved.is_empty());
 
         let head_after = git(repo, &["rev-parse", "HEAD"]);
@@ -15796,7 +16312,7 @@ mod tests {
         assert!(git(repo, &["commit", "-q", "-m", "mixed"]).status.success());
 
         let mol_id = MoleculeId::new("task-20260418-dddd").unwrap();
-        let moved = relocate_workspace_artifacts(repo, &mol_id).expect("relocate");
+        let moved = relocate_workspace_artifacts(repo, &mol_id, &mut Vec::new()).expect("relocate");
         assert_eq!(moved, vec!["molecule/report.md".to_owned()]);
 
         // Our new file is scoped; the other molecule's scoping is untouched.
@@ -15827,7 +16343,7 @@ mod tests {
         assert!(git(repo, &["commit", "-q", "-m", "review: A"])
             .status
             .success());
-        relocate_workspace_artifacts(repo, &mol_a).expect("relocate A");
+        relocate_workspace_artifacts(repo, &mol_a, &mut Vec::new()).expect("relocate A");
 
         // Branch B starts from main, writes the same path, then relocates.
         assert!(git(repo, &["checkout", "-q", "main"]).status.success());
@@ -15841,7 +16357,7 @@ mod tests {
         assert!(git(repo, &["commit", "-q", "-m", "review: B"])
             .status
             .success());
-        relocate_workspace_artifacts(repo, &mol_b).expect("relocate B");
+        relocate_workspace_artifacts(repo, &mol_b, &mut Vec::new()).expect("relocate B");
 
         // Land branch A first (fast-forward or merge commit — both fine).
         assert!(git(repo, &["checkout", "-q", "main"]).status.success());
@@ -15895,7 +16411,7 @@ mod tests {
         assert!(git(repo, &["add", "molecule/"]).status.success());
         assert!(git(repo, &["commit", "-q", "-m", "both"]).status.success());
 
-        let moved = relocate_workspace_artifacts(repo, &mol_id).expect("relocate");
+        let moved = relocate_workspace_artifacts(repo, &mol_id, &mut Vec::new()).expect("relocate");
         assert!(moved.is_empty(), "collision should skip, not fail");
 
         // Source untouched.
