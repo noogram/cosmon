@@ -2194,6 +2194,46 @@ mod tests {
         store.save_molecule(&mol.id, &mol).unwrap();
     }
 
+    fn archive_entry_count(state_dir: &Path, molecule_id: &str) -> usize {
+        let archive_root = state_dir.join("archive");
+        let Ok(years) = std::fs::read_dir(archive_root) else {
+            return 0;
+        };
+
+        years
+            .flatten()
+            .filter_map(|year| {
+                year.file_type()
+                    .ok()
+                    .filter(|kind| kind.is_dir())
+                    .map(|_| year)
+            })
+            .flat_map(|year| {
+                std::fs::read_dir(year.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .filter_map(|month| {
+                month
+                    .file_type()
+                    .ok()
+                    .filter(|kind| kind.is_dir())
+                    .map(|_| month)
+            })
+            .flat_map(|month| {
+                std::fs::read_dir(month.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && entry.file_name() == molecule_id
+            })
+            .count()
+    }
+
     #[test]
     fn test_archive_past_backfills_terminal_molecules() {
         let tmp = TempDir::new().unwrap();
@@ -2285,37 +2325,18 @@ mod tests {
         };
 
         run(&ctx, &args).unwrap();
-        let entries_after_first: Vec<_> = std::fs::read_dir(state_dir.join("archive").join("2026"))
-            .unwrap()
-            .flatten()
-            .collect();
-        assert!(
-            !entries_after_first.is_empty(),
-            "no archive after first run"
+        assert_eq!(
+            archive_entry_count(&state_dir, "task-20260401-idmp"),
+            1,
+            "expected one archive entry after first run"
         );
 
         run(&ctx, &args).unwrap();
-
-        let mut count = 0usize;
-        for year in std::fs::read_dir(state_dir.join("archive"))
-            .unwrap()
-            .flatten()
-        {
-            if !year.file_type().unwrap().is_dir() {
-                continue;
-            }
-            for month in std::fs::read_dir(year.path()).unwrap().flatten() {
-                if !month.file_type().unwrap().is_dir() {
-                    continue;
-                }
-                for mol in std::fs::read_dir(month.path()).unwrap().flatten() {
-                    if mol.file_name() == "task-20260401-idmp" {
-                        count += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(count, 1, "idempotence violated: {count} entries");
+        assert_eq!(
+            archive_entry_count(&state_dir, "task-20260401-idmp"),
+            1,
+            "idempotence violated: expected one archive entry after second run"
+        );
     }
 
     #[test]
@@ -2374,14 +2395,10 @@ mod tests {
         };
         run(&ctx, &args).unwrap();
 
-        let archive_mol_path = state_dir
-            .join("archive")
-            .join("2026")
-            .join("04")
-            .join("task-20260401-skip");
-        assert!(
-            !archive_mol_path.exists(),
-            "already-archived molecule should not be re-archived"
+        assert_eq!(
+            archive_entry_count(&state_dir, "task-20260401-skip"),
+            0,
+            "already-archived molecule should not have an archive entry"
         );
     }
 
