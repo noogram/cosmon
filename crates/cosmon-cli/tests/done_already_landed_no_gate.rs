@@ -684,3 +684,78 @@ fn closure_names_a_surface_edit_made_by_another_commit_inside_the_range() {
         "{text}"
     );
 }
+
+/// A first `cs done` reported a conflict, so it left nothing on the base. The
+/// operator then resolved it and landed the branch by hand: that landing is
+/// not cosmon's, and no gate runs for it.
+#[test]
+fn a_landing_by_hand_after_a_conflict_reported_by_cs_done_runs_no_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let marker = repo.join("gate-ran.marker");
+    let (config, script) = failing_gate_config(&marker);
+    setup_repo(
+        repo,
+        &config,
+        &[("scripts/build.sh", &script), ("shared.txt", "base\n")],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    let branch = stage_branch(repo, &mol_id, &[("shared.txt", "worker\n")]);
+    write_file(repo, "shared.txt", "main\n");
+    git_ok(repo, &["commit", "-qam", "main edit"]);
+    grant_trust(repo, store.path());
+
+    let refused = done(repo, store.path(), &mol_id);
+    let text = combined(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{text}");
+    assert!(text.contains("MERGE CONFLICT"), "{text}");
+
+    assert!(
+        !git(repo, &["merge", "--no-ff", "--no-edit", &branch])
+            .status
+            .success(),
+        "fixture: the landing by hand meets the same conflict"
+    );
+    write_file(repo, "shared.txt", "resolved\n");
+    git_ok(repo, &["commit", "-qam", "land the branch by hand"]);
+
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("landed_outside_cs_done"), "{text}");
+    assert!(!marker.exists(), "a landing by hand gets no gate:\n{text}");
+    assert!(!molecule_state(repo, &mol_id)["merged_at"].is_null());
+}
+
+/// Same for a landing by hand after a refused gate whose merge was undone:
+/// the merge now on the base is not the one that was refused.
+#[test]
+fn a_landing_by_hand_after_an_undone_merge_runs_no_second_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let marker = repo.join("gate-ran.marker");
+    let (config, script) = failing_gate_config(&marker);
+    setup_repo(
+        repo,
+        &config,
+        &[("scripts/build.sh", &script), ("src/main.py", "print()\n")],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    let branch = stage_branch(repo, &mol_id, &[("src/work.py", "print('w')\n")]);
+    grant_trust(repo, store.path());
+
+    let refused = done(repo, store.path(), &mol_id);
+    let text = combined(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{text}");
+    assert!(text.contains("merge rolled back"), "{text}");
+    fs::remove_file(&marker).expect("the first run ran the gate");
+
+    land_by_hand(repo, &branch, Landing::NoFf);
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("landed_outside_cs_done"), "{text}");
+    assert!(!marker.exists(), "a landing by hand gets no gate:\n{text}");
+}
