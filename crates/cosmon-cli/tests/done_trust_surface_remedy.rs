@@ -310,7 +310,10 @@ fn reviewed_shell_gate_failure_does_not_trust_an_edit_made_during_the_gate() {
     setup_repo(
         repo,
         GATED_CONFIG,
-        &[("scripts/gate.sh", gate.as_str()), ("src/main.py", "pass\n")],
+        &[
+            ("scripts/gate.sh", gate.as_str()),
+            ("src/main.py", "pass\n"),
+        ],
     );
     let mol_id = nucleate_terminal(repo, store.path());
     stage_branch(
