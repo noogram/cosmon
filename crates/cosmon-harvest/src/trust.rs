@@ -662,6 +662,27 @@ pub fn grant(start: &Path, store: &Path) -> std::io::Result<PathBuf> {
     Ok(key_root)
 }
 
+/// The grant on record for the repository containing `start`, exactly as
+/// written, or `None` when there is none. With [`restore_grant`] it lets `cs
+/// done` put an operator's earlier decision back instead of taking a new one
+/// in their name.
+#[must_use]
+pub fn recorded_grant(start: &Path, store: &Path) -> Option<String> {
+    std::fs::read_to_string(grant_file(store, &key_root_or_fallback(start))).ok()
+}
+
+/// Put back a grant read with [`recorded_grant`]. Unlike [`grant`] it does not
+/// look at the files: if the shell surface is no longer the one that was
+/// trusted, the repository reads [`TrustStatus::Stale`].
+///
+/// # Errors
+///
+/// Returns the I/O error when the store cannot be written.
+pub fn restore_grant(start: &Path, store: &Path, recorded: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(store)?;
+    std::fs::write(grant_file(store, &key_root_or_fallback(start)), recorded)
+}
+
 /// Remove any trust grant for the repository containing `start` from `store`.
 /// Returns `true` if a grant existed and was removed, `false` if there was
 /// nothing to revoke. Returns the resolved key-root alongside for reporting.
