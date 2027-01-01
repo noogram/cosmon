@@ -3700,34 +3700,23 @@ fn run_with_remote_before_lock(
     let admitted_head = preliminary_git
         .as_ref()
         .and_then(|(_, branch_head)| branch_head.as_deref());
-    // The base is the very merge an open dispatch announced, and the branch
-    // brings nothing more: that dispatch stands, and the verdict of this run
-    // answers it. A second one would be a local edit of the journal, and in a
-    // galaxy that tracks it, it would stop this run from undoing the merge.
-    let standing_dispatch = unfinished.open_dispatch.filter(|_| {
-        unfinished.unverified.last().map(|own| &own.merge) == pre_merge_head.as_ref()
-            && admitted_head
-                .is_some_and(|head| branch_is_ancestor_of(&repo_root, head, &base_branch))
-    });
     let merge_dispatch_seq = if args.no_merge || resuming_integrated {
         None
     } else {
-        standing_dispatch.or_else(|| {
-            cosmon_state::event_log::emit_one(
-                &events_path,
-                cosmon_core::event_v2::EventV2::MergeDispatched {
-                    molecule: mol_id.clone(),
-                    branch: branch_name.clone(),
-                    // ADR-105 / I9': worker-driven local merges carry no
-                    // federation lineage. `cs delegate` (task-20260518-e541)
-                    // and the future federation writer will stamp this when
-                    // the molecule originated in a sister galaxy.
-                    federation_provenance: None,
-                },
-                None,
-            )
-            .ok()
-        })
+        cosmon_state::event_log::emit_one(
+            &events_path,
+            cosmon_core::event_v2::EventV2::MergeDispatched {
+                molecule: mol_id.clone(),
+                branch: branch_name.clone(),
+                // ADR-105 / I9': worker-driven local merges carry no
+                // federation lineage. `cs delegate` (task-20260518-e541)
+                // and the future federation writer will stamp this when
+                // the molecule originated in a sister galaxy.
+                federation_provenance: None,
+            },
+            None,
+        )
+        .ok()
     };
 
     // Pre-merge relocation: workers occasionally commit durable artifacts to
@@ -3943,19 +3932,16 @@ fn run_with_remote_before_lock(
                     ))),
                     ContradictsStamp::No,
                 );
-                // A standing dispatch is still owed its verdict; this is none.
-                if standing_dispatch.is_none() {
-                    let _ = cosmon_state::event_log::emit_one(
-                        &events_path,
-                        cosmon_core::event_v2::EventV2::MergeCompleted {
-                            molecule: mol_id.clone(),
-                            branch: branch_name.clone(),
-                            result: cosmon_core::event_v2::MergeResult::Conflict,
-                            federation_provenance: None,
-                        },
-                        merge_dispatch_seq,
-                    );
-                }
+                let _ = cosmon_state::event_log::emit_one(
+                    &events_path,
+                    cosmon_core::event_v2::EventV2::MergeCompleted {
+                        molecule: mol_id.clone(),
+                        branch: branch_name.clone(),
+                        result: cosmon_core::event_v2::MergeResult::Conflict,
+                        federation_provenance: None,
+                    },
+                    merge_dispatch_seq,
+                );
                 report_merge_failure(
                     ctx,
                     &repo_root,
@@ -3998,19 +3984,16 @@ fn run_with_remote_before_lock(
                     Some(short_detail(&e.to_string())),
                     ContradictsStamp::No,
                 );
-                // A standing dispatch is still owed its verdict; this is none.
-                if standing_dispatch.is_none() {
-                    let _ = cosmon_state::event_log::emit_one(
-                        &events_path,
-                        cosmon_core::event_v2::EventV2::MergeCompleted {
-                            molecule: mol_id.clone(),
-                            branch: branch_name.clone(),
-                            result: cosmon_core::event_v2::MergeResult::Error(e.to_string()),
-                            federation_provenance: None,
-                        },
-                        merge_dispatch_seq,
-                    );
-                }
+                let _ = cosmon_state::event_log::emit_one(
+                    &events_path,
+                    cosmon_core::event_v2::EventV2::MergeCompleted {
+                        molecule: mol_id.clone(),
+                        branch: branch_name.clone(),
+                        result: cosmon_core::event_v2::MergeResult::Error(e.to_string()),
+                        federation_provenance: None,
+                    },
+                    merge_dispatch_seq,
+                );
                 report_merge_failure(
                     ctx,
                     &repo_root,
@@ -9050,7 +9033,7 @@ fn rollback_base_if_unmoved(
     anyhow::bail!(
         "{ROLLBACK_KEPT_BASE}: the checkout could not be restored, so the base names the merge \
          {own_merge_head} again. git: {cause}\n{}",
-        undo_by_hand(repo_root, target, own_merge_head)
+        undo_by_hand(repo_root, target, own_merge_head, &[])
     );
 }
 
@@ -9060,20 +9043,24 @@ fn rollback_base_if_unmoved(
 /// is written. Git names one file at most, so the full list is computed here
 /// for the operator. A question that cannot be asked counts as an obstacle.
 fn rollback_obstacle(repo_root: &Path, target: &str, own_merge_head: &str) -> Option<String> {
-    let found = match dry_run_rollback(repo_root, target, own_merge_head) {
+    let (found, files) = match dry_run_rollback(repo_root, target, own_merge_head) {
         Ok(None) => return None,
-        Ok(Some((files, detail))) => format!(
-            "uncommitted changes in the base checkout overlap files this merge wrote, and \
-             undoing the merge would lose them:\n{}\ngit: {detail}",
-            quoted_listing(&files)
+        Ok(Some((files, detail))) => (
+            format!(
+                "uncommitted changes in the base checkout overlap files this merge wrote, and \
+                 undoing the merge would lose them:\n{}\ngit: {detail}",
+                quoted_listing(&files)
+            ),
+            files,
         ),
-        Err(e) => {
-            format!("could not check whether undoing the merge would lose local changes: {e}")
-        }
+        Err(e) => (
+            format!("could not check whether undoing the merge would lose local changes: {e}"),
+            Vec::new(),
+        ),
     };
     Some(format!(
         "{found}\n{}",
-        undo_by_hand(repo_root, target, own_merge_head)
+        undo_by_hand(repo_root, target, own_merge_head, &files)
     ))
 }
 
@@ -9095,13 +9082,32 @@ fn dry_run_rollback(
     Ok(Some((files, detail)))
 }
 
-/// How the operator finishes a rollback that `cs done` refused to do.
-fn undo_by_hand(repo_root: &Path, target: &str, own_merge_head: &str) -> String {
+/// How the operator finishes a rollback that `cs done` refused to do, given
+/// the `files` in the way, or none when they are not known.
+///
+/// With the journal among them a rerun is no way out: each run appends to it
+/// before it reaches the undo. Its `git stash` also goes without
+/// `--include-untracked`, which git refuses for a tracked file below an
+/// ignored directory, where a journal often is.
+fn undo_by_hand(repo_root: &Path, target: &str, own_merge_head: &str, files: &[String]) -> String {
+    let journal_in_the_way = files.iter().any(|file| is_append_only_jsonl(file));
+    let (aside, rerun) = if journal_in_the_way {
+        (
+            "`git stash push -- <files>`, with `--include-untracked` for a file git does not track",
+            "Rerunning `cs done` does not help here: cosmon keeps appending to its journal, one \
+             of these files, which stops the undo each time.",
+        )
+    } else {
+        (
+            "`git stash push --include-untracked -- <files>`",
+            "Or only put the changes aside and rerun `cs done`: it runs the gate again, and \
+             undoes the merge if the gate refuses.",
+        )
+    };
     format!(
         "The merge {own_merge_head} is still on the base. To undo it, in {}: put these changes \
-         aside (`git stash push --include-untracked -- <files>`), then, while HEAD is still that \
-         merge, run `git reset --keep {target}`. Or only put the changes aside and rerun \
-         `cs done`: it runs the gate again, and undoes the merge if the gate refuses.",
+         aside ({aside}), then, while HEAD is still that merge, run `git reset --keep {target}`. \
+         {rerun}",
         repo_root.display()
     )
 }

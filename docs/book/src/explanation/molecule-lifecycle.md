@@ -151,6 +151,8 @@ base, the report says `NOT rolled back`, names the files, and gives the two
 commands that finish the rollback by hand (`git stash push`, then
 `git reset --keep`). You can also put the edits aside and rerun
 `cs done <id>`: it runs the gate again and undoes the merge if the gate refuses.
+The report does not offer that rerun when a tracked event journal is among the
+files: every run appends to it, so the rerun would be stopped too.
 
 A merge made by `cs done` is never closed without its gate. If `cs done` is
 killed while the gate runs, its merge stays on the base. The next
