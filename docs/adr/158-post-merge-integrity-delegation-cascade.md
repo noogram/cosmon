@@ -305,28 +305,51 @@ killed during the gate, or whose refused merge it could not undo.
   `cs done <molecule> onto <previous base>`. Git writes that entry together with
   the ref, and a landing by hand does not carry it. The event journal is the
   second record: a `merge_dispatched` with no `merge_completed`, or a completion
-  saying that the merge stayed on the base.
+  saying that the merge stayed on the base. A rerun that finds such a merge as
+  the latest revision of the base, with its dispatch still unanswered and nothing
+  new on the branch, writes no second dispatch: its verdict answers the first.
+  Otherwise, in a galaxy that tracks its journal, the rerun would edit a file the
+  merge wrote and could not undo it.
 - **Rule.** The gate runs when the base holds such a merge of this molecule that
-  is later than its last passed or undone gate, or when the journal shows a run
-  without a verdict. It also runs when a journal line about the molecule cannot
-  be read. Otherwise the landing is outside `cs done`.
+  is later than its last passed gate, or when the journal shows a run without a
+  verdict. It also runs when a journal line about the molecule cannot be read.
+  Otherwise the landing is outside `cs done`. Only a passed gate settles a
+  merge: one that was refused, undone, and then brought back to the base with
+  `git pull` or `git merge --ff-only` is gated again.
 - **What runs.** The #109 surface check and the cascade, over the range from the
   base before the oldest such merge to HEAD. Without a reflog entry the range
   starts at the first parent of the landing commit, else at the fork point, else
   it covers every file. Then `merge_completed`, `merged_at`, the `post_merge`
   hook and the teardown.
+- **An older merge below.** The journal can owe a gate for a merge older than the
+  one being gated: the one this run makes, or the oldest one the reflog names.
+  The range then starts where the branch was created, if the branch reflog dates
+  that before the run that left the debt and the base holds a commit of the
+  branch. If the creation is not known or is later, the range covers every file.
+  A refusal undoes the newest merge and records that an earlier one remains, so
+  the debt stays.
 - **Refusal.** The merge is undone only when the base holds exactly the merge the
   reflog names. Otherwise the base is left alone, and the next run asks again.
+  Such a range can hold files of other molecules that no gate checks. The refusal
+  then says to declare an `integrity_command` that checks the whole tree, which
+  is the first rung of the cascade.
 - **Gate passed, closure missing.** A run that died between the two is finished
   without a second gate; the hook it had not reached runs.
 - **Limits.** A landing by hand after a `cs done` that died before it merged gets
-  a gate it did not need. A merge made by a release without the reflog entry is
-  gated on the strength of the journal and never undone automatically. On such a
-  rerun the surface is read from the merged tree, so a delegated script the merge
+  a gate it did not need. So does one after a `--strategy ff-only` that an older
+  release refused, because that release wrote `merge_dispatched` first; the
+  refusal now comes before the event. A merge made by a release without the
+  reflog entry is gated on the strength of the journal and never undone
+  automatically. If two such merges of one molecule are on the base and nothing
+  is left to merge, the range covers the later one only. A refused merge without
+  a reflog entry that was undone and brought back is not recognized. On a rerun
+  the surface is read from the merged tree, so a delegated script the merge
   deleted is not named.
 
 Falsifiers: `a_rerun_after_an_interrupted_gate_runs_it_and_undoes_the_merge_it_refuses`
-and its neighbours in `crates/cosmon-cli/tests/done_pre_done_gate.rs`,
+and its neighbours in `crates/cosmon-cli/tests/done_pre_done_gate.rs`, among them
+`a_refused_merge_brought_back_to_the_base_still_owes_its_gate`,
 `a_rerun_after_a_refused_rollback_runs_the_gate_again_and_undoes_the_merge` in
-`done_rollback_scope.rs`, and the two landings by hand after a `cs done` in
-`done_already_landed_no_gate.rs`.
+`done_rollback_scope.rs`, and in `done_already_landed_no_gate.rs` the landings by
+hand after a `cs done` and the tests on `OwedMerge`, which cover an older merge
+below.
