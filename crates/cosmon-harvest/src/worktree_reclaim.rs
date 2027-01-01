@@ -1354,6 +1354,23 @@ mod tests {
         );
     }
 
+    /// `git worktree remove` deletes an untracked file without a word, so the
+    /// probe is the only thing that stands before it. A repository that hides
+    /// untracked files from `git status` must not hide them from the probe.
+    #[test]
+    fn the_dirty_probe_sees_untracked_files_whatever_git_is_configured_to_show() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(observe_dirty(repo), DirtyObservation::Clean);
+        std::fs::write(repo.join("notes.md"), "nobody has read this\n").unwrap();
+        assert_eq!(
+            observe_dirty(repo),
+            DirtyObservation::Dirty(vec!["?? notes.md".to_owned()])
+        );
+    }
+
     /// An external base for `target` next to the fixture repository, with
     /// a build directory for the fixture's molecule.
     #[cfg(unix)]

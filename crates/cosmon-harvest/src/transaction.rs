@@ -13858,6 +13858,23 @@ mod tests {
         );
     }
 
+    /// The setting hides new files from the question "is there anything to
+    /// commit?", and the harvest then left them out without a word.
+    #[test]
+    fn new_state_files_are_committed_whatever_git_is_configured_to_show() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        git(repo, &["config", "status.showUntrackedFiles", "no"]);
+        let events = ".cosmon/state/fleets/default/molecules/mol-b/events.jsonl";
+        std::fs::create_dir_all(repo.join(events).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(events), "new-event\n").unwrap();
+
+        assert!(flush_state_dir_changes(repo).expect("flush must succeed"));
+        let committed = git(repo, &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&committed.stdout).trim(), events);
+    }
+
     #[test]
     fn test_merge_branch_succeeds_when_state_dir_is_dirty_pre_merge() {
         // End-to-end: cs done's own MergeDispatched write dirties
