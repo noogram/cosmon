@@ -54,6 +54,7 @@
 //! has landed yet. See `run_pre_done_hook` and `report_pre_done_failure`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,7 @@ use cosmon_filestore::harvest_authority::{FileConsumptionLedger, FileHarvestJour
 use cosmon_filestore::FileStore;
 
 use crate::authorization_facts::{AuthorizationFacts, AuthorizationSources};
+use crate::git_paths;
 use crate::own_merge::{self, Unfinished};
 use crate::worktree_reclaim::observe_dirty;
 use cosmon_state::{MoleculeData, StateStore};
@@ -1270,20 +1272,7 @@ fn outside_landing(repo_root: &Path, branch: &str, base: &str) -> OutsideLanding
             .filter(|(c, _)| !c.is_empty())
         });
     let changed = fork.as_ref().and_then(|(fork_commit, _)| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["diff", "-z", "--name-only", fork_commit, &landing])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        Some(
-            String::from_utf8_lossy(&out.stdout)
-                .split('\0')
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .collect(),
-        )
+        git_paths::changed(git_on_index(repo_root, None), [fork_commit, &landing]).ok()
     });
     OutsideLanding {
         landing: Some(landing),
@@ -2149,48 +2138,39 @@ fn collect_identity_text_violations(
 /// `cs done` behaviour.
 const SCOPE_ALLOW_VAR: &str = "scope_allow";
 
-/// Run `git diff --name-only <range>` from `repo_root` and return the changed
-/// paths, one per element.
+/// The paths changed over `range`, one per element, a moved file under both
+/// its old and its new path.
 ///
 /// Conservative on probe failure — a missing branch, an empty range, or a
 /// non-git directory yields an empty `Vec`, so the caller partitions nothing
 /// and the guard passes (never blocks on a probe slip — same discipline as
 /// [`git_log_field`] and [`check_git_remote_blocklist`]).
 ///
+/// A path that is not UTF-8 is listed quoted and escaped. A perimeter that
+/// names its directory does not cover it then, so the scope guard reports it
+/// by name.
+///
 /// Uses the three-dot `<base>...<branch>` form at the call site so the diff is
 /// taken from the merge-base — the exact set of paths the merge would
 /// introduce, matching the commit set [`check_publish_identity_blocklist`]
 /// scans over `<base>..<branch>`.
 fn git_diff_names(repo_root: &Path, range: &str) -> Vec<String> {
-    let output = Command::new("git")
-        .args([
-            "-C",
-            &repo_root.to_string_lossy(),
-            "diff",
-            "--name-only",
-            range,
-        ])
-        .output();
-    match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
+    git_paths::changed(git_on_index(repo_root, None), [range])
+        .unwrap_or_default()
+        .iter()
+        .map(|path| git_paths::shown(path))
+        .collect()
 }
 
 /// Refuse a branch that changed a protected path (issue #94).
 ///
 /// Compares `<base>...<branch>` — what the branch changed since it forked —
 /// so a later change to the reference on the base itself is not charged to
-/// the worker. Renames are listed as a deletion plus an addition
-/// (`--no-renames`), so moving a protected file away is caught under its old
-/// name. Fails closed: when the diff cannot be computed the harvest aborts,
-/// because an empty change list would pass the gate on exactly the molecule
-/// that asked for it.
+/// the worker. A moved file is listed under both its paths, so moving a
+/// protected file away is caught under its old name. Fails closed: when the
+/// diff cannot be computed, or holds a path that cannot be compared, the
+/// harvest aborts, because an empty change list would pass the gate on exactly
+/// the molecule that asked for it.
 fn check_protected_paths(
     repo_root: &Path,
     branch: &str,
@@ -2201,39 +2181,15 @@ fn check_protected_paths(
         return Ok(());
     }
     let range = format!("{base}...{branch}");
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        // `-z` disables Git's path quoting and makes every separator
-        // unambiguous, including when a filename itself contains a newline.
-        .args(["diff", "--name-only", "--no-renames", "-z", &range])
-        .output();
-    let changed: Vec<String> = match output {
-        Ok(o) if o.status.success() => String::from_utf8(o.stdout)
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "cs done aborts: git returned a non-UTF-8 path while checking the \
-                     molecule's protected paths"
-                )
-            })?
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        Ok(o) => {
-            return Err(anyhow::anyhow!(
+    let changed = git_paths::changed(git_on_index(repo_root, None), [&range])
+        .and_then(git_paths::text)
+        .map_err(|e| {
+            anyhow::anyhow!(
                 "cs done aborts: cannot list the changes of {range} to check the molecule's \
-                 protected paths ({}): {}",
-                protected.join(", "),
-                String::from_utf8_lossy(&o.stderr).trim()
-            ))
-        }
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "cs done aborts: cannot run git to check the molecule's protected paths: {e}"
-            ))
-        }
-    };
+                 protected paths ({}): {e}",
+                protected.join(", ")
+            )
+        })?;
     let touched = cosmon_core::protected_paths::modified_protected_paths(&changed, protected);
     if touched.is_empty() {
         return Ok(());
@@ -6459,7 +6415,7 @@ fn refuse_overlapping_local_edits(
 
 /// One indented, quoted path per line, so a space or a newline in a name
 /// stays visible to the operator.
-fn quoted_listing(files: &[String]) -> String {
+fn quoted_listing<P: std::fmt::Debug>(files: &[P]) -> String {
     files
         .iter()
         .map(|path| format!("  {path:?}"))
@@ -6472,7 +6428,7 @@ fn quoted_listing(files: &[String]) -> String {
 /// Comparing branch tips alone would flag base-only changes on diverged
 /// histories. `merge-tree` computes the result without touching HEAD, the
 /// index or the worktree; NUL-delimited paths also preserve embedded newlines.
-fn base_checkout_overlaps(repo_root: &Path, merge_target: &str) -> anyhow::Result<Vec<String>> {
+fn base_checkout_overlaps(repo_root: &Path, merge_target: &str) -> anyhow::Result<Vec<PathBuf>> {
     let observe = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
         let out = Command::new("git")
             .arg("-C")
@@ -6536,12 +6492,11 @@ fn base_checkout_overlaps(repo_root: &Path, merge_target: &str) -> anyhow::Resul
     // A modify/delete conflict may retain HEAD verbatim in the result tree.
     // Its conflicted path must still be checked for uncommitted local edits.
     writes.extend(fields);
-    dirty
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty() && writes.contains(p))
-        .map(|p| String::from_utf8(p.to_vec()).map_err(Into::into))
-        .collect::<anyhow::Result<BTreeSet<_>>>()
-        .map(|paths| paths.into_iter().collect())
+    let mut overlaps = git_paths::split(&dirty)?;
+    overlaps.retain(|path| writes.contains(path.as_os_str().as_encoded_bytes()));
+    overlaps.sort();
+    overlaps.dedup();
+    Ok(overlaps)
 }
 
 /// Is `path` (repo-relative, `/`-separated as git emits it) a *source* path
@@ -6584,30 +6539,25 @@ fn is_source_path(path: &str) -> bool {
 /// explicit state pathspecs *and* gated by this guard on the actually-
 /// committed set, so the regression cannot recur even if a pathspec
 /// misresolves (e.g. a molecule dir that overlaps the workspace root).
-fn source_paths_in_commit(repo_root: &Path, pathspecs: &[&Path]) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "diff".into(),
-        "--cached".into(),
-        "--name-only".into(),
-        "--".into(),
-    ];
-    for p in pathspecs {
-        args.push(p.to_string_lossy().into_owned());
-    }
-    let out = Command::new("git")
-        .args(&args)
-        .current_dir(repo_root)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .filter(|l| is_source_path(l))
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
+///
+/// `index` is the one that commit would be made from, `None` for the
+/// checkout's own.
+fn source_paths_in_commit(
+    repo_root: &Path,
+    index: Option<&Path>,
+    pathspecs: &[&Path],
+) -> Vec<String> {
+    let args = ["--cached", "--"]
+        .map(OsStr::new)
+        .into_iter()
+        .chain(pathspecs.iter().map(|path| path.as_os_str()));
+    git_paths::changed(git_on_index(repo_root, index), args)
+        .unwrap_or_default()
+        .iter()
+        // Source is told by ASCII names, which a replaced byte cannot imitate.
+        .filter(|path| is_source_path(&path.to_string_lossy()))
+        .map(|path| git_paths::shown(path))
+        .collect()
 }
 
 /// Commit any uncommitted changes under `.cosmon/state/` so a subsequent
@@ -6624,14 +6574,14 @@ fn source_paths_in_commit(repo_root: &Path, pathspecs: &[&Path]) -> Vec<String> 
 ///
 /// The fix is mechanical and symmetric with the manual workaround
 /// (`git add .cosmon/state/events.jsonl && git commit -m 'chore(state):
-/// flush'`): stage everything under `.cosmon/state/` and commit it in
+/// flush'`): commit everything trackable under `.cosmon/state/` in
 /// one `chore(state): flush before merge` commit. The append-only
 /// auto-resolver ([`auto_resolve_append_only_jsonl`]) handles the
 /// post-merge hunk collisions that remain.
 ///
 /// Returns `Ok(true)` if a flush commit was created, `Ok(false)` if the
 /// working tree was already clean under `.cosmon/state/`, `Err` if git
-/// invocation fails.
+/// refuses. The index is then as it was, with what the operator had staged.
 ///
 /// A refused post-merge gate keeps this commit: it records state the merge
 /// did not bring, often of other molecules.
@@ -6684,163 +6634,173 @@ fn base_moved_only_by_state_flush(repo_root: &Path, prepared: &str, head: &str) 
             .all(|path| path.starts_with(".cosmon/state/"))
 }
 
+/// The directory the state commits are limited to, as a git pathspec.
+const STATE_DIR: &str = ".cosmon/state/";
+
 /// Commit trackable state files under a scoped bookkeeping subject.
 ///
 /// Both the pre-merge and post-harvest paths use the same staging rules, so
 /// ignored siblings cannot change which files reach the index.
+///
+/// Files are staged, and the commit made, in a copy of the index. Git can
+/// refuse one file of many, or the commit once all of them are staged, and the
+/// operator's index must not keep the part that was done.
 fn commit_state_dir_changes(repo_root: &Path, message: &str) -> anyhow::Result<bool> {
-    let repo_arg = repo_root.to_string_lossy().to_string();
-
     // Short-circuit when `.cosmon/state/` has no pending changes.
-    let status = Command::new("git")
-        .args([
-            "-C",
-            &repo_arg,
-            "status",
-            "--porcelain",
-            "--",
-            ".cosmon/state/",
-        ])
+    let status = git_on_index(repo_root, None)
+        .args(["status", "--porcelain", "--", STATE_DIR])
         .output()?;
-    if !status.status.success() {
-        return Err(anyhow::anyhow!(
-            "git status --porcelain .cosmon/state/ failed: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
-        ));
-    }
-    let status_text = String::from_utf8_lossy(&status.stdout);
-    if status_text.trim().is_empty() {
+    anyhow::ensure!(
+        status.status.success(),
+        "git status --porcelain {STATE_DIR} failed: {}",
+        String::from_utf8_lossy(&status.stderr).trim()
+    );
+    if status.stdout.is_empty() {
         return Ok(false);
     }
 
+    // A commit from the copy does not need this lock, but bringing the index
+    // in line afterwards does.
+    let mut lock = crate::train::git_path(repo_root, &["--git-path", "index"])?.into_os_string();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    anyhow::ensure!(
+        !lock.exists(),
+        "another git command holds the index: {} exists. Rerun when it is done, or remove the \
+         file if no git command is running.",
+        lock.display()
+    );
+
+    let scratch = crate::train::copy_index(repo_root)?;
+    let index = scratch.path().join("index");
+    stage_state_dir(repo_root, &index, &scratch.path().join("new-files"))?;
+
+    // If everything we touched is gitignored, there is nothing staged.
+    // `git diff --cached --quiet` exits 0 when the index is clean.
+    let nothing_staged = git_on_index(repo_root, Some(&index))
+        .args(["diff", "--cached", "--quiet", "--", STATE_DIR])
+        .output()?
+        .status
+        .success();
+    if !nothing_staged {
+        // Structural guard: a `chore(state):` commit must never carry source.
+        // The commit below is scoped to `.cosmon/state/`, so source cannot
+        // reach it through pre-staging; this re-checks the actually-committed
+        // set and fails fast if a source path somehow appears under it.
+        let offending = source_paths_in_commit(repo_root, Some(&index), &[Path::new(STATE_DIR)]);
+        anyhow::ensure!(
+            offending.is_empty(),
+            "refusing '{message}' — it would commit source files under a state-tracking message \
+             (image/source drift guard): {}",
+            offending.join(", ")
+        );
+
+        // Scope the commit to `.cosmon/state/` so it records ONLY state, never
+        // the whole staged index. A bare `git commit` here is what reverted
+        // source under a `chore(state):` subject (postmortem 2026-06-15,
+        // 2e86cf908).
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .env("GIT_INDEX_FILE", &index)
+            .args(["commit", "-m", message, "--", STATE_DIR])
+            .output()?;
+        anyhow::ensure!(
+            commit.status.success(),
+            "git commit (state flush) failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        );
+    }
+    bring_state_index_to_head(repo_root)?;
+    Ok(!nothing_staged)
+}
+
+/// Stage in `index` every change under [`STATE_DIR`] that git does not ignore.
+/// `list` is a file this may write.
+fn stage_state_dir(repo_root: &Path, index: &Path, list: &Path) -> anyhow::Result<()> {
     // Stage tracked-file changes first — `-u` is gitignore-safe because it
     // only touches files already in the index, so `.cosmon/.gitignore`
     // patterns (`state/**/state.json`, lock files, etc.) never trigger.
     // `-u` errors with "pathspec did not match" when no tracked files exist
     // yet under the directory (e.g. first molecule ever).  That is harmless —
     // the untracked-file pass below will pick them up.
-    let add_u = Command::new("git")
-        .args(["-C", &repo_arg, "add", "-u", "--", ".cosmon/state/"])
+    let tracked = git_on_index(repo_root, Some(index))
+        .args(["add", "-u", "--", STATE_DIR])
         .output()?;
-    if !add_u.status.success() {
-        let stderr = String::from_utf8_lossy(&add_u.stderr);
-        let benign = stderr.contains("did not match") || stderr.contains("ne correspond");
-        if !benign {
-            return Err(anyhow::anyhow!(
-                "git add -u .cosmon/state/ failed: {}",
-                stderr.trim()
-            ));
+    let said = String::from_utf8_lossy(&tracked.stderr);
+    anyhow::ensure!(
+        tracked.status.success() || said.contains("did not match"),
+        "git add -u {STATE_DIR} failed: {}",
+        said.trim()
+    );
+
+    // Then the new files, by name: `git add <dir>` on a directory containing
+    // gitignored files errors with "paths are ignored" and a non-zero exit,
+    // even when non-ignored files are present. The names go through a file,
+    // which takes any number of them and any byte but NUL.
+    let new_files = git_paths::listed(
+        git_on_index(repo_root, Some(index)),
+        ["--others", "--exclude-standard", "--", STATE_DIR],
+    )?;
+    if new_files.is_empty() {
+        return Ok(());
+    }
+    let mut names = Vec::new();
+    for file in &new_files {
+        names.extend_from_slice(file.as_os_str().as_encoded_bytes());
+        names.push(0);
+    }
+    std::fs::write(list, names)?;
+    let mut from_list = OsString::from("--pathspec-from-file=");
+    from_list.push(list);
+    let added = git_on_index(repo_root, Some(index))
+        .args(["--literal-pathspecs", "add", "--pathspec-file-nul"])
+        .arg(from_list)
+        .output()?;
+    anyhow::ensure!(
+        added.status.success(),
+        "git add of the new files under {STATE_DIR} failed: {}",
+        String::from_utf8_lossy(&added.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Make the index hold under [`STATE_DIR`] what HEAD does, and leave the rest
+/// of it alone. Also repairs an index that an earlier run left behind.
+///
+/// Another git command may hold the index for a moment, hence the retries.
+fn bring_state_index_to_head(repo_root: &Path) -> anyhow::Result<()> {
+    let mut said = String::new();
+    for wait in [0, 100, 400, 1500] {
+        thread::sleep(Duration::from_millis(wait));
+        let reset = git_on_index(repo_root, None)
+            .args(["reset", "-q", "--", STATE_DIR])
+            .output()?;
+        if reset.status.success() {
+            return Ok(());
         }
+        said = String::from_utf8_lossy(&reset.stderr).trim().to_owned();
     }
-
-    // Stage new (untracked, non-ignored) files individually.  `git add <dir>`
-    // on a directory containing gitignored files errors with "paths are
-    // ignored" and a non-zero exit, even when non-ignored files are present.
-    // Listing via `ls-files --others --exclude-standard` gives us exactly
-    // the non-ignored untracked files, which we add one-by-one.
-    let ls = Command::new("git")
-        .args([
-            "-C",
-            &repo_arg,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ".cosmon/state/",
-        ])
-        .output()?;
-    if ls.status.success() {
-        let new_files = String::from_utf8_lossy(&ls.stdout);
-        for file in new_files.lines().filter(|l| !l.trim().is_empty()) {
-            let add = Command::new("git")
-                .args(["-C", &repo_arg, "add", "--", file])
-                .output()?;
-            if !add.status.success() {
-                return Err(anyhow::anyhow!(
-                    "git add {file} failed: {}",
-                    String::from_utf8_lossy(&add.stderr).trim()
-                ));
-            }
-        }
-    }
-
-    // If everything we touched is gitignored, there is nothing staged.
-    // `git diff --cached --quiet` exits 0 when the index is clean.
-    let diff_cached = Command::new("git")
-        .args([
-            "-C",
-            &repo_arg,
-            "diff",
-            "--cached",
-            "--quiet",
-            "--",
-            ".cosmon/state/",
-        ])
-        .output()?;
-    if diff_cached.status.success() {
-        return Ok(false);
-    }
-
-    // Structural guard: a `chore(state):` commit must never carry source.
-    // The commit below is scoped to `.cosmon/state/`, so source cannot reach
-    // it through pre-staging; this re-checks the actually-committed set and
-    // fails fast if a source path somehow appears under that pathspec.
-    let offending = source_paths_in_commit(repo_root, &[Path::new(".cosmon/state/")]);
-    if !offending.is_empty() {
-        return Err(anyhow::anyhow!(
-            "refusing '{message}' — it would commit \
-             source files under a state-tracking message (image/source drift \
-             guard): {}",
-            offending.join(", ")
-        ));
-    }
-
-    // Scope the commit to `.cosmon/state/` so it records ONLY state, never the
-    // whole staged index. A bare `git commit` here is what reverted source
-    // under a `chore(state):` subject (postmortem 2026-06-15, 2e86cf908).
-    let commit = Command::new("git")
-        .args([
-            "-C",
-            &repo_arg,
-            "commit",
-            "-m",
-            message,
-            "--",
-            ".cosmon/state/",
-        ])
-        .output()?;
-    if !commit.status.success() {
-        return Err(anyhow::anyhow!(
-            "git commit (state flush) failed: {}",
-            String::from_utf8_lossy(&commit.stderr).trim()
-        ));
-    }
-    Ok(true)
+    anyhow::bail!(
+        "the state is committed but the index still holds the version before it. Do not commit: \
+         rerun `cs done`, or run `git reset -q -- {STATE_DIR}` in {}. Git said: {said}",
+        repo_root.display()
+    )
 }
 
 /// List files with unmerged entries in the index — i.e. files where git
 /// recorded a textual conflict during the last merge attempt.
 ///
-/// Uses `git diff --name-only --diff-filter=U` rather than parsing `git
-/// status` output, which is locale-sensitive and harder to match.
+/// Uses `git diff --diff-filter=U` rather than parsing `git status` output,
+/// which is locale-sensitive and harder to match. A path that is not UTF-8 is
+/// listed quoted and escaped, which [`is_append_only_jsonl`] never accepts: its
+/// conflict goes to the operator.
 fn list_unmerged_files(repo_root: &Path) -> Vec<String> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &repo_root.to_string_lossy(),
-            "diff",
-            "--name-only",
-            "--diff-filter=U",
-        ])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|l| l.trim().to_owned())
-            .filter(|l| !l.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
+    git_paths::changed(git_on_index(repo_root, None), ["--diff-filter=U"])
+        .unwrap_or_default()
+        .iter()
+        .map(|path| git_paths::shown(path))
+        .collect()
 }
 
 /// Basenames of JSONL files whose semantics are append-only: any line is a
@@ -7124,27 +7084,11 @@ fn withheld_worktree_warning(err: &ObservationError) -> String {
 fn rescue_untracked_files(
     worktree_path: &Path,
     molecule_dir: &Path,
-) -> anyhow::Result<Vec<String>> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &worktree_path.to_string_lossy(),
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow::anyhow!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
+) -> anyhow::Result<Vec<PathBuf>> {
+    let files = git_paths::listed(
+        git_on_index(worktree_path, None),
+        ["--others", "--exclude-standard"],
+    )?;
     if files.is_empty() {
         return Ok(files);
     }
@@ -8496,37 +8440,15 @@ fn run_cargo_autodetect(
     Ok(CargoGate::Resolved(GateOutcome::Verified { description }))
 }
 
+/// The files the merge changed. A file moved from one crate to another is
+/// listed under both paths: the crate that lost it can be the one that broke.
 fn post_merge_changed_files(
     repo_root: &Path,
     pre_merge_head: &str,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    // `-z` emits NUL-separated, *unquoted* pathnames. Without it, git's default
-    // `core.quotePath=true` C-quotes any non-ASCII byte, so `src/café.rs`
-    // arrives as the literal `"src/caf\303\251.rs"` — whose extension parses as
-    // `rs"`, so it is neither mapped to a member nor recognized as Rust and the
-    // gate silently skips a changed Rust source. NUL-separation also makes the
-    // split robust to newlines in pathnames.
-    let output = Command::new("git")
-        .args([
-            "-C",
-            &repo_root.to_string_lossy(),
-            "diff",
-            "-z",
-            "--name-only",
-            &format!("{pre_merge_head}..HEAD"),
-        ])
-        .output()?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "could not determine post-merge diff: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    let range = format!("{pre_merge_head}..HEAD");
+    git_paths::changed(git_on_index(repo_root, None), [range])
+        .map_err(|e| anyhow::anyhow!("could not determine post-merge diff: {e}"))
 }
 
 /// Given confirmed workspace `metadata`, decide which crates a merge put at
@@ -8535,7 +8457,8 @@ fn post_merge_changed_files(
 /// a hardcoded `crates/`). A structural change widens to the whole workspace. A
 /// changed `.rs` that maps to no member is the honesty catch: the gate cannot
 /// bound its blast radius from root metadata, so it reports [`CheckDecision::
-/// Unverified`] rather than widen-to-`--workspace`-and-call-clean.
+/// Unverified`] rather than widen-to-`--workspace`-and-call-clean. The one
+/// exception is a source that left with its crate, where nothing is unchecked.
 fn post_merge_compile_scope(
     repo_root: &Path,
     metadata: &CargoMetadata,
@@ -8577,10 +8500,16 @@ fn post_merge_compile_scope(
             Some(name) => {
                 affected.insert(name.to_owned());
             }
+            // The old path of a source whose crate was renamed or removed:
+            // there is nothing left to compile there, and the workspace shape
+            // changed.
+            None if is_rust_source(path) && left_no_crate(&canonical_root, path) => {
+                unmapped_structural.push(path.clone());
+            }
             // A Rust source that belongs to no workspace member — an `exclude`d
             // standalone crate, a second workspace in the same repo, a brand-new
-            // crate not yet in metadata, a moved/renamed file — has a blast
-            // radius the member map cannot bound.
+            // crate not yet in metadata — has a blast radius the member map
+            // cannot bound.
             None if is_rust_source(path) => unmapped.push(path.clone()),
             // A *structural* file (member `Cargo.toml`/`Cargo.lock`/`.cargo/`)
             // that maps to no current member: a wildcard member was removed or
@@ -8643,6 +8572,20 @@ fn post_merge_compile_scope(
         whole_workspace,
         packages,
     }
+}
+
+/// Whether the file at `path` is gone and so is the crate it was in: no
+/// manifest stands between it and the repository root.
+///
+/// Why: a crate outside the workspace that only lost this file still exists,
+/// and checking the workspace would say nothing about it.
+fn left_no_crate(root: &Path, path: &Path) -> bool {
+    root.join(path).symlink_metadata().is_err()
+        && path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !dir.as_os_str().is_empty())
+            .all(|dir| !root.join(dir).join("Cargo.toml").exists())
 }
 
 /// Whether a changed path can affect a Cargo build — the pure-path predicate the
@@ -9570,19 +9513,15 @@ fn relocate_workspace_artifacts(
 
     let worktree_arg = worktree_path.to_string_lossy().to_string();
 
-    let listing = Command::new("git")
-        .args(["-C", &worktree_arg, "ls-files", "--", "molecule/"])
-        .output()?;
-    if !listing.status.success() {
+    let Ok(listing) = git_paths::listed(git_on_index(worktree_path, None), ["molecule/"]) else {
         // Not a git worktree or `molecule/` is absent — nothing to do.
         return Ok(Vec::new());
-    }
+    };
 
     let mol_prefix = format!("molecule/{}/", mol_id.as_str());
     let mut renames: Vec<(String, String)> = Vec::new();
-    for line in String::from_utf8_lossy(&listing.stdout).lines() {
-        let path = line.trim();
-        if path.is_empty() || !path.starts_with("molecule/") {
+    for path in git_paths::text(listing)? {
+        if !path.starts_with("molecule/") {
             continue;
         }
         if path.starts_with(&mol_prefix) {
@@ -9594,7 +9533,7 @@ fn relocate_workspace_artifacts(
             continue;
         }
         let dst = format!("{mol_prefix}{rest}");
-        renames.push((path.to_owned(), dst));
+        renames.push((path, dst));
     }
 
     if renames.is_empty() {
@@ -9695,25 +9634,19 @@ fn renumber_colliding_adrs(
         .filter_map(crate::adr::parse_adr_number)
         .collect();
 
-    // ADR files this branch added relative to base (status `A`).
-    let diff = Command::new("git")
-        .args([
-            "-C",
-            &wt,
-            "diff",
-            "--name-status",
-            "--diff-filter=A",
-            &format!("{base_branch}...HEAD"),
-            "--",
-            "docs/adr/",
-        ])
+    // ADR files this branch added relative to base (status `A`). Git's search
+    // for renames stays on here: an ADR that only got a new title is not an
+    // addition, and must keep its number.
+    let diff = git_on_index(worktree_path, None)
+        .args(["diff", "--name-only", "-z", "--diff-filter=A"])
+        .arg(format!("{base_branch}...HEAD"))
+        .args(["--", "docs/adr/"])
         .output()?;
     if !diff.status.success() {
         return Ok(Vec::new());
     }
-    let branch_added: Vec<String> = String::from_utf8_lossy(&diff.stdout)
-        .lines()
-        .filter_map(|l| l.split_once('\t').map(|(_, p)| p.trim().to_owned()))
+    let branch_added: Vec<String> = git_paths::text(git_paths::split(&diff.stdout)?)?
+        .into_iter()
         .filter(|p| crate::adr::parse_adr_number(p).is_some())
         .collect();
 
@@ -9788,30 +9721,17 @@ fn commit_molecule_artifacts(
     // passing that directory to `git commit --` aborts after `git add` has
     // already staged the tracked events log. File pathspecs also avoid a
     // directory-level `git add` failing on ignored siblings.
-    let listed = Command::new("git")
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-        ])
-        .arg(mol_dir)
-        .arg(events_path)
-        .current_dir(repo_root)
-        .output()?;
-    if !listed.status.success() {
-        return Err(anyhow::anyhow!(
-            "git ls-files (molecule artifacts) failed: {}",
-            String::from_utf8_lossy(&listed.stderr).trim()
-        ));
-    }
+    let listed = git_paths::listed(
+        git_on_index(repo_root, None),
+        ["--cached", "--others", "--exclude-standard", "--"]
+            .map(OsStr::new)
+            .into_iter()
+            .chain([mol_dir.as_os_str(), events_path.as_os_str()]),
+    )
+    .map_err(|e| anyhow::anyhow!("git ls-files (molecule artifacts) failed: {e}"))?;
     let pathspecs: Vec<PathBuf> = listed
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|bytes| !bytes.is_empty())
-        .map(|bytes| repo_root.join(String::from_utf8_lossy(bytes).as_ref()))
+        .into_iter()
+        .map(|path| repo_root.join(path))
         .collect();
     if pathspecs.is_empty() {
         // The molecule directory and events log are absent or ignored.
@@ -9838,15 +9758,6 @@ fn commit_molecule_artifacts(
     // Check if anything was actually staged UNDER THOSE PATHSPECS (not the
     // whole index — a global check would proceed on unrelated pre-staged
     // source and then commit nothing under our scope).
-    let mut diff_args: Vec<String> = vec![
-        "diff".into(),
-        "--cached".into(),
-        "--quiet".into(),
-        "--".into(),
-    ];
-    for p in &pathspec_refs {
-        diff_args.push(p.to_string_lossy().into_owned());
-    }
     // `.output()` (not `.status()`) so git's stderr is CAPTURED, never inherited
     // by our terminal. If this repo is momentarily not a work tree, `git diff
     // --cached` silently switches to `--no-index` mode, where `--cached` is an
@@ -9855,7 +9766,8 @@ fn commit_molecule_artifacts(
     // the exit code (0 = nothing staged under our pathspecs), so swallowing the
     // diagnostic costs nothing.
     let diff_index = Command::new("git")
-        .args(&diff_args)
+        .args(["diff", "--cached", "--quiet", "--"])
+        .args(&pathspecs)
         .current_dir(repo_root)
         .output()?;
     if diff_index.status.success() {
@@ -9865,7 +9777,7 @@ fn commit_molecule_artifacts(
 
     // Structural guard: fail fast if the scoped commit would still carry
     // source (e.g. a molecule dir misresolved to overlap the workspace).
-    let offending = source_paths_in_commit(repo_root, &pathspec_refs);
+    let offending = source_paths_in_commit(repo_root, None, &pathspec_refs);
     if !offending.is_empty() {
         return Err(anyhow::anyhow!(
             "refusing 'chore(state): track artifacts for {mol_id}' — it would \

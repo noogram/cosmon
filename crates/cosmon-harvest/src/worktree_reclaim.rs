@@ -471,32 +471,29 @@ impl WorktreeObservationPort for GitWorktreeObserver<'_> {
         if let Err(e) = self.assert_own_top_level(candidate) {
             return IgnoredDurableObservation::Unknown(e);
         }
-        let listing = match self.git(
-            candidate,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ],
+        let mut git = Command::new("git");
+        git.arg("-C").arg(candidate);
+        let listing = match crate::git_paths::listed(
+            git,
+            ["--others", "--ignored", "--exclude-standard", "--directory"],
         ) {
-            Ok(out) => out,
-            Err(e) => return IgnoredDurableObservation::Unknown(e),
+            Ok(listing) => listing,
+            Err(e) => {
+                return IgnoredDurableObservation::Unknown(ObservationError::new(
+                    "git ls-files --others --ignored",
+                    candidate,
+                    e.to_string(),
+                ))
+            }
         };
         let durable: Vec<String> = listing
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .filter(|l| {
+            .iter()
+            .filter(|path| {
                 // Ignored content inside a validated derived root is
                 // rebuildable; everything else ignored is durable.
-                !self
-                    .derived_roots
-                    .iter()
-                    .any(|root| Path::new(l).starts_with(root))
+                !self.derived_roots.iter().any(|root| path.starts_with(root))
             })
-            .map(str::to_owned)
+            .map(|path| crate::git_paths::shown(path))
             .collect();
         if durable.is_empty() {
             IgnoredDurableObservation::Absent
