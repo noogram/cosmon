@@ -438,7 +438,7 @@ post_merge = "just install"
 | Field | When it runs | On non-zero exit |
 |-------|--------------|------------------|
 | `pre_done` | **Before** `cs done` merges a worker branch (blocking gate) | **Aborts** teardown — nothing merged or torn down |
-| `post_merge` | **After** `cs done` successfully merges a worker branch, or finishes an earlier `cs done` that was interrupted before the hook | Warns only — the merge already landed |
+| `post_merge` | **After** `cs done` successfully merges a worker branch, or finishes an earlier `cs done` that was interrupted, or refused by the confidentiality scan, before the hook | Warns only — the merge already landed |
 
 Both hooks run from the repository root. The asymmetry in the last column
 is structural, not stylistic: a hook may abort only while the operation it

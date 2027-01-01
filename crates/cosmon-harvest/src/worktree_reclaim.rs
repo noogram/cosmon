@@ -471,32 +471,29 @@ impl WorktreeObservationPort for GitWorktreeObserver<'_> {
         if let Err(e) = self.assert_own_top_level(candidate) {
             return IgnoredDurableObservation::Unknown(e);
         }
-        let listing = match self.git(
-            candidate,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ],
+        let mut git = Command::new("git");
+        git.arg("-C").arg(candidate);
+        let listing = match crate::git_paths::listed(
+            git,
+            ["--others", "--ignored", "--exclude-standard", "--directory"],
         ) {
-            Ok(out) => out,
-            Err(e) => return IgnoredDurableObservation::Unknown(e),
+            Ok(listing) => listing,
+            Err(e) => {
+                return IgnoredDurableObservation::Unknown(ObservationError::new(
+                    "git ls-files --others --ignored",
+                    candidate,
+                    e.to_string(),
+                ))
+            }
         };
         let durable: Vec<String> = listing
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .filter(|l| {
+            .iter()
+            .filter(|path| {
                 // Ignored content inside a validated derived root is
                 // rebuildable; everything else ignored is durable.
-                !self
-                    .derived_roots
-                    .iter()
-                    .any(|root| Path::new(l).starts_with(root))
+                !self.derived_roots.iter().any(|root| path.starts_with(root))
             })
-            .map(str::to_owned)
+            .map(|path| crate::git_paths::shown(path))
             .collect();
         if durable.is_empty() {
             IgnoredDurableObservation::Absent
@@ -572,6 +569,10 @@ impl WorktreeObservationPort for GitWorktreeObserver<'_> {
 /// fail-open each — an empty list on a failed `git status`, and a warning
 /// followed by removal. Two copies of a safety question drift; this is one
 /// copy, and its failure arm is a value the caller cannot mistake for clean.
+///
+/// Untracked files are asked for by name: `status.showUntrackedFiles=no` hides
+/// them from a bare `git status`, and the removal this answer allows deletes
+/// them.
 #[must_use]
 pub fn observe_dirty(worktree: &Path) -> DirtyObservation {
     if !worktree.is_dir() {
@@ -581,7 +582,7 @@ pub fn observe_dirty(worktree: &Path) -> DirtyObservation {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--untracked-files=normal"])
         .output();
     let out = match out {
         Ok(out) => out,
@@ -1231,6 +1232,22 @@ mod tests {
         assert!(f.worktree.join("note.txt").is_file());
     }
 
+    /// The operator looks for the file under the name the report gives.
+    #[test]
+    fn an_ignored_note_is_reported_under_its_own_name() {
+        let f = fixture("collapsed");
+        let observer = f.observer();
+        std::fs::create_dir(f.worktree.join("\u{153}uvres")).unwrap();
+        std::fs::write(f.worktree.join("\u{153}uvres/note.txt"), "the only copy").unwrap();
+        match observer.ignored_durable(&f.worktree) {
+            IgnoredDurableObservation::Present(paths) => assert!(
+                paths.contains(&"\u{153}uvres/note.txt".to_owned()),
+                "{paths:?}"
+            ),
+            other => panic!("expected Present, got {other:?}"),
+        }
+    }
+
     /// A registered, clean, merged, note-free worktree is advisorily
     /// eligible — and still nothing removes it.
     #[test]
@@ -1338,6 +1355,23 @@ mod tests {
         assert_eq!(
             observe_dirty(&tmp.path().join("gone")),
             DirtyObservation::Clean
+        );
+    }
+
+    /// `git worktree remove` deletes an untracked file without a word, so the
+    /// probe is the only thing that stands before it. A repository that hides
+    /// untracked files from `git status` must not hide them from the probe.
+    #[test]
+    fn the_dirty_probe_sees_untracked_files_whatever_git_is_configured_to_show() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(observe_dirty(repo), DirtyObservation::Clean);
+        std::fs::write(repo.join("notes.md"), "nobody has read this\n").unwrap();
+        assert_eq!(
+            observe_dirty(repo),
+            DirtyObservation::Dirty(vec!["?? notes.md".to_owned()])
         );
     }
 

@@ -347,3 +347,64 @@ fn cs_done_if_completed_archives_a_legacy_merged_molecule() {
         "second run must not archive again: {v2}"
     );
 }
+
+/// The same sweep removes the worktree of a merged molecule, but only a clean
+/// one. A repository that hides untracked files from `git status` must not make
+/// it delete one: nothing else in this path would notice.
+#[test]
+fn the_sweep_keeps_a_worktree_with_an_untracked_file_git_does_not_show() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    setup_repo(&repo);
+    git_ok(&repo, &["config", "status.showUntrackedFiles", "no"]);
+
+    let id = nucleate_completed_no_branch(&repo);
+    let branch = format!("feat/{id}");
+    let worktree = repo.join(".worktrees").join(&id);
+    let worktree_arg = worktree.to_str().unwrap();
+    git_ok(
+        &repo,
+        &["worktree", "add", "-q", "-b", &branch, worktree_arg],
+    );
+    fs::write(worktree.join("work.md"), "committed\n").unwrap();
+    git_ok(&worktree, &["add", "work.md"]);
+    git_ok(&worktree, &["commit", "-qm", "worker change"]);
+    git_ok(&repo, &["merge", "-q", "--no-ff", "--no-edit", &branch]);
+    make_legacy_merged(&repo.join(".cosmon/state"), &id, true);
+    let notes = worktree.join("notes.md");
+    fs::write(&notes, "nobody has read this\n").unwrap();
+
+    let sweep = || {
+        let out = cs_isolated(&repo)
+            .env("HOME", &home)
+            .args(["--json", "done", &id, "--if-completed", "--no-auto-propel"])
+            .output()
+            .expect("cs done --if-completed");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said: serde_json::Value =
+            serde_json::from_str(stdout.trim().lines().last().unwrap_or("")).unwrap();
+        assert_eq!(said["outcome"], "already_merged", "{said}");
+        said
+    };
+
+    let said = sweep();
+    assert!(notes.is_file(), "the untracked file was deleted: {said}");
+    assert!(!said["reclaimed"].to_string().contains("removed_worktree"));
+
+    // Without it, the same command removes the worktree.
+    fs::remove_file(&notes).unwrap();
+    let said = sweep();
+    assert!(
+        said["reclaimed"].to_string().contains("removed_worktree"),
+        "{said}"
+    );
+    assert!(!worktree.exists());
+}

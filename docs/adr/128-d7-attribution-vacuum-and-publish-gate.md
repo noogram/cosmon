@@ -171,6 +171,27 @@ rewrite is surfaced as an operator gesture; V1 widens the surface and adopts the
   symmetric undo ✓ (a check that aborts creates no state) · regime-aware ✓ (human-only
   `cs done`; a human clears a confidentiality hit, as with the remote blocklist).
 
+## Amendment 2027-01-02 — what the scan covers, and when it runs
+
+The decision is unchanged: a hard abort, in every regime, before the
+`post_merge` hook. Two points of the implementation did not follow it.
+
+- **Scope.** The scan reads the files the landing brought, among those
+  `publish_globs` matches. For a merge by `cs done` the range is the one the
+  post-merge gate covers (ADR-158), including a merge an earlier run left without
+  its gate. For a branch landed outside `cs done` it is what the landing commit
+  brought. When the range cannot be established, every published file is scanned
+  and the refusal says so. A term that was on the base before is not charged to a
+  landing that did not touch its file.
+- **Order.** The scan is the last part of the gate: it runs before
+  `merge_completed` and `merged_at`. A refusal still leaves the merge on the
+  base. The molecule stays open, and the next `cs done` covers the same range and
+  runs the hook once the term is gone. A branch landed outside `cs done` stays
+  so after a refusal: it is owed no gate and no hook.
+- **Cost.** The rerun of a refused merge runs the gate again.
+
+Falsifiers: `crates/cosmon-cli/tests/done_confidential_scope.rs`.
+
 ## Surprising insight
 
 The same vacuum that *causes* the leak is what *enables* the clean fix: you do not fight
