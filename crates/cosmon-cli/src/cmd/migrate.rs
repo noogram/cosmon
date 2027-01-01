@@ -2202,8 +2202,18 @@ mod tests {
 
         years
             .flatten()
-            .filter_map(|year| year.file_type().ok().filter(|kind| kind.is_dir()).map(|_| year))
-            .flat_map(|year| std::fs::read_dir(year.path()).into_iter().flatten().flatten())
+            .filter_map(|year| {
+                year.file_type()
+                    .ok()
+                    .filter(|kind| kind.is_dir())
+                    .map(|_| year)
+            })
+            .flat_map(|year| {
+                std::fs::read_dir(year.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
             .filter_map(|month| {
                 month
                     .file_type()
@@ -2211,7 +2221,12 @@ mod tests {
                     .filter(|kind| kind.is_dir())
                     .map(|_| month)
             })
-            .flat_map(|month| std::fs::read_dir(month.path()).into_iter().flatten().flatten())
+            .flat_map(|month| {
+                std::fs::read_dir(month.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
             .filter(|entry| {
                 entry.file_type().is_ok_and(|kind| kind.is_dir())
                     && entry.file_name() == molecule_id
