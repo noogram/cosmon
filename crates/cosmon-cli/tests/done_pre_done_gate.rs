@@ -53,6 +53,9 @@ fn cs_isolated(repo: &Path) -> Command {
     let mut cmd = cs();
     cmd.env("COSMON_STATE_DIR", &state_dir)
         .env("COSMON_CONFIG", &config_path)
+        // A cargo configuration may send build files to a shared cache. The
+        // gate's `cargo check` must leave nothing outside this repository.
+        .env("CARGO_BUILD_BUILD_DIR", repo.join("target"))
         .current_dir(&state_dir);
     cmd
 }
