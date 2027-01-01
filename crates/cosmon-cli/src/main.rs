@@ -189,6 +189,7 @@ enum Command {
 
     /// Trust — grant this repository permission to run its own formulas/hooks
     /// (the `direnv allow` of cosmon; refuses repo-supplied shell until granted)
+    #[command(after_help = cmd::examples::TRUST)]
     Trust(cmd::trust::Args),
 
     /// Prime — re-inject the current step context of a running molecule

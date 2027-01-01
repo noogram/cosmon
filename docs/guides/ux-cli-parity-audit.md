@@ -691,6 +691,7 @@ remain parity gaps for this refusal detail.
 | Capability | CLI | Native UI | Reveal CLI |
 |---|---|---|---|
 | Review a merged shell-surface diff, grant trust over the files on disk, then run the post-merge gate | `cs done <id> --review-shell` prompts for `trust <id>` and rolls back on decline | No equivalent review gesture audited | No equivalent review gesture audited |
+| See which parts of the repository's commands a trust grant does not cover, and which files an older grant missed | `cs trust` and `cs trust --status` print `not covered` lines; `--json` carries `uncovered`, and `newly_reached` with `--status` | No equivalent audited | No equivalent audited |
 
 Ordinary `cs done` still refuses a merge that makes B5 trust stale and points
 to `--review-shell`. The operator gesture is available on the local CLI; the
