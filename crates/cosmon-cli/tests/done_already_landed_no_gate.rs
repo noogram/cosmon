@@ -821,7 +821,7 @@ impl OwedMerge {
         let repo = tmp.path().to_path_buf();
         setup_repo(
             &repo,
-            "[project]\nproject_id = \"owed\"\n\n[hooks]\npost_merge = \"sh scripts/deploy.sh\"\n",
+            "[project]\nproject_id = \"owed-merge\"\n\n[hooks]\npost_merge = \"sh scripts/deploy.sh\"\n",
             &[
                 ("scripts/deploy.sh", "true\n"),
                 ("src/main.py", "print()\n"),

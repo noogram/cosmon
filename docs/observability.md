@@ -116,10 +116,7 @@ A parent molecule was spliced into child molecules (1 → N).
 
 ### `merge_dispatched`
 
-`cs done` began merging a molecule's branch into the base branch. A `cs done`
-that finishes the merge of an interrupted one writes no second event while the
-first has no `merge_completed`: its `merge_completed` names the first as its
-`causal_parent`.
+`cs done` began merging a molecule's branch into the base branch.
 
 | Field | Type |
 |-------|------|

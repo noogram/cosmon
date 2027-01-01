@@ -1800,24 +1800,15 @@ impl InterruptedGate {
         fs::read_to_string(self.signals.join(signal)).map_or(0, |body| body.lines().count())
     }
 
-    /// This molecule's merge events, in the order of the journal.
-    fn merge_events(&self) -> Vec<serde_json::Value> {
+    /// The results of this molecule's `merge_completed` events, in order.
+    fn merge_results(&self) -> Vec<String> {
         fs::read_to_string(self.repo.join(".cosmon/state/events.jsonl"))
             .unwrap()
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| {
-                (event["type"] == "merge_dispatched" || event["type"] == "merge_completed")
-                    && event["molecule"] == self.mol_id.as_str()
+                event["type"] == "merge_completed" && event["molecule"] == self.mol_id.as_str()
             })
-            .collect()
-    }
-
-    /// The results of this molecule's `merge_completed` events, in order.
-    fn merge_results(&self) -> Vec<String> {
-        self.merge_events()
-            .iter()
-            .filter(|event| event["type"] == "merge_completed")
             .map(|event| event["result"].as_str().unwrap_or_default().to_owned())
             .collect()
     }
@@ -1982,13 +1973,14 @@ fn a_refused_merge_brought_back_to_the_base_still_owes_its_gate() {
 }
 
 /// The galaxy tracks its journal and the worker's branch changed it, so the
-/// merge wrote that file. A line appended by the rerun would be a local edit of
-/// it and would stop the rerun from undoing the merge. The dispatch of the
-/// killed run still stands, and the verdict of the rerun answers it.
+/// merge wrote that file. Every `cs done` appends to it before it reaches the
+/// undo, which is then refused: nothing is lost, and a rerun would end the same
+/// way. The message must give only the commands that undo the merge, and they
+/// must work.
 #[test]
-fn a_rerun_does_not_block_its_own_undo_when_the_merge_wrote_the_journal() {
+fn a_refused_merge_that_wrote_the_journal_is_undone_by_hand_not_by_a_rerun() {
+    let journal = ".cosmon/state/events.jsonl";
     let g = InterruptedGate::prepared(|repo, branch| {
-        let journal = ".cosmon/state/events.jsonl";
         git_ok(repo, &["add", "-f", journal]);
         git_ok(repo, &["commit", "-qm", "track the journal"]);
         git_ok(repo, &["checkout", "-q", branch]);
@@ -2001,28 +1993,41 @@ fn a_rerun_does_not_block_its_own_undo_when_the_merge_wrote_the_journal() {
         git_ok(repo, &["commit", "-qam", "worker journal line"]);
         git_ok(repo, &["checkout", "-q", "main"]);
     });
+    let merge = g.rev("main");
     let onto = g.rev("main^1");
     let rerun = g.rerun("7");
     let report = all_output(&rerun);
 
     assert!(!rerun.status.success(), "{report}");
     assert_eq!(g.lines("gate-runs"), 2, "{report}");
-    assert_eq!(
-        g.rev("main"),
-        onto,
-        "the rerun must be able to undo the merge: {report}"
+    assert_eq!(g.rev("main"), merge, "the merge must stay: {report}");
+    assert!(g.merged_at().is_null(), "{report}");
+    assert!(
+        report.contains("NOT rolled back") && report.contains(journal),
+        "the message must name the journal as what is in the way: {report}"
     );
-    let events = g.merge_events();
-    let kinds: Vec<_> = events.iter().map(|event| &event["type"]).collect();
-    assert_eq!(
-        kinds,
-        ["merge_dispatched", "merge_completed"],
-        "one dispatch, answered once: {report}"
+    assert!(
+        !report.contains("runs the gate again"),
+        "a rerun fails each time and must not be offered: {report}"
     );
-    assert_eq!(
-        events[1]["causal_parent"], events[0]["seq"],
-        "the verdict must name the dispatch it answers: {report}"
+    assert!(
+        report.contains("appending to its journal"),
+        "the message must say why a rerun does not help: {report}"
     );
+    assert!(
+        report.contains("`git stash push -- <files>`")
+            && report.contains(&format!("`git reset --keep {onto}`")),
+        "the message must say what to do by hand: {report}"
+    );
+
+    git_ok(&g.repo, &["stash", "push", "-q", "--", journal]);
+    git_ok(&g.repo, &["reset", "-q", "--keep", &onto]);
+    assert_eq!(g.rev("main"), onto, "the base must be back");
+    assert!(
+        !g.repo.join("worker.txt").exists(),
+        "the worker's file must leave the checkout"
+    );
+    assert!(!g.rev(&g.branch).is_empty(), "the branch must stay");
 }
 
 /// A run that died before it merged, then a landing by hand, then somebody

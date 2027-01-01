@@ -305,11 +305,7 @@ killed during the gate, or whose refused merge it could not undo.
   `cs done <molecule> onto <previous base>`. Git writes that entry together with
   the ref, and a landing by hand does not carry it. The event journal is the
   second record: a `merge_dispatched` with no `merge_completed`, or a completion
-  saying that the merge stayed on the base. A rerun that finds such a merge as
-  the latest revision of the base, with its dispatch still unanswered and nothing
-  new on the branch, writes no second dispatch: its verdict answers the first.
-  Otherwise, in a galaxy that tracks its journal, the rerun would edit a file the
-  merge wrote and could not undo it.
+  saying that the merge stayed on the base.
 - **Rule.** The gate runs when the base holds such a merge of this molecule that
   is later than its last passed gate, or when the journal shows a run without a
   verdict. It also runs when a journal line about the molecule cannot be read.

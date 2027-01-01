@@ -30,7 +30,7 @@ use std::path::Path;
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
-use cosmon_core::event_v2::{Envelope, EventV2, MergeResult, Seq};
+use cosmon_core::event_v2::{Envelope, EventV2, MergeResult};
 use cosmon_core::id::MoleculeId;
 
 /// In a refusal: the gate refused and the merge is still on the base.
@@ -78,8 +78,6 @@ pub(crate) struct Unfinished {
     /// What the journal owed before the oldest of `unverified` was made, or
     /// owes at all when there is none: merges the reflog does not prove.
     pub(crate) unproved: Debt,
-    /// The latest `merge_dispatched`, while no `merge_completed` answers it.
-    pub(crate) open_dispatch: Option<Seq>,
     /// A merge of this molecule on the base whose gate passed, in a run that
     /// stopped before its `post_merge` hook.
     pub(crate) passed: Option<String>,
@@ -119,7 +117,6 @@ struct Journal {
     settled_at: Option<DateTime<Utc>>,
     /// The gate passed and no `post_merge` outcome follows.
     hook_due: bool,
-    open_dispatch: Option<Seq>,
     /// The second of each dispatch, and what was owed just before it.
     dispatches: Vec<(i64, Debt)>,
 }
@@ -165,7 +162,6 @@ pub(crate) fn unfinished(
         unverified,
         journal_owes: journal.debt.owes,
         unproved,
-        open_dispatch: journal.open_dispatch,
         passed,
     }
 }
@@ -266,33 +262,29 @@ impl Journal {
                     owes: true,
                     since: Some(envelope.timestamp),
                 });
-                self.open_dispatch = Some(envelope.seq);
             }
             EventV2::MergeCompleted {
                 molecule: id,
                 result,
                 ..
-            } if id == *molecule => {
-                self.open_dispatch = None;
-                match Verdict::of(&result) {
-                    Verdict::Passed => {
-                        self.debt = Debt::default();
-                        self.settled_at = Some(envelope.timestamp);
-                        self.hook_due = true;
-                    }
-                    Verdict::Undone => {
-                        self.debt = Debt::default();
-                        self.hook_due = false;
-                    }
-                    Verdict::Kept => self.debt = self.debt.or(Debt::UNDATED),
-                    Verdict::NothingMerged => {
-                        self.debt = self
-                            .dispatches
-                            .last()
-                            .map_or_else(Debt::default, |(_, before)| *before);
-                    }
+            } if id == *molecule => match Verdict::of(&result) {
+                Verdict::Passed => {
+                    self.debt = Debt::default();
+                    self.settled_at = Some(envelope.timestamp);
+                    self.hook_due = true;
                 }
-            }
+                Verdict::Undone => {
+                    self.debt = Debt::default();
+                    self.hook_due = false;
+                }
+                Verdict::Kept => self.debt = self.debt.or(Debt::UNDATED),
+                Verdict::NothingMerged => {
+                    self.debt = self
+                        .dispatches
+                        .last()
+                        .map_or_else(Debt::default, |(_, before)| *before);
+                }
+            },
             EventV2::PostMergeHook { molecule: id, .. } if id == *molecule => {
                 self.hook_due = false;
             }
@@ -631,16 +623,5 @@ mod tests {
 
         let (found, _) = unfinished_after(minute(2), &lines);
         assert!(!found.unproved.owes, "nothing came before the first run");
-    }
-
-    /// A rerun may let a dispatch stand only while nothing answered it: every
-    /// reader of the journal pairs one completion with one dispatch.
-    #[test]
-    fn a_dispatch_is_open_until_a_completion_answers_it() {
-        let kept = format!("error:cause; {ROLLBACK_FAILED}: the base moved");
-        let open = |lines: &[String]| unfinished_after(minute(2), lines).0.open_dispatch;
-        assert_eq!(open(&[dispatched(1)]), Some(Seq(1)));
-        assert_eq!(open(&[dispatched(1), completed(3, &kept)]), None);
-        assert_eq!(open(&[]), None);
     }
 }
