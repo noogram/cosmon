@@ -461,3 +461,38 @@ fn a_merged_file_rewritten_with_the_same_bytes_does_not_stop_the_rollback() {
     assert_eq!(g.head(), before, "the base ref must be back: {report}");
     g.assert_merge_undone(&report);
 }
+
+/// The refused rollback left the merge on the base. Once the edit is out of
+/// the way, `cs done` runs the gate again and its refusal undoes the merge:
+/// the molecule is never closed on a merge its gate refused.
+#[test]
+fn a_rerun_after_a_refused_rollback_runs_the_gate_again_and_undoes_the_merge() {
+    // Only the first run of the gate edits the file the merge wrote.
+    let g = Galaxy::new(
+        State::Ignored,
+        "test -e ../gate-ran || echo gate-edit >> shared.txt",
+    );
+    let before = g.head();
+    let kept = g.refused_done();
+    assert_ne!(g.head(), before, "fixture: the merge stays: {kept}");
+    assert!(
+        kept.contains("runs the gate again"),
+        "the message must say what a rerun does: {kept}"
+    );
+    git_ok(&g.repo, &["stash", "push", "-q", "--", "shared.txt"]);
+
+    let out = g.cs(&["done", &g.id, "--no-auto-propel"]);
+    let report = text(&out);
+    assert!(
+        !out.status.success(),
+        "a merge its gate refused was closed: {report}"
+    );
+    assert!(report.contains("GATE REFUSED"), "{report}");
+    assert_eq!(g.head(), before, "the base ref must be back: {report}");
+    g.assert_merge_undone(&report);
+    assert!(
+        !git_ok(&g.repo, &["rev-parse", "--verify", &g.branch()]).is_empty(),
+        "the branch must stay: {report}"
+    );
+    assert!(git_ok(&g.repo, &["stash", "show", "-p"]).contains("+gate-edit"));
+}

@@ -239,7 +239,9 @@ commit IDs that a carrier contains.
 Each member is then closed, in train order, by `cs done <id> --expect-head
 <pinned head>`, run as a child process. `cs done` stays the only writer of
 `merged_at`. Because each member is already on the base, it takes the
-already-landed path: no merge, no post-merge gate.
+already-landed path: no merge, no post-merge gate. The exception is a member
+for which an earlier `cs done` started a merge and never recorded how it ended:
+`cs done` then runs the gate before it closes that member.
 
 The first failing closure stops the run. The message names the members already
 closed and the ones still open. Fix the cause and rerun the same `cs land-train`
