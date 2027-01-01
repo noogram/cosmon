@@ -75,6 +75,24 @@ Trust — grant this repository permission to run its own formulas/hooks (the `d
 
 **Usage:** `cs trust [OPTIONS]`
 
+EXAMPLES:
+  cs trust             # grant, after reviewing the commands and their scripts
+  cs trust --status    # trusted, untrusted or stale, and what is not covered
+  cs trust --revoke    # withdraw the grant
+
+The grant covers .cosmon/config.toml, the formulas, and the scripts their
+commands run: named from the repository root, named after `cd <dir>` or
+`-C <dir>`, or matched by a pattern such as deploy/*.sh. A pattern that
+matches more than 256 files has the first 256 read, and only the names of the
+others. A change to any of them makes the grant stale.
+
+`not covered` lines name the parts of a command that cannot be followed: a
+variable, a substitution, a tool with scripts of its own (npm run), a
+directory. They are warnings and never refuse the grant; review those scripts
+yourself. Scripts run by a covered script are not followed.
+
+SEE ALSO: cs done --review-shell (review a merge that changes these files).
+
 ###### **Options:**
 
 * `--status` — Report the current trust status without changing anything
