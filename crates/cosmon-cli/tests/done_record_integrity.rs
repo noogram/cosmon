@@ -388,6 +388,10 @@ impl Mission<'_> {
             "the worktree of a worker that may still write:\n{text}"
         );
         assert!(self.branch_exists(), "its branch:\n{text}");
+        assert!(
+            !text.contains("branch delete failed"),
+            "git refused a deletion that must not be tried:\n{text}"
+        );
         for named in [
             self.worktree.to_str().unwrap(),
             &self.branch,
