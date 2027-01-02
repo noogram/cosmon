@@ -1549,8 +1549,8 @@ fn commit_own_rewrite(
     paths: &[String],
     own: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let commit = Command::new("git")
-        .args(["-C", worktree, "-c", "core.abbrev=no", "commit", "-m"])
+    let commit = git_on_index(Path::new(worktree), None)
+        .args(["-c", "core.abbrev=no", "commit", "-m"])
         .args([message, "--"])
         .args(paths)
         .output()?;
@@ -2942,15 +2942,28 @@ fn run_with_remote_before_lock(
                 "already_archived"
             };
             let already_merged = mol.status == MoleculeStatus::Completed && mol.merged_at.is_some();
-            let purged_stale = if already_merged {
-                purge_stale_worker_for(&store, &mol)
-            } else {
-                false
-            };
+            let mut actions: Vec<String> = Vec::new();
+            let mut closure_warnings: Vec<String> = Vec::new();
+            // A supervised worker that could not be stopped may still write to
+            // the worktree: nothing of it is purged or reclaimed (ADR-188 §4).
+            let worker_gone = already_merged
+                && stop_supervised_worker(
+                    &store,
+                    &mol,
+                    args.no_kill,
+                    &mut actions,
+                    &mut closure_warnings,
+                );
+            if already_merged && !worker_gone {
+                if let Ok(root) = find_repo_root(ctx) {
+                    closure_warnings.push(withheld_teardown_warning(&root, &mol_id, args, false));
+                }
+            }
+            let purged_stale = worker_gone && purge_stale_worker_for(&store, &mol);
             // task-20260719-fedf — the fleet entry was only ever half the
             // leftover. Reclaim the merged branch and worktree too, so the
             // documented recovery verb actually leaves a clean galaxy.
-            let reclaimed = if already_merged {
+            let reclaimed = if worker_gone {
                 find_repo_root(ctx).map_or_else(
                     |_| Vec::new(),
                     |root| {
@@ -2969,8 +2982,6 @@ fn run_with_remote_before_lock(
             // `archived` field is still counted as awaiting harvest. Write
             // the missing archive entry and set the flag, exactly as plain
             // `cs done` does. No merge, branch action or post-merge hook.
-            let mut actions: Vec<String> = Vec::new();
-            let mut archive_warnings: Vec<String> = Vec::new();
             if already_merged && !mol.archived {
                 let config_path = resolve_config_from_context(ctx);
                 let archive_enabled = cosmon_filestore::load_project_config(&config_path)
@@ -2978,29 +2989,19 @@ fn run_with_remote_before_lock(
                     .archive
                     .enabled;
                 if archive_enabled {
-                    let mol_dir = cosmon_state::archive::resolve_molecule_dir(&state_dir, &mol_id)
-                        .unwrap_or_else(|| store.molecule_dir(&mol_id));
-                    if cosmon_state::archive::write_non_fatal_with_warnings(
+                    archive_molecule(
+                        &store,
                         &state_dir,
-                        &mol_dir,
-                        &mol,
-                        cosmon_state::archive::Trigger::Done,
-                        chrono::Utc::now(),
-                        &[],
-                    )
-                    .is_some()
-                    {
-                        let mut latest = mol.clone();
-                        latest.archived = true;
-                        match store.save_molecule(&mol_id, &latest) {
-                            Ok(()) => actions.push("archived".to_owned()),
-                            Err(e) => {
-                                archive_warnings.push(format!("stamp archived=true failed: {e}"));
-                            }
-                        }
-                    } else {
-                        archive_warnings.push("archive write failed (non-fatal)".to_owned());
-                    }
+                        &mol_id,
+                        // This path finishes a closure and decides none: it
+                        // never makes a molecule terminal to archive it.
+                        |latest| {
+                            latest.archived = latest.status.is_terminal();
+                            latest.archived
+                        },
+                        &mut actions,
+                        &mut closure_warnings,
+                    );
                 }
             }
             if ctx.json {
@@ -3012,7 +3013,7 @@ fn run_with_remote_before_lock(
                     "purged_stale_worker": purged_stale,
                     "reclaimed": reclaimed,
                     "actions": actions,
-                    "warnings": archive_warnings,
+                    "warnings": closure_warnings,
                 });
                 println!("{}", serde_json::to_string(&payload)?);
             } else {
@@ -3026,7 +3027,7 @@ fn run_with_remote_before_lock(
                 for action in &actions {
                     println!("  • {action}");
                 }
-                for w in &archive_warnings {
+                for w in &closure_warnings {
                     eprintln!("  ⚠ {w}");
                 }
             }
@@ -3647,15 +3648,25 @@ fn run_with_remote_before_lock(
                             if entry.stage == HarvestJournalStage::Finalized {
                                 actions
                                     .push(format!("harvest_finalized: permit={}", record.permit));
-                                report(ctx, &mol_id, &actions, &warnings, mol.nudge_count);
-                                return Ok(());
-                            }
-                            if project_cfg.hooks.post_merge.is_some() {
+                                // A launch still recorded is one the closure
+                                // could not stop. It left the teardown to a
+                                // later run: this one (ADR-188 §4). That run
+                                // clears the record before it may refuse a
+                                // dirty worktree, which is then still owed.
+                                let worktree_owed =
+                                    !args.no_worktree_remove && worktree_path.exists();
+                                if supervised_launch(&mol).is_none() && !worktree_owed {
+                                    report(ctx, &mol_id, &actions, &warnings, mol.nudge_count);
+                                    return Ok(());
+                                }
+                            } else if project_cfg.hooks.post_merge.is_some() {
                                 return Err(recovery_fault("post-merge hook outcome is unknown"));
+                            } else {
+                                actions
+                                    .push(format!("harvest_integrated: permit={}", record.permit));
                             }
                             resuming_integrated = true;
-                            merge_succeeded = true;
-                            actions.push(format!("harvest_integrated: permit={}", record.permit));
+                            merge_succeeded = entry.merge_oid.is_some();
                         }
                     }
                     harvest_progress = Some(entry);
@@ -4473,33 +4484,32 @@ fn run_with_remote_before_lock(
     //      variable the scheduler reads on every poll. See ADR-041.
     //      Non-fatal: failures warn but never abort teardown.
     if merge_succeeded {
-        match store.load_molecule(&mol_id) {
-            Ok(mut latest) => {
-                if latest.merged_at.is_none() {
-                    latest.merged_at = Some(chrono::Utc::now());
-                    // `merged_at` and `non_integration` are complements —
-                    // at most one is ever set. A prior run may have
-                    // recorded a conflict that this run just resolved; the
-                    // landing erases the reason in the same save, so the
-                    // partition stays monotone and no stale "conflict"
-                    // survives an integration.
-                    latest.non_integration = None;
-                    // Invariant `archived ⇒ status.is_terminal()` (idea-20260618-1b10):
-                    // `cs done --force` is the only path that can land `merged_at` /
-                    // `archived` on a molecule that never reached a terminal state
-                    // (e.g. tackled-then-worker-died, or never tackled). Left as-is it
-                    // produces a permanent `👻 unnamed-merge` ghost — archived on disk
-                    // yet `Running` to every `status`-keyed reader. Terminalize here, in
-                    // the same save that stamps `merged_at`, so the merged state is
-                    // coherent. On the normal (non-force) path the molecule is already
-                    // `Completed` by this point, so the guard makes this a no-op there.
-                    terminalize_for_forced_teardown(&mut latest);
-                    if let Err(e) = store.save_molecule(&mol_id, &latest) {
-                        warnings.push(format!("stamp merged_at failed: {e}"));
-                    }
-                }
+        let stamped = rewrite_molecule_locked(&store, &mol_id, |latest| {
+            if latest.merged_at.is_some() {
+                return false;
             }
-            Err(e) => warnings.push(format!("reload molecule for merged_at stamp failed: {e}")),
+            latest.merged_at = Some(chrono::Utc::now());
+            // `merged_at` and `non_integration` are complements —
+            // at most one is ever set. A prior run may have
+            // recorded a conflict that this run just resolved; the
+            // landing erases the reason in the same save, so the
+            // partition stays monotone and no stale "conflict"
+            // survives an integration.
+            latest.non_integration = None;
+            // Invariant `archived ⇒ status.is_terminal()` (idea-20260618-1b10):
+            // `cs done --force` is the only path that can land `merged_at` /
+            // `archived` on a molecule that never reached a terminal state
+            // (e.g. tackled-then-worker-died, or never tackled). Left as-is it
+            // produces a permanent `👻 unnamed-merge` ghost — archived on disk
+            // yet `Running` to every `status`-keyed reader. Terminalize here, in
+            // the same save that stamps `merged_at`, so the merged state is
+            // coherent. On the normal (non-force) path the molecule is already
+            // `Completed` by this point, so the guard makes this a no-op there.
+            terminalize_for_forced_teardown(latest);
+            true
+        });
+        if let Err(e) = stamped {
+            warnings.push(format!("stamp merged_at failed: {e}"));
         }
         match cosmon_state::frontier::compute(&store) {
             Ok(f) => {
@@ -4749,42 +4759,23 @@ fn run_with_remote_before_lock(
     if (merge_succeeded || no_branch_teardown || merge_skipped_teardown)
         && project_config.archive.enabled
     {
-        match store.load_molecule(&mol_id) {
-            Ok(mut latest) => {
-                if latest.archived {
-                    actions.push("already_archived".to_owned());
-                } else {
-                    let mol_dir = cosmon_state::archive::resolve_molecule_dir(&state_dir, &mol_id)
-                        .unwrap_or_else(|| store.molecule_dir(&mol_id));
-                    if cosmon_state::archive::write_non_fatal_with_warnings(
-                        &state_dir,
-                        &mol_dir,
-                        &latest,
-                        cosmon_state::archive::Trigger::Done,
-                        chrono::Utc::now(),
-                        &warnings,
-                    )
-                    .is_some()
-                    {
-                        latest.archived = true;
-                        // Same invariant as the `merged_at` stamp above: never persist
-                        // `archived=true` on a non-terminal molecule. Belt-and-suspenders
-                        // — if a future path lands here without having gone through the
-                        // `merged_at` stamp (archive enabled but merge skipped), the
-                        // molecule is still terminalized before `archived` is written.
-                        terminalize_for_forced_teardown(&mut latest);
-                        if let Err(e) = store.save_molecule(&mol_id, &latest) {
-                            warnings.push(format!("stamp archived=true failed: {e}"));
-                        } else {
-                            actions.push("archived".to_owned());
-                        }
-                    } else {
-                        warnings.push("archive write failed (non-fatal)".to_owned());
-                    }
-                }
-            }
-            Err(e) => warnings.push(format!("reload molecule for archive failed: {e}")),
-        }
+        archive_molecule(
+            &store,
+            &state_dir,
+            &mol_id,
+            |latest| {
+                latest.archived = true;
+                // Same invariant as the `merged_at` stamp above: never persist
+                // `archived=true` on a non-terminal molecule. Belt-and-suspenders
+                // — if a future path lands here without having gone through the
+                // `merged_at` stamp (archive enabled but merge skipped), the
+                // molecule is still terminalized before `archived` is written.
+                terminalize_for_forced_teardown(latest);
+                true
+            },
+            &mut actions,
+            &mut warnings,
+        );
     }
 
     // Trunk writes (merge → frontier → hook → archive) are complete. Release
@@ -4796,36 +4787,25 @@ fn run_with_remote_before_lock(
     drop(trunk_guard);
 
     // 3. Kill tmux session (if alive). ADR-188: a supervised launch is first
-    //    stopped through its parent; on any refusal nothing is killed and the
-    //    launch stays unresolved.
-    let supervised_launch = mol
-        .process
-        .as_ref()
-        .and_then(|process| process.worker_launch.as_ref())
-        .filter(|_| !args.no_kill);
-    let supervised_stopped = supervised_launch.is_none_or(|identity| {
-        let stop = cosmon_transport::worker_control::stop_launch_from_env(
-            &store.molecule_dir(&mol_id),
-            identity,
-        );
-        let line = cosmon_transport::worker_control::describe(&stop);
-        if cosmon_transport::worker_control::permits_teardown(&stop) {
-            actions.push("stopped_supervised_worker".to_owned());
-            if line.contains("warning:") {
-                warnings.push(line);
-            }
-            true
-        } else {
-            warnings.push(line);
-            false
-        }
-    });
+    //    stopped through its parent; on any refusal nothing is killed, the
+    //    launch stays unresolved, and steps 4 to 6 are left to a later run:
+    //    the worker may still be writing to its worktree and its branch.
+    let worker_gone =
+        stop_supervised_worker(&store, &mol, args.no_kill, &mut actions, &mut warnings);
+    if !worker_gone {
+        warnings.push(withheld_teardown_warning(
+            &repo_root,
+            &mol_id,
+            args,
+            harvest_progress.is_some(),
+        ));
+    }
     if let Some((backend, session_name)) = pinned_backend
         .as_ref()
         .zip(transport_target.as_deref())
         .filter(|_| {
             !args.no_kill
-                && supervised_stopped
+                && worker_gone
                 && !matches!(
                     mol.process
                         .as_ref()
@@ -4851,59 +4831,12 @@ fn run_with_remote_before_lock(
     //    "who owns this work" at the same instant
     //    (delib-20260426-1bcd #1 fold-in — phantom-worker class
     //    eliminated by writing both transitions atomically).
-    // ADR-131 Decision 2: RAII guard; errors captured into a local `Result`
-    // (matched below) rather than propagated, since teardown must continue.
-    let purge_result: Result<bool, cosmon_core::error::CosmonError> = 'purge: {
-        let _g = match store.lock_fleet() {
-            Ok(g) => g,
-            Err(e) => break 'purge Err(e),
-        };
-        let mut fleet = match store.load_fleet() {
-            Ok(f) => f,
-            Err(e) => break 'purge Err(e),
-        };
-        // A later launch may reuse the worker name while this molecule still
-        // awaits harvest. Its fleet binding belongs to that later molecule.
-        let removed = wid.as_ref().is_some_and(|wid| {
-            let belongs_here = fleet.workers.get(wid).is_some_and(|worker| {
-                worker
-                    .current_molecule
-                    .as_ref()
-                    .is_none_or(|id| id == &mol_id)
-                    && worker
-                        .frozen_molecule
-                        .as_ref()
-                        .is_none_or(|id| id == &mol_id)
-            });
-            let exact_owner = fleet.workers.get(wid).is_some_and(|worker| {
-                worker.current_molecule.as_ref() == Some(&mol_id)
-                    || worker.frozen_molecule.as_ref() == Some(&mol_id)
-            });
-            let pinned = mol.process.as_ref().is_some_and(|p| p.transport.is_some());
-            belongs_here && (!pinned || exact_owner) && fleet.workers.remove(wid).is_some()
-        });
-        if removed {
-            if let Err(e) = store.save_fleet(&fleet) {
-                break 'purge Err(e);
-            }
+    if worker_gone {
+        match release_worker(&store, &mol, wid.as_ref()) {
+            Ok(true) => actions.push("purged_worker".to_owned()),
+            Ok(false) => {}
+            Err(e) => warnings.push(format!("failed to purge worker from fleet: {e}")),
         }
-        // Always clear the inline process record on terminal teardown,
-        // even when the legacy fleet entry was already absent — the
-        // molecule must never carry a stale process pointer past
-        // `cs done`. Failure to reload/save is non-fatal: the rest of
-        // teardown should still complete.
-        if let Ok(mut latest) = store.load_molecule(&mol_id) {
-            if latest.process.is_some() {
-                latest.release_process();
-                let _ = store.save_molecule(&mol_id, &latest);
-            }
-        }
-        Ok(removed)
-    };
-    match purge_result {
-        Ok(true) => actions.push("purged_worker".to_owned()),
-        Ok(false) => {}
-        Err(e) => warnings.push(format!("failed to purge worker from fleet: {e}")),
     }
 
     // 5. Remove git worktree (with dirty-state guard).
@@ -4918,7 +4851,7 @@ fn run_with_remote_before_lock(
     if !args.no_worktree_remove && !worktree_path.exists() {
         prune_worktrees(&repo_root);
     }
-    if !args.no_worktree_remove && worktree_path.exists() {
+    if worker_gone && !args.no_worktree_remove && worktree_path.exists() {
         match worktree_removal_decision(&observe_dirty(&worktree_path), args.force) {
             WorktreeRemovalDecision::RefuseDirty(dirty_files) => {
                 let listing = dirty_files.join("\n  ");
@@ -4958,7 +4891,8 @@ fn run_with_remote_before_lock(
     }
 
     // 6. Delete branch — gated by three guards, in order:
-    //    - FIX 3: effective_no_branch_delete (skip entirely).
+    //    - FIX 3: effective_no_branch_delete (skip entirely). A worker that
+    //      could not be stopped keeps its branch the same way.
     //    - GUARD anti-wipe (raté 5eba): an *independent, fresh* topology
     //      probe `git merge-base --is-ancestor <branch> <base>` taken
     //      right here, immediately before `git branch -d`. If the branch
@@ -4973,7 +4907,7 @@ fn run_with_remote_before_lock(
         branch_present && branch_is_ancestor_of(&repo_root, &branch_name, &base_branch);
     match decide_branch_delete(
         branch_present,
-        effective_no_branch_delete,
+        effective_no_branch_delete || !worker_gone,
         branch_in_base,
         merge_succeeded,
         args.force,
@@ -5146,37 +5080,174 @@ fn purge_stale_worker_for(store: &FileStore, mol: &cosmon_state::MoleculeData) -
     let Ok(wid) = WorkerId::new(&session_name) else {
         return false;
     };
-    let mol_id = mol.id.clone();
-    // ADR-131 Decision 2: RAII guard; errors captured locally (legacy fast
-    // path swallows them via `unwrap_or(false)` below).
-    let purge_result: Result<bool, cosmon_core::error::CosmonError> = 'purge: {
-        let _g = match store.lock_fleet() {
-            Ok(g) => g,
-            Err(e) => break 'purge Err(e),
-        };
-        let mut fleet = match store.load_fleet() {
-            Ok(f) => f,
-            Err(e) => break 'purge Err(e),
-        };
-        let removed = fleet.workers.remove(&wid).is_some();
-        if removed {
-            if let Err(e) = store.save_fleet(&fleet) {
-                break 'purge Err(e);
-            }
+    release_worker(store, mol, Some(&wid)).unwrap_or(false)
+}
+
+/// Remove the molecule's worker `wid` from the fleet and clear the molecule's
+/// process record, in one fleet-lock window. Whether a fleet entry was removed.
+///
+/// A later launch may reuse the worker name while this molecule still awaits
+/// harvest, and `assigned_worker` outlives every closure. The fleet entry then
+/// belongs to that later molecule and stays.
+///
+/// The process record is cleared even when the fleet entry was already absent:
+/// the molecule must never carry a stale process pointer past `cs done`. A
+/// failure to clear it is reported and does not stop the teardown.
+fn release_worker(
+    store: &FileStore,
+    mol: &MoleculeData,
+    wid: Option<&WorkerId>,
+) -> Result<bool, cosmon_core::error::CosmonError> {
+    let _fleet_guard = store.lock_fleet()?;
+    let mut fleet = store.load_fleet()?;
+    let owned = wid.filter(|&wid| {
+        fleet.workers.get(wid).is_some_and(|worker| {
+            let named = [
+                worker.current_molecule.as_ref(),
+                worker.frozen_molecule.as_ref(),
+            ];
+            let belongs_here = named.into_iter().flatten().all(|id| id == &mol.id);
+            let exact_owner = named.into_iter().flatten().any(|id| id == &mol.id);
+            let pinned = mol.process.as_ref().is_some_and(|p| p.transport.is_some());
+            belongs_here && (!pinned || exact_owner)
+        })
+    });
+    let removed = owned.is_some_and(|wid| fleet.workers.remove(wid).is_some());
+    if removed {
+        store.save_fleet(&fleet)?;
+    }
+    let cleared = rewrite_molecule(store, &mol.id, |latest| {
+        let bound = latest.process.is_some();
+        if bound {
+            latest.release_process();
         }
-        // Mirror the lock-window contract from the main `done` path:
-        // a successful fleet purge clears the inline process record on
-        // the molecule too, so the legacy fast path can never leave a
-        // phantom pointer behind.
-        if let Ok(mut latest) = store.load_molecule(&mol_id) {
-            if latest.process.is_some() {
-                latest.release_process();
-                let _ = store.save_molecule(&mol_id, &latest);
-            }
-        }
-        Ok(removed)
+        bound
+    });
+    if let Err(error) = cleared {
+        eprintln!("⚠ clearing the process record of {} failed: {error}", mol.id);
+    }
+    Ok(removed)
+}
+
+/// The supervised launch the molecule's process record names (ADR-188).
+fn supervised_launch(mol: &MoleculeData) -> Option<&cosmon_core::worker_exit::LaunchIdentity> {
+    mol.process.as_ref()?.worker_launch.as_ref()
+}
+
+/// Stop the molecule's supervised worker through its parent, if it has one.
+/// Whether its teardown may go on.
+///
+/// Only a terminal receipt shows that a supervised worker is gone. Without one
+/// the launch stays unresolved (ADR-188 §4), and the caller must leave what a
+/// later run needs to find the receipt, and what the worker may still write to.
+fn stop_supervised_worker(
+    store: &FileStore,
+    mol: &MoleculeData,
+    no_kill: bool,
+    actions: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(identity) = supervised_launch(mol).filter(|_| !no_kill) else {
+        return true;
     };
-    purge_result.unwrap_or(false)
+    let stop = cosmon_transport::worker_control::stop_launch_from_env(
+        &store.molecule_dir(&mol.id),
+        identity,
+    );
+    let gone = cosmon_transport::worker_control::permits_teardown(&stop);
+    if gone {
+        actions.push("stopped_supervised_worker".to_owned());
+    }
+    let line = cosmon_transport::worker_control::describe(&stop);
+    if !gone || line.contains("warning:") {
+        warnings.push(line);
+    }
+    gone
+}
+
+/// What a closure left to a supervised worker it could not stop, and what to
+/// run next.
+///
+/// `sealed`: the harvest runs under an operator grant, which binds the options
+/// of its first run, so `--no-kill` is not a way out there.
+fn withheld_teardown_warning(
+    repo_root: &Path,
+    mol_id: &MoleculeId,
+    args: &Args,
+    sealed: bool,
+) -> String {
+    let mut kept = vec!["its launch record".to_owned(), "its fleet entry".to_owned()];
+    let worktree = repo_root.join(".worktrees").join(mol_id.as_str());
+    if worktree.exists() {
+        kept.push(format!("worktree {}", worktree.display()));
+    }
+    let branch = format!("feat/{mol_id}");
+    if branch_exists(repo_root, &branch) {
+        kept.push(format!("branch {branch}"));
+    }
+    // Without the flag the rerun would merge what this run was told to leave.
+    let no_merge = if args.no_merge { " --no-merge" } else { "" };
+    let rerun = format!("cs done {mol_id}{no_merge}");
+    let without_receipt = if sealed {
+        "this sealed harvest takes no other option: check that no process of the worker is left, \
+         then remove the worktree, the branch and, with `cs purge <worker>`, the fleet entry"
+            .to_owned()
+    } else {
+        format!("check that no process of the worker is left, then run `{rerun} --no-kill`")
+    };
+    format!(
+        "teardown withheld: the worker of {mol_id} may still be running. Left in place: {}. Once \
+         it has exited, run `{rerun}`{}: it finds the exit receipt and finishes the teardown. If \
+         its supervisor was killed, no receipt will come: {without_receipt}.",
+        kept.join(", "),
+        if sealed { " with the same options" } else { "" },
+    )
+}
+
+/// Write the molecule's archive entry, then put `stamp` on its record.
+///
+/// The entry is made from the record as it is when the writing starts. The
+/// stamp goes on the record as it is when the writing ends, so what another
+/// command changed meanwhile stays; the entry may lack that change. Failures
+/// are warnings: they never abort a teardown.
+fn archive_molecule(
+    store: &FileStore,
+    state_dir: &Path,
+    mol_id: &MoleculeId,
+    stamp: impl FnMut(&mut MoleculeData) -> bool,
+    actions: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let latest = match store.load_molecule(mol_id) {
+        Ok(latest) => latest,
+        Err(e) => {
+            warnings.push(format!("reload molecule for archive failed: {e}"));
+            return;
+        }
+    };
+    if latest.archived {
+        actions.push("already_archived".to_owned());
+        return;
+    }
+    let mol_dir = cosmon_state::archive::resolve_molecule_dir(state_dir, mol_id)
+        .unwrap_or_else(|| store.molecule_dir(mol_id));
+    let written = cosmon_state::archive::write_non_fatal_with_warnings(
+        state_dir,
+        &mol_dir,
+        &latest,
+        cosmon_state::archive::Trigger::Done,
+        chrono::Utc::now(),
+        warnings,
+    );
+    if written.is_none() {
+        warnings.push("archive write failed (non-fatal)".to_owned());
+        return;
+    }
+    match rewrite_molecule_locked(store, mol_id, stamp) {
+        Ok(true) => actions.push("archived".to_owned()),
+        Ok(false) => {}
+        Err(e) => warnings.push(format!("stamp archived=true failed: {e}")),
+    }
 }
 
 /// Reclaim the git leftovers of an already-merged molecule: its worktree and
@@ -5883,14 +5954,12 @@ fn record_harvest_reason(
     else {
         return;
     };
-    match store.load_molecule(molecule) {
-        Ok(mut latest) => {
-            latest.harvest_reason = Some(reason.to_owned());
-            if let Err(error) = store.save_molecule(molecule, &latest) {
-                eprintln!("⚠ recording the harvest reason failed: {error}");
-            }
-        }
-        Err(error) => eprintln!("⚠ reloading the molecule to record the reason failed: {error}"),
+    let recorded = rewrite_molecule_locked(store, molecule, |latest| {
+        latest.harvest_reason = Some(reason.to_owned());
+        true
+    });
+    if let Err(error) = recorded {
+        eprintln!("⚠ recording the harvest reason failed: {error}");
     }
 }
 
@@ -5902,35 +5971,34 @@ fn record_non_integration(
     detail: Option<String>,
     contradicts_stamp: ContradictsStamp,
 ) {
-    // ADR-131 Decision 2: RAII guard. `cs done` holds the trunk lock on
-    // the merge paths and none on the `pre_done` path; taking the fleet
-    // lock here keeps the documented `trunk ⊃ fleet` order in both cases.
-    if let Ok(_g) = store.lock_fleet() {
-        if let Ok(mut mol) = store.load_molecule(mol_id) {
-            // `merged_at` and `non_integration` are complements, so a
-            // stamped merge normally wins: if a concurrent path landed the
-            // branch between the failure and this write, the merge is the
-            // truth and this reason is stale before it is written.
-            //
-            // `Yes` inverts that, and only the final topology probe passes
-            // it. There the caller has *fresh git evidence* that the
-            // branch is not reachable from base, which outranks a stamp we
-            // wrote ourselves — so the stamp is cleared with the reason
-            // recorded. That also re-closes the frontier: a successor must
-            // not stay released on a predecessor that never landed.
-            match contradicts_stamp {
-                ContradictsStamp::No if mol.merged_at.is_some() => return,
-                ContradictsStamp::No => {}
-                ContradictsStamp::Yes => mol.merged_at = None,
-            }
-            mol.non_integration = Some(cosmon_state::NonIntegration {
-                reason,
-                at: chrono::Utc::now(),
-                base_branch: base_branch.map(str::to_owned),
-                detail,
-            });
-            let _ = store.save_molecule(mol_id, &mol);
+    let non_integration = cosmon_state::NonIntegration {
+        reason,
+        at: chrono::Utc::now(),
+        base_branch: base_branch.map(str::to_owned),
+        detail,
+    };
+    let recorded = rewrite_molecule_locked(store, mol_id, |mol| {
+        // `merged_at` and `non_integration` are complements, so a
+        // stamped merge normally wins: if a concurrent path landed the
+        // branch between the failure and this write, the merge is the
+        // truth and this reason is stale before it is written.
+        //
+        // `Yes` inverts that, and only the final topology probe passes
+        // it. There the caller has *fresh git evidence* that the
+        // branch is not reachable from base, which outranks a stamp we
+        // wrote ourselves — so the stamp is cleared with the reason
+        // recorded. That also re-closes the frontier: a successor must
+        // not stay released on a predecessor that never landed.
+        match contradicts_stamp {
+            ContradictsStamp::No if mol.merged_at.is_some() => return false,
+            ContradictsStamp::No => {}
+            ContradictsStamp::Yes => mol.merged_at = None,
         }
+        mol.non_integration = Some(non_integration.clone());
+        true
+    });
+    if let Err(error) = recorded {
+        eprintln!("⚠ recording why {mol_id} is not integrated failed: {error}");
     }
 }
 
@@ -5952,18 +6020,70 @@ fn short_detail(s: &str) -> String {
 
 /// Record an escalation entry in the molecule's state.
 fn record_escalation(store: &FileStore, mol_id: &MoleculeId, retry: u32, outcome: &str) {
-    // ADR-131 Decision 2: RAII guard; best-effort, errors intentionally
-    // swallowed as the original `let _ = with_fleet_lock(…)` did.
-    if let Ok(_g) = store.lock_fleet() {
-        if let Ok(mut mol) = store.load_molecule(mol_id) {
-            mol.escalations.push(cosmon_state::EscalationEntry {
-                timestamp: chrono::Utc::now(),
-                retry,
-                outcome: outcome.to_owned(),
-            });
-            let _ = store.save_molecule(mol_id, &mol);
+    let entry = cosmon_state::EscalationEntry {
+        timestamp: chrono::Utc::now(),
+        retry,
+        outcome: outcome.to_owned(),
+    };
+    let recorded = rewrite_molecule_locked(store, mol_id, |mol| {
+        mol.escalations.push(entry.clone());
+        true
+    });
+    if let Err(error) = recorded {
+        eprintln!("⚠ recording an escalation of {mol_id} failed: {error}");
+    }
+}
+
+/// How often [`rewrite_molecule`] tries before it reports the conflict. Another
+/// writer has to change the record between a load and the save that follows it
+/// each time, which is milliseconds.
+const REWRITE_ATTEMPTS: u32 = 5;
+
+/// Apply `change` to the molecule's record as it is now, and save it only if
+/// nobody else has saved it since. On a conflict, load it again and apply
+/// `change` again. Whether the record was written; `change` answers `false`
+/// when there is nothing to write.
+///
+/// A harvest takes seconds to minutes, and other commands change the molecule
+/// meanwhile. Saving a copy loaded earlier erases what they wrote, so every
+/// write of the harvest goes through here and sets only its own fields.
+///
+/// The fleet lock alone is not enough: `cs tag`, among others, does not take
+/// it. A caller that already holds it calls this; any other calls
+/// [`rewrite_molecule_locked`].
+fn rewrite_molecule(
+    store: &dyn StateStore,
+    mol_id: &MoleculeId,
+    mut change: impl FnMut(&mut MoleculeData) -> bool,
+) -> Result<bool, cosmon_core::error::CosmonError> {
+    let mut left = REWRITE_ATTEMPTS;
+    loop {
+        let (mut latest, revision) = store.load_molecule_revisioned(mol_id)?;
+        if !change(&mut latest) {
+            return Ok(false);
+        }
+        left -= 1;
+        match store.save_molecule_if_revision(mol_id, &latest, &revision) {
+            Ok(()) => return Ok(true),
+            Err(cosmon_core::error::CosmonError::RevisionConflict(_)) if left > 0 => {}
+            Err(error) => return Err(error),
         }
     }
+}
+
+/// [`rewrite_molecule`] under the fleet lock, for the writers that rely on that
+/// lock alone: they would otherwise save over this change.
+///
+/// The lock covers one load and one save, never a hook, git or cargo. Lock
+/// order: trunk, then fleet, then the store's own write lock. The trunk lock
+/// may be held here; the fleet lock must not be (it does not nest).
+fn rewrite_molecule_locked(
+    store: &dyn StateStore,
+    mol_id: &MoleculeId,
+    change: impl FnMut(&mut MoleculeData) -> bool,
+) -> Result<bool, cosmon_core::error::CosmonError> {
+    let _fleet_guard = store.lock_fleet()?;
+    rewrite_molecule(store, mol_id, change)
 }
 
 // ---------------------------------------------------------------------------
@@ -7261,14 +7381,10 @@ fn remove_worktree_with(
     retries: u32,
     delay: std::time::Duration,
 ) -> anyhow::Result<()> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &repo_root.to_string_lossy(),
-            "worktree",
-            "remove",
-            &worktree_path.to_string_lossy(),
-        ])
+    // The retry below depends on what git says, so git must say it untranslated.
+    let out = git_on_index(repo_root, None)
+        .args(["worktree", "remove"])
+        .arg(worktree_path)
         .output()?;
     prune_worktrees(repo_root);
     if out.status.success() {
@@ -10621,6 +10737,110 @@ mod tests {
         assert!(ledger.has_receipt_for(&molecule).expect("ledger"));
     }
 
+    fn saved_molecule(id: &str) -> (TempDir, FileStore, MoleculeId) {
+        let (tmp, store) = make_store();
+        let mol = sample_mol(id, MoleculeStatus::Completed);
+        store.save_molecule(&mol.id, &mol).expect("molecule");
+        (tmp, store, mol.id)
+    }
+
+    /// `cs tag`, as another process runs it: it takes no lock.
+    fn tag_molecule(store: &FileStore, id: &MoleculeId, tag: &str) {
+        use cosmon_core::tag::Tag;
+
+        let mut mol = store.load_molecule(id).expect("molecule");
+        mol.tags.insert(Tag::new(tag).expect("tag"));
+        store.save_molecule(id, &mol).expect("tagged");
+    }
+
+    /// The other writer saves between the load and the save of the rewrite.
+    /// Every write of the harvest goes through this function, also those whose
+    /// window is too short for a test to enter through `cs done`.
+    #[test]
+    fn a_rewrite_keeps_what_another_command_saved_meanwhile() {
+        let (_tmp, store, id) = saved_molecule("task-20270102-aaaa");
+        let mut tries = 0;
+        let written = rewrite_molecule_locked(&store, &id, |latest| {
+            tries += 1;
+            if tries == 1 {
+                tag_molecule(&store, &id, "urgent");
+            }
+            latest.harvest_reason = Some("closed".to_owned());
+            true
+        })
+        .expect("second try");
+        assert!(written);
+        assert_eq!(tries, 2);
+        let saved = store.load_molecule(&id).expect("molecule");
+        assert_eq!(saved.harvest_reason.as_deref(), Some("closed"));
+        assert_eq!(saved.tags.len(), 1, "the tag was erased");
+    }
+
+    #[test]
+    fn a_rewrite_that_never_wins_reports_the_conflict() {
+        use cosmon_core::error::CosmonError;
+
+        let (_tmp, store, id) = saved_molecule("task-20270102-bbbb");
+        let mut tries = 0;
+        let error = rewrite_molecule(&store, &id, |latest| {
+            tries += 1;
+            tag_molecule(&store, &id, &format!("try-{tries}"));
+            latest.harvest_reason = Some("closed".to_owned());
+            true
+        })
+        .expect_err("another writer always wins");
+        assert!(matches!(error, CosmonError::RevisionConflict(_)));
+        assert_eq!(tries, REWRITE_ATTEMPTS);
+        let saved = store.load_molecule(&id).expect("molecule");
+        assert!(saved.harvest_reason.is_none());
+    }
+
+    #[test]
+    fn a_rewrite_with_nothing_to_write_saves_nothing() {
+        let (_tmp, store, id) = saved_molecule("task-20270102-cccc");
+        let written = rewrite_molecule(&store, &id, |latest| {
+            latest.harvest_reason = Some("not saved".to_owned());
+            false
+        })
+        .expect("nothing to do");
+        assert!(!written);
+        let saved = store.load_molecule(&id).expect("molecule");
+        assert!(saved.harvest_reason.is_none());
+    }
+
+    /// The way out named in the output must be one the next run accepts.
+    #[test]
+    fn a_withheld_teardown_names_a_rerun_that_is_accepted() {
+        let root = TempDir::new().expect("repository");
+        init_repo(root.path());
+        let id = MoleculeId::new("task-20270102-dddd").expect("id");
+        let mut args = default_args(id.as_str());
+
+        let text = withheld_teardown_warning(root.path(), &id, &args, false);
+        assert!(text.contains("`cs done task-20270102-dddd`"), "{text}");
+        assert!(
+            text.contains("`cs done task-20270102-dddd --no-kill`"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(".worktrees") && !text.contains("feat/"),
+            "there is neither a worktree nor a branch: {text}"
+        );
+
+        // A grant binds the options of the first run.
+        let text = withheld_teardown_warning(root.path(), &id, &args, true);
+        assert!(text.contains("with the same options"), "{text}");
+        assert!(!text.contains("--no-kill"), "{text}");
+
+        // A plain rerun would merge what this run was told not to merge.
+        args.no_merge = true;
+        let text = withheld_teardown_warning(root.path(), &id, &args, false);
+        assert!(
+            text.contains("`cs done task-20270102-dddd --no-merge`"),
+            "{text}"
+        );
+    }
+
     /// A sealed closure is final, but it may have left the worktree and the
     /// branch to a supervised worker it could not stop. The replay that finds
     /// the receipt finishes that teardown and lands nothing again.
@@ -10684,6 +10904,13 @@ mod tests {
         store
             .save_molecule(&molecule, &latest)
             .expect("unresolved launch");
+
+        // A file nobody committed still stops the removal, and the run after
+        // that one still finishes.
+        std::fs::write(worktree.join("late.txt"), "late\n").expect("late file");
+        run(&ctx, &args).expect_err("a dirty worktree is not removed");
+        assert!(worktree.join("late.txt").exists());
+        std::fs::remove_file(worktree.join("late.txt")).expect("late file");
 
         run(&ctx, &args).expect("replay with a receipt");
         assert!(!worktree.exists(), "the worktree was left for this run");
