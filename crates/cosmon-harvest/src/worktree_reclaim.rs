@@ -569,6 +569,10 @@ impl WorktreeObservationPort for GitWorktreeObserver<'_> {
 /// fail-open each — an empty list on a failed `git status`, and a warning
 /// followed by removal. Two copies of a safety question drift; this is one
 /// copy, and its failure arm is a value the caller cannot mistake for clean.
+///
+/// Untracked files are asked for by name: `status.showUntrackedFiles=no` hides
+/// them from a bare `git status`, and the removal this answer allows deletes
+/// them.
 #[must_use]
 pub fn observe_dirty(worktree: &Path) -> DirtyObservation {
     if !worktree.is_dir() {
@@ -578,7 +582,7 @@ pub fn observe_dirty(worktree: &Path) -> DirtyObservation {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--untracked-files=normal"])
         .output();
     let out = match out {
         Ok(out) => out,
@@ -1351,6 +1355,23 @@ mod tests {
         assert_eq!(
             observe_dirty(&tmp.path().join("gone")),
             DirtyObservation::Clean
+        );
+    }
+
+    /// `git worktree remove` deletes an untracked file without a word, so the
+    /// probe is the only thing that stands before it. A repository that hides
+    /// untracked files from `git status` must not hide them from the probe.
+    #[test]
+    fn the_dirty_probe_sees_untracked_files_whatever_git_is_configured_to_show() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(observe_dirty(repo), DirtyObservation::Clean);
+        std::fs::write(repo.join("notes.md"), "nobody has read this\n").unwrap();
+        assert_eq!(
+            observe_dirty(repo),
+            DirtyObservation::Dirty(vec!["?? notes.md".to_owned()])
         );
     }
 
