@@ -241,10 +241,10 @@ impl Galaxy {
     /// Put a FIFO in place of this month's archive journal: a command that
     /// writes an archive entry stops there until somebody opens the other end.
     fn block_archive_journal(&self) -> PathBuf {
-        let fifo = self
-            .archive_root()
-            .join("events")
-            .join(format!("events-{}.jsonl", chrono::Utc::now().format("%Y-%m")));
+        let fifo = self.archive_root().join("events").join(format!(
+            "events-{}.jsonl",
+            chrono::Utc::now().format("%Y-%m")
+        ));
         fs::create_dir_all(fifo.parent().unwrap()).unwrap();
         let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(made.success(), "mkfifo");

@@ -5124,7 +5124,10 @@ fn release_worker(
         bound
     });
     if let Err(error) = cleared {
-        eprintln!("⚠ clearing the process record of {} failed: {error}", mol.id);
+        eprintln!(
+            "⚠ clearing the process record of {} failed: {error}",
+            mol.id
+        );
     }
     Ok(removed)
 }
