@@ -33,8 +33,10 @@
 //! released lock lets another pilot land in between. A rerun with the same
 //! arguments finds the tip on the base's first-parent chain, re-checks the
 //! train's shape and any configured generators, skips the move and its
-//! trust check, and hands back only the members whose `merged_at` is
-//! still empty. A member is therefore never closed twice by this verb.
+//! trust check, and hands back the members that are not closed yet. A closure
+//! that stopped after it set `merged_at` is not finished: the member still has
+//! its branch, which `cs done` deletes last, and is handed back too.
+//! The guards of `cs done` are not repeated: the base holds the members.
 //!
 //! # The decision is pure
 //!
@@ -43,7 +45,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::Context as _;
 use cosmon_core::id::MoleculeId;
@@ -52,6 +54,7 @@ use cosmon_filestore::FileStore;
 use cosmon_state::StateStore;
 
 use crate::paths::{require_project_identity, resolve_config_from_context};
+use crate::transaction::{check_branch_guards, GuardedRange};
 use crate::HarvestContext;
 
 /// One member of a train as the operator names it: the molecule and the
@@ -156,9 +159,11 @@ pub struct LandingOutcome {
     pub landing: Landing,
     /// Members to close, in order, with `cs done --expect-head <head>`.
     pub to_close: Vec<PendingClosure>,
-    /// Members already closed by an earlier run; they are not closed again.
+    /// Members already closed by an earlier run, branch included; they are not
+    /// closed again.
     pub already_closed: Vec<MoleculeId>,
-    /// Attribution warnings from rendering the members' merge messages.
+    /// Attribution warnings from rendering the members' merge messages, the
+    /// advice of guards that do not refuse, and a note when `pre_done` is set.
     pub warnings: Vec<String>,
 }
 
@@ -338,6 +343,11 @@ fn indent(text: &str) -> String {
 ///    disk. This function never grants trust.
 /// 7. When the base is checked out in the main checkout, local changes must
 ///    not overlap the files the train changes.
+/// 8. Every guard `cs done` runs before its merge, for each member over its own
+///    commits: security review verdict, publish identity, operator authorship,
+///    scope, protected paths; and the remote blocklist once. Skipped on a
+///    rerun. `[hooks] pre_done` is not among them: it runs at each closure,
+///    and a warning says so.
 ///
 /// # Errors
 ///
@@ -346,9 +356,9 @@ pub fn land(ctx: &HarvestContext, req: &LandTrainRequest) -> anyhow::Result<Land
     land_or_check(ctx, req, false)
 }
 
-/// Run the landing checks before gating a train. Returns attribution warnings
-/// without taking the trunk lock or changing Git refs, the index, the
-/// checkout, or Cosmon state.
+/// Run the landing checks before gating a train. Returns the warnings of
+/// [`LandingOutcome::warnings`] without taking the trunk lock or changing Git
+/// refs, the index, the checkout, or Cosmon state.
 ///
 /// # Errors
 ///
@@ -487,6 +497,8 @@ fn land_or_check(
             );
         }
         check_blockers(&store, &mol, &expected[..i])?;
+        let branch = format!("refs/heads/feat/{}", member.molecule);
+        let actual = rev_parse(&repo_root, &branch)?;
         if mol.merged_at.is_some() {
             if landing == Landing::Landed {
                 anyhow::bail!(
@@ -496,11 +508,14 @@ fn land_or_check(
                     member.molecule
                 );
             }
-            already_closed.push(member.molecule.clone());
-            continue;
+            // The stamp comes early in a closure and the branch goes last. A
+            // member that still has its branch was left half closed.
+            if actual.is_none() {
+                already_closed.push(member.molecule.clone());
+                continue;
+            }
         }
-        let branch = format!("refs/heads/feat/{}", member.molecule);
-        match rev_parse(&repo_root, &branch)? {
+        match actual {
             Some(actual) if actual == member.head => {}
             Some(actual) => anyhow::bail!(
                 "cs land-train refused: member {}'s branch feat/{} is at {actual}, not its pinned \
@@ -527,6 +542,15 @@ fn land_or_check(
     check_exclusions(&repo_root, &train_base, &expected, &req.exclusions)?;
 
     if landing == Landing::Landed {
+        check_member_guards(
+            &store,
+            &state_dir,
+            &repo_root,
+            &project_cfg,
+            &chain,
+            &expected,
+            &mut warnings,
+        )?;
         check_shell_surface(&repo_root, &base_branch, &train_base, &train_tip)?;
         fast_forward(
             &repo_root,
@@ -546,6 +570,64 @@ fn land_or_check(
         already_closed,
         warnings,
     })
+}
+
+/// Run for every member, before the base moves, the guards `cs done` runs
+/// before its merge. At the closure it is too late: the base holds the member
+/// by then, and the range a guard reads is empty.
+///
+/// A member is compared with the train just before its own merge, so it
+/// answers for its own commits and not for those of the members before it. A
+/// later member that undoes a change does not hide it either.
+fn check_member_guards(
+    store: &FileStore,
+    state_dir: &Path,
+    repo_root: &Path,
+    cfg: &cosmon_core::config::ProjectConfig,
+    chain: &[ChainCommit],
+    members: &[ExpectedMerge],
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    crate::transaction::check_git_remote_blocklist(repo_root, &cfg.git_remote_blocklist)
+        .context("cs land-train refused. Nothing was moved or closed")?;
+    for (merge, member) in chain.iter().zip(members) {
+        let id = &member.molecule;
+        let mol = store.load_molecule(id)?;
+        let range = GuardedRange {
+            from: &merge.parents[0],
+            to: &member.head,
+            exists: true,
+            merging: true,
+        };
+        let mut warn = |advice: &str| warnings.push(format!("member {id}: {advice}"));
+        crate::transaction::require_security_review_verdict(state_dir, &mol)
+            .and_then(|()| {
+                check_branch_guards(
+                    repo_root,
+                    &mol,
+                    cfg,
+                    &range,
+                    &mol.protected_paths,
+                    &mut warn,
+                )
+            })
+            .with_context(|| {
+                format!(
+                    "cs land-train refused: member {id} does not pass a guard that `cs done` runs \
+                     before its merge. Nothing was moved or closed. Fix its branch and rebuild \
+                     the train, or leave it out and close it alone with `cs done {id}`: a train \
+                     has no option to override a guard"
+                )
+            })?;
+    }
+    if let Some(hook) = &cfg.hooks.pre_done {
+        warnings.push(format!(
+            "`[hooks] pre_done` is not part of these checks: `{hook}` runs when each member is \
+             closed, after the base has moved. If it refuses, the train stays landed and the \
+             member stays open."
+        ));
+    }
+    Ok(())
 }
 
 /// I11 permits a local blocker only after it has merged or when its merge
@@ -977,37 +1059,29 @@ fn isolate_checkout(cmd: &mut Command) {
     }
 }
 
-/// `git archive <rev> | tar -x` into a fresh scratch directory: the tree as a
-/// clone would see it, with no untracked or ignored file.
+/// Check out `rev` into a fresh scratch directory: every tracked file as the
+/// landing would leave it on disk, with no untracked or ignored file.
+///
+/// Not `git archive`: the attribute `export-ignore` keeps a file out of an
+/// archive and `export-subst` rewrites one inside it, so a script could change
+/// unseen, or differ from the one that was trusted. The index is a scratch one
+/// and hooks are off, so the repository and its checkout are left alone.
 fn extract_tree(repo_root: &Path, rev: &str) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
-    let mut archive = git(repo_root)
-        .args(["archive", "--format=tar", rev])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = archive
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("git archive {rev}: no stdout"))?;
-    let tar = Command::new("tar")
-        .arg("-x")
-        .arg("-f")
-        .arg("-")
-        .arg("-C")
-        .arg(dir.path())
-        .stdin(stdout)
+    let scratch = tempfile::tempdir()?;
+    let out = git(repo_root)
+        .env("GIT_INDEX_FILE", scratch.path().join("index"))
+        .env("GIT_WORK_TREE", dir.path())
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.splitIndex=false"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["read-tree", "--reset", "-u"])
+        .args(["--no-sparse-checkout", "--no-recurse-submodules", rev])
         .output()?;
-    let archived = archive.wait_with_output()?;
     anyhow::ensure!(
-        archived.status.success(),
-        "git archive {rev} failed: {}",
-        String::from_utf8_lossy(&archived.stderr).trim()
-    );
-    anyhow::ensure!(
-        tar.status.success(),
-        "extracting {rev} for the shell-surface check failed: {}",
-        String::from_utf8_lossy(&tar.stderr).trim()
+        out.status.success(),
+        "checking out {rev} for the shell-surface check failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(dir)
 }
