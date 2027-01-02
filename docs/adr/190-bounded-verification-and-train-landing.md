@@ -458,6 +458,38 @@ Acceptance test for A2: land `feat/A` with a `--no-ff` merge outside
 `cs done A` must exit 0, report `already_merged`, stamp `merged_at` and run
 no gate command.
 
+## Amendment 2027-01-01 — The guards of `cs done` come before the landing
+
+D3 is completed, not changed. It makes `cs done --expect-head` the closer of
+each member, and the guards `cs done` runs before its merge were left to that
+closure. By then the base holds the member, so every range `<base>..<branch>`
+is empty and the guards pass on nothing.
+
+The landing verb therefore runs them itself, for each member and before the
+base moves, in `--check` and in the landing: security review verdict, publish
+identity, operator authorship, scope guard, protected paths; and the remote
+blocklist once. They are the same functions as in `cs done`, given the two ends
+of a range. For a member, the range starts at the first parent of its train
+merge and ends at its pinned head, the two commits a serial `cs done` would
+compare. A member answers for its own commits: not for those of an earlier
+member, and also when a later member undoes them. An advisory guard stays
+advisory. A rerun of a landed train does not repeat the guards.
+
+A member counts as closed when its branch is gone, the last thing `cs done`
+deletes, and not when `merged_at` is set.
+
+The surface predicate of §7 reads each tree from a scratch checkout, not from
+`git archive`, whose attributes `export-ignore` and `export-subst` change what
+an archive holds.
+
+Each is refuted by a train that lands a member its own `cs done` refuses
+before its merge for one of the guards above, by a rerun that calls a member
+closed while its branch remains, or by a change to an `export-ignore` script
+that lands without a trust decision.
+
+`[hooks] pre_done` stays at the closure. Whether it should run before the base
+moves is question 8 of §9.
+
 ## 9 · Open questions
 
 1. **Second writer of `merged_at`.** The resident runtime stamps `merged_at`
@@ -496,6 +528,9 @@ no gate command.
 7. **Operator ergonomics.** The deliberation had no operator-ergonomics seat.
    The cost of the no-train-sync rule against the reporter's 76-minute median
    is estimated, not measured.
+8. **`pre_done` in a train** (added 2027-01-01). The hook runs at each closure,
+   after the base has moved, so it can keep a member open but not out of the
+   base. Whether the landing should run it for each member first is open.
 
 ## 10 · Consequences
 

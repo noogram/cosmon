@@ -153,12 +153,45 @@ members in place and names the offending commit or member.
    disk. `cs land-train` never grants trust.
 7. No other worktree has the base checked out. If the base is checked out in
    the main checkout, no local change may overlap a file the train changes.
+8. Each member passes the guards `cs done` runs before its merge (next
+   section).
 
 The base then moves by `git update-ref <base> <tip> <train-base>`, a
 compare-and-swap. A checked-out index and working tree are moved first, with
 `git read-tree -m -u`, and moved back if the swap fails. The lock is released
 before any member is closed: `cs done` takes the trunk lock itself, and a child
 blocked on a lock its parent holds would wait forever.
+
+### The guards of `cs done`, for each member
+
+The base moves before any member is closed, so these guards are asked before
+that move, by `--check` and by the landing:
+
+- a `security` or `needs-review` member has its approved `review-verdict.md`;
+- `[publish_identity]` accepts the identities and messages of its commits;
+- with `[attribution]` set, the operator authored and committed each of them;
+- it stays inside its `scope_allow`. Without `[scope_guard] strict = true` this
+  only warns, and the warning names the member;
+- it changes none of its protected paths (`cs nucleate --protect`).
+
+`[git_remote_blocklist]` is checked once, for the repository.
+
+Each member is compared with the train just before its own merge. It answers
+for its own commits, including those that a later member undoes. It does not
+answer for an earlier member: when A changes a path that only B declares
+protected, the train lands, as it would with two `cs done`.
+
+A refusal names the member and exits as `cs done` does (78 for a protected
+path, otherwise 1). A train has no option to override a guard. Fix the branch
+and rebuild the train, or leave the member out and close it alone, for example
+with `cs done <id> --allow-protected-change`.
+
+A rerun after the landing does not ask these guards again.
+
+`[hooks] pre_done` is not one of them. It runs when `cs done` closes each
+member, after the base has moved. If it refuses, the train stays landed, that
+member and the ones after it stay open, and the run stops. Both commands print
+a note when the hook is configured.
 
 ## Rebuilding a red train and checking for carriers
 
@@ -250,8 +283,11 @@ of state. The base is then at the train tip, or past it: in a galaxy that
 tracks harvest state each closure commits that state to the base, and another
 pilot may land once the lock is released. When the tip is on the base's
 first-parent chain, the rerun checks the train's shape again, skips the landing,
-and closes only the members whose `merged_at` is still empty. A member is never
-closed twice.
+and closes only the members that are not closed yet. A closure that stopped
+after it set `merged_at`, for example on uncommitted files in the member's
+worktree, is not finished: the member still has its branch, which `cs done`
+deletes last, and the rerun closes it again. Its `merged_at` does not change. A
+member whose branch is gone is left alone.
 
 ## When the shell-surface check refuses
 
@@ -272,7 +308,9 @@ git switch <base>
 cs land-train ...            # same arguments
 ```
 
-The check compares the grant with the surface of the tip's tracked files. A
+The check compares the grant with the surface of the tip's tracked files, as a
+checkout holds them: the attributes `export-ignore` and `export-subst` do not
+change what it reads. A
 grant made from a checkout matches it only when that checkout's surface files
 are exactly the tracked ones. While a surface file is untracked in the main
 checkout, or a tracked one is locally modified, no train that changes the

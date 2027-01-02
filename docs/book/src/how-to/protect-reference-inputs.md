@@ -25,6 +25,8 @@ and the flag cannot be combined with `--from`.
 - `cs tackle` clears the write bits on those paths in the worker's worktree.
 - `cs done` refuses a branch that changed any of them. It exits with code 78
   (`protected_path_modified`) and names each path.
+- `cs land-train` refuses a train that holds such a branch, with the same code,
+  and names the molecule. It has no override: close that molecule with `cs done`.
 
 ## When the change is intended
 
