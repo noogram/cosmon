@@ -65,7 +65,22 @@ with yourself about what you are running:
   and `config.toml` and the formulas are still hashed byte-for-byte, so editing
   even a comment still revokes the grant. It is a denylist, not an allowlist: an
   unrecognized key counts as shell-bearing, and a surface file that does not
-  parse as TOML falls back to a full-text scan.
+  parse as TOML falls back to a full-text scan. In the fields cosmon executes
+  (hooks, gate commands, formula `command` / `criteria`, train generators), the
+  surface also follows a directory the command works in (`cd deploy && sh
+  ./run.sh`, `make -C deploy`) and a pattern (`deploy/*.sh`). A pattern that
+  matches more than 256 files has the first 256 read and only the names of the
+  others hashed, so an edit to one of the others is not seen.
+
+  A shell string is undecidable in general, so a grant does not cover every
+  script a command can run. `cs trust` and `cs trust --status` print one
+  `not covered` line for each part they recognise and cannot follow: a variable,
+  a command substitution, braces, a tool with scripts of its own (`npm run`), a
+  directory given as an argument, a pattern past the bound, a `cd` out of the
+  repository. Four cases are neither covered nor reported: a quoted path that
+  contains a space, a module run by its dotted name (`python -m pkg.deploy`),
+  the project's own sources run by a build tool (`cargo test`, `pytest`), and
+  scripts run by a covered script. Review those yourself before granting.
 
 - **The tenant installer trusts the network.** The hosted `install.sh` path for
   `cosmon-remote` fetches a binary over the wire; treat it as `curl | sh` and run
@@ -95,7 +110,8 @@ tracked, operator-owned decision, not a shipped guarantee.
   a shell-surface mutation that does not invalidate an existing grant. This
   explicitly includes **rewriting a delegated script** a trusted `config.toml` /
   formula points at (`bash scripts/x.sh`, `python ci/build.py`, a `make` gate's
-  `Makefile`) without the grant going stale.
+  `Makefile`) without the grant going stale, except for the parts listed above
+  as not covered.
 
 ## What is out of scope
 

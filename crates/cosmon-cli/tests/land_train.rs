@@ -2005,10 +2005,11 @@ paths = ['docs/']"#,
 
 #[test]
 fn freshness_refuses_deletions_and_nonignored_additions_outside_paths() {
-    // A literal a.txt in config would pin it as a delegated shell target.
+    // A literal a.txt in config, or a pattern that matches it, would pin it as
+    // a delegated shell target and the trust check would refuse first.
     let t = happy_train(Fixture::new(
         r#"[land_train]
-regenerate = ['mkdir .worktrees && touch .worktrees/new unexpected.txt && rm a*.txt']
+regenerate = ['mkdir .worktrees && touch .worktrees/new unexpected.txt && f=a && rm $f.txt']
 paths = ['docs/']"#,
         true,
     ));
