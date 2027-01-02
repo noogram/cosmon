@@ -16,7 +16,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const REFERENCE: &str = "ref/expected.csv";
 
@@ -414,4 +414,175 @@ fn nucleate_refuses_protect_with_from_before_creating_a_molecule() {
                 .is_none(),
         "the refused combination must not create a molecule"
     );
+}
+
+/// A strict scope guard and a collapsed molecule that may change `allowed`.
+fn scoped_molecule(repo: &Path, allowed: &str) -> String {
+    setup_repo(repo);
+    let config = repo.join(".cosmon/config.toml");
+    let declared = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{declared}\n[scope_guard]\nstrict = true\n"),
+    )
+    .unwrap();
+    let out = nucleate(repo, &["--var", &format!("scope_allow={allowed}")]);
+    assert!(
+        out.status.success(),
+        "nucleate: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let born: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mol_id = born["id"].as_str().expect("nucleate id").to_owned();
+    let ended = cs_isolated(repo)
+        .args(["collapse", &mol_id, "--reason", "fixture"])
+        .output()
+        .expect("cs collapse");
+    assert!(ended.status.success(), "collapse failed");
+    mol_id
+}
+
+/// Moving a file into the perimeter deletes it outside. Git reports such a
+/// move under the new path alone unless it is told not to look for renames.
+#[test]
+fn a_file_moved_into_the_perimeter_is_refused_under_its_old_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let mol_id = scoped_molecule(repo, "docs/**");
+    git_ok(repo, &["config", "diff.renames", "true"]);
+    let branch = format!("feat/{mol_id}");
+    git_ok(repo, &["checkout", "-q", "-b", &branch, "main"]);
+    fs::create_dir(repo.join("docs")).unwrap();
+    git_ok(repo, &["mv", REFERENCE, "docs/expected.csv"]);
+    git_ok(repo, &["commit", "-qm", "move the reference"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+    let base = rev(repo, "main");
+
+    let refused = done(repo, &mol_id, &[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success(),
+        "a deletion outside the perimeter must be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains("scope-guard") && stderr.contains(REFERENCE),
+        "the refusal must name the old path: {stderr}"
+    );
+    assert_eq!(rev(repo, "main"), base, "nothing may merge");
+}
+
+/// The directory name has a letter that no file system decomposes, so the
+/// perimeter and the path hold the same bytes on every platform.
+#[test]
+fn a_change_inside_an_accented_perimeter_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let mol_id = scoped_molecule(repo, "\u{153}uvres/**");
+    let page = "\u{153}uvres/page.md";
+    let branch = format!("feat/{mol_id}");
+    git_ok(repo, &["checkout", "-q", "-b", &branch, "main"]);
+    fs::create_dir(repo.join("\u{153}uvres")).unwrap();
+    fs::write(repo.join(page), "page\n").unwrap();
+    git_ok(repo, &["add", page]);
+    git_ok(repo, &["commit", "-qm", "add a page"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+
+    let merged = done(repo, &mol_id, &[]);
+    assert!(
+        merged.status.success(),
+        "a change inside the perimeter must land: {}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    assert!(git(repo, &["cat-file", "-e", &format!("main:{page}")])
+        .status
+        .success());
+}
+
+/// `docs/caf<E9>.md` in Latin-1, as git stores it, and how a message shows it.
+const LATIN1_PATH: &[u8] = b"docs/caf\xe9.md";
+const LATIN1_SHOWN: &str = r"docs/caf\xe9.md";
+
+/// Run git in `repo` on `index`, feed it `input`, and return what it prints.
+fn git_with_input(repo: &Path, index: &Path, args: &[&str], input: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("git spawn failed");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Stage [`LATIN1_PATH`] with `contents` in `index`. Nothing is written to the
+/// checkout, because some file systems refuse such a name.
+fn stage_latin1_path(repo: &Path, index: &Path, contents: &[u8]) {
+    let blob = git_with_input(repo, index, &["hash-object", "-w", "--stdin"], contents);
+    let mut entry = format!("100644 {blob}\t").into_bytes();
+    entry.extend_from_slice(LATIN1_PATH);
+    entry.push(0);
+    git_with_input(repo, index, &["update-index", "-z", "--index-info"], &entry);
+}
+
+/// The worker's branch adds [`LATIN1_PATH`].
+fn latin1_branch(repo: &Path, mol_id: &str) {
+    let index = repo.join(".git/worker-index");
+    git_with_input(repo, &index, &["read-tree", "main"], b"");
+    stage_latin1_path(repo, &index, b"worker\n");
+    let tree = git_with_input(repo, &index, &["write-tree"], b"");
+    let commit = git_with_input(
+        repo,
+        &index,
+        &["commit-tree", &tree, "-p", "main", "-m", "add a file"],
+        b"",
+    );
+    git_ok(repo, &["branch", &format!("feat/{mol_id}"), &commit]);
+}
+
+/// Protected paths are text, so a changed path that is not cannot be compared
+/// with them. The harvest is refused and says which file is in the way.
+#[test]
+fn a_changed_path_that_is_not_utf8_is_refused_by_its_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = protected_molecule(repo);
+    latin1_branch(repo, &mol_id);
+    let base = rev(repo, "main");
+
+    let refused = done(repo, &mol_id, &[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.to_lowercase().contains(LATIN1_SHOWN),
+        "the refusal must name the file: {stderr}"
+    );
+    assert_eq!(rev(repo, "main"), base, "nothing may merge");
+}
+
+/// The same name, staged in the base checkout and written by the merge.
+#[test]
+fn a_local_edit_whose_name_is_not_utf8_is_named_when_it_stops_the_merge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo);
+    let mol_id = terminal_molecule(repo, None);
+    latin1_branch(repo, &mol_id);
+    stage_latin1_path(repo, &repo.join(".git/index"), b"operator\n");
+    let base = rev(repo, "main");
+
+    let refused = done(repo, &mol_id, &[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.to_lowercase().contains(LATIN1_SHOWN),
+        "the refusal must name the file: {stderr}"
+    );
+    assert_eq!(rev(repo, "main"), base, "nothing may merge");
 }
