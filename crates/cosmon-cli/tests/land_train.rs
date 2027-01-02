@@ -2290,17 +2290,27 @@ fn members_authored_by_the_operator_land() {
     assert_checks_and_lands(&t);
 }
 
+/// A train whose second member is tagged `security:high` once the train is
+/// built. Tagged earlier and without its verdict, the member has no merge
+/// message: `cs done --print-merge-message` already refuses it.
+fn train_with_a_late_security_tag() -> Train {
+    let t = happy_train(Fixture::new("", false));
+    let mut tag = t.fx.cs();
+    let out = tag.args(["tag", &t.b, "--add", "security:high"]).output();
+    let out = out.unwrap();
+    assert!(out.status.success(), "cs tag failed: {}", combined(&out));
+    t
+}
+
 #[test]
 fn a_security_member_without_its_review_verdict_is_refused() {
-    let fx = Fixture::new("", false);
-    let t = train_with_second_member(fx, &["--tag", "security:high"], "b.txt");
+    let t = train_with_a_late_security_tag();
     assert_guard_refuses(&t, &t.b, 1, &["review-verdict.md"]);
 }
 
 #[test]
 fn a_security_member_with_its_review_verdict_lands() {
-    let fx = Fixture::new("", false);
-    let t = train_with_second_member(fx, &["--tag", "security:high"], "b.txt");
+    let t = train_with_a_late_security_tag();
     let review = t.fx.repo.join(".cosmon/state/molecules").join(&t.b);
     fs::create_dir_all(&review).unwrap();
     fs::write(review.join("review-verdict.md"), "verdict: approved\n").unwrap();
