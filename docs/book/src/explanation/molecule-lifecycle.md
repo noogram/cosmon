@@ -149,9 +149,41 @@ If a file the merge wrote was edited while the gate ran, undoing the merge
 would lose that edit. `cs done` then moves nothing: the merge stays on the
 base, the report says `NOT rolled back`, names the files, and gives the two
 commands that finish the rollback by hand (`git stash push`, then
-`git reset --keep`). Run them before rerunning `cs done <id>`, which would
-otherwise find the branch already on the base and close the molecule without
-running the gate.
+`git reset --keep`). You can also put the edits aside and rerun
+`cs done <id>`: it runs the gate again and undoes the merge if the gate refuses.
+The report does not offer that rerun when a tracked event journal is among the
+files: every run appends to it, so the rerun would be stopped too.
+
+A merge made by `cs done` is never closed without its gate. If `cs done` is
+killed while the gate runs, its merge stays on the base. The next
+`cs done <id>` recognizes that merge, runs the shell-surface check and the gate
+over what it brought, and then closes the molecule or undoes the merge. The
+action list names the merge as `merged_by_an_earlier_cs_done`. If somebody
+committed on top of it meanwhile, a refusal leaves the base as it is and says
+so. A branch that somebody else landed still gets no gate.
+
+Only a passed gate settles a merge. If the gate refused a merge, `cs done` undid
+it, and somebody brings it back with `git pull` or `git merge --ff-only`, the
+next `cs done <id>` runs the gate again. If the branch has new commits on top of
+an unverified merge, the gate covers both; a refusal undoes the new merge and
+says that the earlier one is still on the base.
+
+Such a gate can cover files of other molecules that nothing checks, and `cs done`
+then refuses every time. If nothing is wrong with those files, declare a command
+that checks the whole tree as `[gates].integrity_command`, run `cs trust`, and
+rerun `cs done <id>`.
+
+If git merges the files but cannot write the commit, because a hook or a
+signature refused, `cs done` aborts that merge. Git refuses to abort when a file
+the merge wrote was changed since, for example by the hook. `cs done` then says
+so: copy the file elsewhere, run `git restore -- <file>`, and run
+`git merge --abort` again. If a merge is already in
+progress in the base checkout, `cs done` names it, changes nothing and exits
+with code **1**. Only commits present when `cs done` made its checks are merged:
+a commit added to the branch later stays there, `cs done` exits with code **1**,
+and a rerun checks and merges it. The commits `cs done` adds to the branch itself
+(artifact relocation, ADR renumbering) are merged too; it knows them by their
+ids, whatever their subject says.
 
 The molecule stays harvestable: its status is unchanged, and its branch,
 worktree, and tmux session are preserved. Fix the cause of the gate refusal on

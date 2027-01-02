@@ -89,6 +89,9 @@ pub mod injection_provenance;
 // The lineage trailers (`Mol-Id`, `Mission-Id`, `Depends-On`, `Base-Sync`)
 // a completion merge stamps onto its merge commit.
 pub mod lineage;
+// What an earlier `cs done` left unfinished on the base: the merge whose gate
+// never passed, told apart from a landing by somebody else.
+mod own_merge;
 // Paths and identifiers the transaction resolves from a `HarvestContext`.
 pub mod paths;
 // The pilot-lease gesture guard: on a leased mission, only the holder may

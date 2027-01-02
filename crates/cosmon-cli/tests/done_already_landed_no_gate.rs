@@ -684,3 +684,335 @@ fn closure_names_a_surface_edit_made_by_another_commit_inside_the_range() {
         "{text}"
     );
 }
+
+/// A first `cs done` reported a conflict, so it left nothing on the base. The
+/// operator then resolved it and landed the branch by hand: that landing is
+/// not cosmon's, and no gate runs for it.
+#[test]
+fn a_landing_by_hand_after_a_conflict_reported_by_cs_done_runs_no_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let marker = repo.join("gate-ran.marker");
+    let (config, script) = failing_gate_config(&marker);
+    setup_repo(
+        repo,
+        &config,
+        &[("scripts/build.sh", &script), ("shared.txt", "base\n")],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    let branch = stage_branch(repo, &mol_id, &[("shared.txt", "worker\n")]);
+    write_file(repo, "shared.txt", "main\n");
+    git_ok(repo, &["commit", "-qam", "main edit"]);
+    grant_trust(repo, store.path());
+
+    let refused = done(repo, store.path(), &mol_id);
+    let text = combined(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{text}");
+    assert!(text.contains("MERGE CONFLICT"), "{text}");
+
+    assert!(
+        !git(repo, &["merge", "--no-ff", "--no-edit", &branch])
+            .status
+            .success(),
+        "fixture: the landing by hand meets the same conflict"
+    );
+    write_file(repo, "shared.txt", "resolved\n");
+    git_ok(repo, &["commit", "-qam", "land the branch by hand"]);
+
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("landed_outside_cs_done"), "{text}");
+    assert!(!marker.exists(), "a landing by hand gets no gate:\n{text}");
+    assert!(!molecule_state(repo, &mol_id)["merged_at"].is_null());
+}
+
+/// Same for a landing by hand after a refused gate whose merge was undone:
+/// the merge now on the base is not the one that was refused.
+#[test]
+fn a_landing_by_hand_after_an_undone_merge_runs_no_second_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let marker = repo.join("gate-ran.marker");
+    let (config, script) = failing_gate_config(&marker);
+    setup_repo(
+        repo,
+        &config,
+        &[("scripts/build.sh", &script), ("src/main.py", "print()\n")],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    let branch = stage_branch(repo, &mol_id, &[("src/work.py", "print('w')\n")]);
+    grant_trust(repo, store.path());
+
+    let refused = done(repo, store.path(), &mol_id);
+    let text = combined(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{text}");
+    assert!(text.contains("merge rolled back"), "{text}");
+    fs::remove_file(&marker).expect("the first run ran the gate");
+
+    land_by_hand(repo, &branch, Landing::NoFf);
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("landed_outside_cs_done"), "{text}");
+    assert!(!marker.exists(), "a landing by hand gets no gate:\n{text}");
+}
+
+/// `cs done --strategy ff-only` is always refused, before it merges anything.
+/// The fast-forward the operator then makes is a landing by hand like any
+/// other: the refused run must not have recorded a merge it never started.
+#[test]
+fn a_fast_forward_by_hand_after_a_refused_ff_only_runs_no_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let marker = repo.join("gate-ran.marker");
+    let (config, script) = failing_gate_config(&marker);
+    setup_repo(
+        repo,
+        &config,
+        &[("scripts/build.sh", &script), ("src/main.py", "print()\n")],
+    );
+    let mol_id = nucleate_terminal(repo, store.path());
+    let branch = stage_branch(repo, &mol_id, &[("src/work.py", "print('w')\n")]);
+    grant_trust(repo, store.path());
+
+    let refused = cs(repo, store.path())
+        .args(["done", &mol_id, "--no-auto-propel", "--strategy", "ff-only"])
+        .output()
+        .expect("cs done --strategy ff-only");
+    let text = combined(&refused);
+    assert!(!refused.status.success(), "{text}");
+    assert!(
+        text.contains("refuses `--strategy ff-only`"),
+        "fixture: the strategy must be what was refused: {text}"
+    );
+
+    land_by_hand(repo, &branch, Landing::FastForward);
+    let out = done(repo, store.path(), &mol_id);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("landed_outside_cs_done"), "{text}");
+    assert!(!marker.exists(), "a landing by hand gets no gate:\n{text}");
+}
+
+/// A merge that `cs done` made and never verified, staged without killing a
+/// process: what the killed run leaves is written directly.
+///
+/// The merge changes `scripts/deploy.sh`, which the trusted shell surface
+/// covers, and no gate command is declared. The surface check then shows the
+/// range the closure looked at: the script is named only if the range holds
+/// the merge.
+struct OwedMerge {
+    _tmp: tempfile::TempDir,
+    store: tempfile::TempDir,
+    repo: PathBuf,
+    mol_id: String,
+    branch: String,
+}
+
+impl OwedMerge {
+    /// The branch is staged and the surface trusted; nothing is merged yet.
+    fn staged() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let repo = tmp.path().to_path_buf();
+        setup_repo(
+            &repo,
+            "[project]\nproject_id = \"owed-merge\"\n\n[hooks]\npost_merge = \"sh scripts/deploy.sh\"\n",
+            &[
+                ("scripts/deploy.sh", "true\n"),
+                ("src/main.py", "print()\n"),
+            ],
+        );
+        let mol_id = nucleate_terminal(&repo, store.path());
+        let branch = stage_branch(&repo, &mol_id, &[("scripts/deploy.sh", "true # new\n")]);
+        grant_trust(&repo, store.path());
+        Self {
+            _tmp: tmp,
+            store,
+            repo,
+            mol_id,
+            branch,
+        }
+    }
+
+    fn rev(&self, spec: &str) -> String {
+        let out = git(&self.repo, &["rev-parse", "--verify", spec]);
+        assert!(out.status.success(), "no revision {spec}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// The journal line of a run that never recorded a verdict, written `after`
+    /// seconds from now.
+    fn open_dispatch(&self, after: i64) {
+        let events = self.repo.join(".cosmon/state/events.jsonl");
+        let journal = fs::read_to_string(&events).unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        let at = chrono::Utc::now() + chrono::Duration::seconds(after);
+        let line = serde_json::json!({
+            "seq": last["seq"].as_u64().unwrap() + 1,
+            "timestamp": at.to_rfc3339(),
+            "type": "merge_dispatched",
+            "molecule": self.mol_id.as_str(),
+            "branch": self.branch.as_str(),
+        });
+        fs::write(&events, format!("{journal}{line}\n")).unwrap();
+    }
+
+    /// The merge as this `cs done` makes it, with its entry in the reflog.
+    fn merge_with_reflog_entry(&self) {
+        let action = format!("cs done {} onto {}", self.mol_id, self.rev("main"));
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["merge", "-q", "--no-ff", "--no-edit", &self.branch])
+            .env("GIT_REFLOG_ACTION", action)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", combined(&out));
+    }
+
+    /// The merge as a release without the reflog entry made it.
+    fn merge_without_reflog_entry(&self) {
+        land_by_hand(&self.repo, &self.branch, Landing::NoFf);
+    }
+
+    /// The worker commits documentation: nothing for the surface check to name.
+    fn worker_adds_documentation(&self, file: &str) {
+        git_ok(&self.repo, &["checkout", "-q", &self.branch]);
+        write_file(&self.repo, file, "note\n");
+        git_ok(&self.repo, &["add", "-A"]);
+        git_ok(&self.repo, &["commit", "-qm", "worker: documentation"]);
+        git_ok(&self.repo, &["checkout", "-q", "main"]);
+    }
+
+    fn done(&self) -> Output {
+        done(&self.repo, self.store.path(), &self.mol_id)
+    }
+
+    /// `cs done` refuses because of the script, and the base is at `base`.
+    fn assert_script_refused(&self, base: &str) -> String {
+        let out = self.done();
+        let text = combined(&out);
+        assert!(
+            !out.status.success(),
+            "the older merge was closed without its review:\n{text}"
+        );
+        assert!(
+            text.contains("trusted shell surface") && text.contains("scripts/deploy.sh"),
+            "the refusal must name the script the older merge changed:\n{text}"
+        );
+        assert_eq!(self.rev("main"), base, "{text}");
+        assert!(
+            molecule_state(&self.repo, &self.mol_id)["merged_at"].is_null(),
+            "{text}"
+        );
+        assert!(branch_exists(&self.repo, &self.branch), "{text}");
+        text
+    }
+}
+
+/// What tells the operator, and the next run, that undoing the merge of this
+/// run settled nothing about the older one.
+const OLDER_MERGE_REMAINS: &str = "an earlier merge of this molecule is still on the base";
+
+/// The rerun after a killed gate reviews the shell surface the merge changed,
+/// and undoes the merge when nobody trusted it.
+#[test]
+fn a_rerun_checks_the_shell_surface_of_the_merge_it_finds() {
+    let g = OwedMerge::staged();
+    let base = g.rev("main");
+    g.open_dispatch(0);
+    g.merge_with_reflog_entry();
+    g.assert_script_refused(&base);
+}
+
+/// The worker committed after the unverified merge. The rerun merges that
+/// commit, looks at both merges, undoes its own and says the older one stays.
+#[test]
+fn new_commits_do_not_hide_an_unverified_merge_the_reflog_names() {
+    let g = OwedMerge::staged();
+    g.open_dispatch(0);
+    g.merge_with_reflog_entry();
+    let older = g.rev("main");
+    g.worker_adds_documentation("docs/n.md");
+
+    let text = g.assert_script_refused(&older);
+    assert!(text.contains(OLDER_MERGE_REMAINS), "{text}");
+}
+
+/// Same, when only the journal knows of the older merge. The branch was created
+/// before that run, so the range starts there: the surface files that were
+/// already on the base are not in question. The debt outlives the refusal, and
+/// a passed check settles it.
+#[test]
+fn new_commits_do_not_hide_an_unverified_merge_only_the_journal_knows() {
+    let g = OwedMerge::staged();
+    // Later than the creation of the branch by more than git's one second.
+    g.open_dispatch(60);
+    g.merge_without_reflog_entry();
+    let older = g.rev("main");
+    g.worker_adds_documentation("docs/n.md");
+
+    for run in 1..=2 {
+        let text = g.assert_script_refused(&older);
+        assert!(text.contains(OLDER_MERGE_REMAINS), "run {run}: {text}");
+        assert!(
+            text.contains("shell surface (scripts/deploy.sh)"),
+            "run {run}: the range must start where the branch did: {text}"
+        );
+    }
+
+    grant_trust(&g.repo, g.store.path());
+    let out = g.done();
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(!molecule_state(&g.repo, &g.mol_id)["merged_at"].is_null());
+}
+
+/// Same, with a branch created again after that merge: where it starts says
+/// nothing about the older merge, so every file is in question.
+#[test]
+fn a_branch_created_again_does_not_hide_an_unverified_merge() {
+    let g = OwedMerge::staged();
+    g.open_dispatch(-60);
+    g.merge_without_reflog_entry();
+    let older = g.rev("main");
+    git_ok(&g.repo, &["branch", "-qD", &g.branch]);
+    git_ok(&g.repo, &["branch", &g.branch, "main"]);
+    g.worker_adds_documentation("docs/n.md");
+
+    g.assert_script_refused(&older);
+}
+
+/// Two unverified merges: the reflog names the newer one only. The rerun has
+/// nothing to merge and must still look at both.
+#[test]
+fn a_newer_unverified_merge_does_not_hide_one_only_the_journal_knows() {
+    let g = OwedMerge::staged();
+    g.open_dispatch(0);
+    g.merge_without_reflog_entry();
+    let older = g.rev("main");
+    g.worker_adds_documentation("docs/n.md");
+    g.open_dispatch(0);
+    g.merge_with_reflog_entry();
+
+    let text = g.assert_script_refused(&older);
+    assert!(text.contains(OLDER_MERGE_REMAINS), "{text}");
+}
+
+/// A run that died before it merged left no merge behind. The next one looks at
+/// its own merge only, and a refusal says nothing about an older merge.
+#[test]
+fn a_run_that_died_before_its_merge_does_not_widen_the_next_one() {
+    let g = OwedMerge::staged();
+    g.open_dispatch(60);
+    let base = g.rev("main");
+
+    let text = g.assert_script_refused(&base);
+    assert!(!text.contains(OLDER_MERGE_REMAINS), "{text}");
+}
