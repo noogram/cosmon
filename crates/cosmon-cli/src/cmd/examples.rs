@@ -984,7 +984,11 @@ appends are tolerated; pass the text with -m \"$(...)\", not -F, so a sign-off
 hook sees what it sees for `cs done`); each member is Completed and its branch
 is still at its pinned head; each local blocker is merged or earlier in the
 train; `[harvest_authority] required` is false; a shell-surface change is covered
-by a trust grant; and the checkout permits the fast-forward.
+by a trust grant; and the checkout permits the fast-forward. Each member's own
+commits also pass the guards `cs done` runs before its merge: security review
+verdict, publish identity, operator authorship, `scope_allow`, protected paths.
+`[hooks] pre_done` is not checked: it runs when each member is closed, after the
+base has moved, and a refusal there leaves the train landed.
 
 `--check` leaves refs, the index, the working tree and Cosmon state in place.
 Landing checks again under the trunk lock. The base then moves by

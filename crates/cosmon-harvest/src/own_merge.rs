@@ -23,7 +23,9 @@
 //! owed: running it once too often costs time, skipping it costs the base.
 //!
 //! Only a passed gate settles a merge. One that was refused and undone is off
-//! the base; if it is there again, somebody brought it back unverified.
+//! the base; if it is there again, somebody brought it back unverified. The
+//! confidentiality scan is the last part of the gate: a merge it refuses stays
+//! on the base and stays owed, so the next run scans the same files.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
@@ -50,6 +52,10 @@ pub(crate) const MERGE_LEFT_HALF_DONE: &str = "the half-done merge could not be 
 
 /// In a merge error: git stopped half-way and the merge was aborted.
 pub(crate) const MERGE_TAKEN_BACK: &str = "the merge was taken back";
+
+/// In a refusal by the confidentiality scan: the merge of `cs done` stays on
+/// the base, and a later run must take it up again.
+pub(crate) const NOT_CLEARED: &str = "the merge stays on the base until the string is removed";
 
 /// What git prints when it leaves `MERGE_HEAD` behind without a conflict. Runs
 /// older than [`MERGE_LEFT_HALF_DONE`] recorded this and aborted nothing.
@@ -335,9 +341,14 @@ impl Verdict {
             MergeResult::Error(detail) | MergeResult::Other(detail) => detail,
         };
         let says = |marker: &str| detail.contains(marker);
-        if [ROLLBACK_FAILED, EARLIER_MERGE_REMAINS, MERGE_LEFT_HALF_DONE]
-            .into_iter()
-            .any(says)
+        if [
+            ROLLBACK_FAILED,
+            EARLIER_MERGE_REMAINS,
+            MERGE_LEFT_HALF_DONE,
+            NOT_CLEARED,
+        ]
+        .into_iter()
+        .any(says)
         {
             Self::Kept
         } else if says(BASE_RESTORED) {
@@ -419,6 +430,22 @@ mod tests {
         assert!(!owes(&[dispatched(1), completed(2, &undone)]));
         assert!(owes(&[dispatched(1), completed(2, &kept)]));
         assert!(owes(&[dispatched(1), completed(2, &partly)]));
+    }
+
+    /// A refusal by the confidentiality scan. Without the marker the branch was
+    /// landed by somebody else, and the next run must still find it so.
+    #[test]
+    fn a_merge_the_scan_did_not_clear_is_still_owed() {
+        let kept = format!("error:cause; {NOT_CLEARED}");
+        assert!(owes(&[dispatched(1), completed(2, &kept)]));
+        assert!(!owes(&[dispatched(1), completed(2, "error:cause")]));
+        let cleared = [
+            dispatched(1),
+            completed(2, &kept),
+            dispatched(3),
+            completed(4, "ok"),
+        ];
+        assert!(!owes(&cleared));
     }
 
     #[test]

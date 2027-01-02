@@ -3473,7 +3473,9 @@ pub enum PostMergeHookResult {
     /// The hook ran to completion. `exit_code` is its process exit status;
     /// `deploy_verified` records whether the freshly-installed binary's build
     /// *tree* matched the just-merged HEAD's tree (`false` on divergence — the
-    /// deploy gap — or when verification could not run).
+    /// deploy gap — or when verification could not run). It is absent in a
+    /// repository `cs` is not built from, where the question has no meaning;
+    /// lines written before 2027-01-02 say `false` there.
     ///
     /// Trees, not commit SHAs: a SHA is a graph coordinate that any history
     /// rewrite moves, so comparing SHAs marks a byte-identical binary as
@@ -3481,8 +3483,10 @@ pub enum PostMergeHookResult {
     Ran {
         /// The hook process's exit code.
         exit_code: i32,
-        /// Whether the post-deploy binary-tree check confirmed a fresh image.
-        deploy_verified: bool,
+        /// Whether the post-deploy binary-tree check confirmed a fresh image,
+        /// or `None` when there was nothing to check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deploy_verified: Option<bool>,
     },
     /// The hook was **not run**. `reason` names why (e.g. `"untrusted repo"`).
     /// This is the visible `post_merge SKIPPED` witness: a deploy that never
@@ -4315,7 +4319,7 @@ mod tests {
                 hook: "just install".to_owned(),
                 result: PostMergeHookResult::Ran {
                     exit_code: 0,
-                    deploy_verified: true,
+                    deploy_verified: Some(true),
                 },
             },
             EventV2::WorkerSpawned {
@@ -5542,7 +5546,7 @@ mod tests {
         // three dispositions must serialise to stable snake_case strings.
         let ran = PostMergeHookResult::Ran {
             exit_code: 0,
-            deploy_verified: true,
+            deploy_verified: Some(true),
         };
         let json = serde_json::to_value(&ran).unwrap();
         assert_eq!(json["disposition"], "ran");
@@ -5573,6 +5577,20 @@ mod tests {
         };
         let back: EventV2 = serde_json::from_str(&serde_json::to_string(&evt).unwrap()).unwrap();
         assert_eq!(back, evt);
+    }
+
+    /// Lines written before the verdict became optional carry it in every
+    /// repository, and must load as they are.
+    #[test]
+    fn a_hook_that_ran_reads_with_and_without_a_deploy_verdict() {
+        for line in [
+            serde_json::json!({ "disposition": "ran", "exit_code": 0 }),
+            serde_json::json!({ "disposition": "ran", "exit_code": 0, "deploy_verified": true }),
+            serde_json::json!({ "disposition": "ran", "exit_code": 3, "deploy_verified": false }),
+        ] {
+            let read: PostMergeHookResult = serde_json::from_value(line.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), line);
+        }
     }
 
     #[test]

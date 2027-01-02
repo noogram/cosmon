@@ -173,6 +173,13 @@ then refuses every time. If nothing is wrong with those files, declare a command
 that checks the whole tree as `[gates].integrity_command`, run `cs trust`, and
 rerun `cs done <id>`.
 
+With a `[confidential_blocklist]`, `cs done` then scans the published files the
+landing brought. If one holds a listed term, `cs done` names it and exits with
+code **1**. The merge stays on the local base, so do not push it; the molecule is
+not marked as merged and the `post_merge` hook does not run. Remove the term on
+the branch or on the base and rerun `cs done <id>`: the gate and the scan run
+again over the same files, then the hook.
+
 If git merges the files but cannot write the commit, because a hook or a
 signature refused, `cs done` aborts that merge. Git refuses to abort when a file
 the merge wrote was changed since, for example by the hook. `cs done` then says

@@ -1444,6 +1444,63 @@ fn landed_range_start(repo_root: &Path, branch: &str, base: &str) -> String {
         .map_or_else(|| empty_tree(repo_root), |oid| oid.trim().to_owned())
 }
 
+/// The files a landing brought, which the confidentiality scan answers for, or
+/// `None` when nobody can say.
+///
+/// For a merge by `cs done` the range is the one its gate covers. A branch that
+/// needs no gate was landed by one commit of the base, and the range is what
+/// that commit brought: not what the base gained before it or since.
+fn landed_files(
+    repo_root: &Path,
+    branch: &str,
+    base: &str,
+    landing: &Landing,
+    gate_base: Option<&str>,
+) -> Option<Vec<String>> {
+    let (start, end) = if landing.needs_gate() {
+        (gate_base?.to_owned(), "HEAD".to_owned())
+    } else {
+        let landed = outside_landing(repo_root, branch, base).landing?;
+        (landed_range_start(repo_root, branch, base), landed)
+    };
+    // An unknown range starts at the empty tree.
+    if start == empty_tree(repo_root) {
+        return None;
+    }
+    let files = git_paths::changed(git_on_index(repo_root, None), [&start, &end]).ok()?;
+    Some(files.iter().map(|path| git_paths::shown(path)).collect())
+}
+
+/// The refusal of a landing that brought a confidential string: what was
+/// `found`, what stays on the base, and how to finish.
+///
+/// `gate_owed` says that the next run takes the merge up again with its gate,
+/// `scope_known` that only the files of the landing were scanned.
+fn confidential_refusal(
+    found: &anyhow::Error,
+    mol_id: &MoleculeId,
+    base: &str,
+    gate_owed: bool,
+    scope_known: bool,
+) -> anyhow::Error {
+    let scanned = if scope_known {
+        ""
+    } else {
+        "The files this landing brought could not be established, so every published file was \
+         scanned: a file above may be somebody else's.\n"
+    };
+    let next = if gate_owed {
+        "the gate and the scan run again, then the `post_merge` hook"
+    } else {
+        "the scan runs again"
+    };
+    anyhow::anyhow!(
+        "{found}\n{scanned}The branch is on {base} and was left there: do not push it. {mol_id} \
+         is not closed. Remove the string on the branch or on {base}, commit, and rerun \
+         `cs done {mol_id}`: {next}."
+    )
+}
+
 /// The commit `cs done` merges: the `admitted` head every check ran on, plus
 /// the commits `cs done` has added itself since (artifact relocation, ADR
 /// renumbering), which `own` lists.
@@ -1691,7 +1748,7 @@ fn current_branch_name(repo_root: &Path) -> Option<String> {
 /// Substring matching (not regex) is intentional: the patterns are short,
 /// literal repository identifiers, and the matching rule must be obvious
 /// to a tired agent reading the error message at 3am.
-fn check_git_remote_blocklist(
+pub(crate) fn check_git_remote_blocklist(
     repo_root: &Path,
     blocklist: &GitRemoteBlocklistConfig,
 ) -> anyhow::Result<()> {
@@ -2229,20 +2286,20 @@ fn check_protected_paths(
 /// to a hard `cs done` abort. Unlike the anti-leak gates, an out-of-scope
 /// change is a quality/integrity signal, not a confidentiality breach, so the
 /// honest default warns rather than aborting a legitimate adjacent-file
-/// refactor.
+/// refactor. The warning is returned, for the caller to say whose it is.
 fn check_scope_guard(
     repo_root: &Path,
     branch: &str,
     base: &str,
     perimeter: &[String],
     strict: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     if perimeter.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let changed = git_diff_names(repo_root, &format!("{base}...{branch}"));
     if changed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     // Compile the declared perimeter into a matcher. A malformed glob is
@@ -2264,7 +2321,7 @@ fn check_scope_guard(
     let partition =
         cosmon_core::scope_guard::partition_changed_paths(&changed, |p| set.is_match(p));
     if partition.is_clean() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut msg = format!(
@@ -2294,7 +2351,128 @@ fn check_scope_guard(
          `strict = true` in `.cosmon/config.toml` to make an out-of-scope merge a hard\n\
          abort.\n",
     );
-    eprintln!("⚠ {msg}");
+    Ok(Some(msg))
+}
+
+/// The commits the guards before a merge read, named by their two ends.
+///
+/// Why not a branch and its base: `cs land-train` moves the base before any
+/// member is closed, and `<base>..<branch>` is empty from then on, so every
+/// guard would pass on nothing. `cs done` names the two branches. A train
+/// names, for each member, the train just before its merge and its pinned
+/// head, which are the same two commits a serial `cs done` would compare.
+pub(crate) struct GuardedRange<'a> {
+    /// What the commits are about to be merged into.
+    pub(crate) from: &'a str,
+    /// The last of the commits.
+    pub(crate) to: &'a str,
+    /// Whether `to` names a commit: a molecule may have no branch.
+    pub(crate) exists: bool,
+    /// Whether the caller merges the commits. `cs done --no-merge` does not,
+    /// and only the publish-identity and the scope guard then apply.
+    pub(crate) merging: bool,
+}
+
+/// Run the guards that read the commits of `mol` before they are merged, in
+/// order. Advice goes to `warn` as it comes; the first refusal is returned.
+///
+/// One function for both callers, so that a guard added here holds in a train
+/// as well.
+///
+/// # Errors
+///
+/// The refusal of the first guard the commits do not pass.
+pub(crate) fn check_branch_guards(
+    repo_root: &Path,
+    mol: &MoleculeData,
+    cfg: &ProjectConfig,
+    range: &GuardedRange<'_>,
+    protected_paths: &[String],
+    warn: &mut dyn FnMut(&str),
+) -> anyhow::Result<()> {
+    let (base, branch) = (range.from, range.to);
+    // 1b'. Range non-emptiness precondition (delib-20260717-194b, F5 / adversary
+    //      A6). Every range-scoped gate below scans `<base>..<branch>`. If base
+    //      MISresolves, that range is empty and every gate passes *vacuously* —
+    //      scanning nothing, disabling them all at once. Fail CLOSED: when the
+    //      branch is NOT already reachable from base (so it genuinely carries
+    //      unlanded work) yet `rev-list --count <base>..<branch>` is zero, the
+    //      base resolved to something unrelated. Refuse rather than let the
+    //      publish-identity gate and the author-slot assertion sleep through an
+    //      empty scan. A probe that could not run (`None`) is NOT treated as a
+    //      zero — only a genuine, git-reported zero-but-unmerged branch aborts.
+    if range.merging && range.exists && !is_branch_merged(repo_root, branch, base) {
+        if let Some(0) = rev_list_count(repo_root, base, branch) {
+            return Err(anyhow::anyhow!(
+                "cs done aborts: branch {branch} is not reachable from base \
+                 `{base}`, yet `git rev-list --count {base}..{branch}` \
+                 is 0 — the base branch misresolved and every range-scoped publish gate \
+                 would pass scanning an empty range (delib-20260717-194b, F5 / adversary \
+                 A6). Refusing to integrate on a vacuous range. Verify the base branch \
+                 (COSMON_BASE_BRANCH / origin/HEAD) and rerun `cs done` from the main \
+                 checkout."
+            ));
+        }
+    }
+
+    check_publish_identity_blocklist(repo_root, branch, base, &cfg.publish_identity)?;
+
+    // 1c''. Author-slot assertion (delib-20260717-194b, F4 — the load-bearing
+    //       backstop). The publish-identity blocklist above ships EMPTY in every
+    //       internal galaxy, so it catches nothing there. This assertion is
+    //       independent of that codebook (T3): it keys on the operator's own git
+    //       identity, resolved from the repo config, and demands that every
+    //       commit the merge would publish is operator-authored AND
+    //       operator-committed. The maker (Noogram) and the real adapter belong
+    //       ONLY on `Co-Authored-By:` trailers — never in the author slot. This
+    //       is the catch for the codex-author leak (P2): even when birth-time
+    //       identity pinning (F2/F3) silently no-ops (tmux boundary, config
+    //       precedence, a late amend), this post-facto scan closes the hole.
+    //
+    //       Gated on a configured `[attribution]` block: a galaxy that adopts
+    //       native attribution promises operator-authored feature commits, so
+    //       the invariant fires for it without asking it to fill a blocklist. A
+    //       zero-config galaxy stays byte-identical (F9). A configured galaxy
+    //       fails closed when operator identity cannot be resolved: silently
+    //       skipping would disable the assertion where it is needed most.
+    if range.merging && !cfg.attribution.is_empty() {
+        let operator = require_operator_identity(repo_root)?;
+        assert_operator_authored_commits(repo_root, base, branch, &operator)?;
+    }
+
+    // 1c'. Scope-guard (P3 of task-20260712-3819). When the molecule declared
+    //      a change-perimeter via `--var scope_allow=<globs>`, surface any
+    //      file the merge would introduce outside it. Advisory by default
+    //      (§8b), a hard abort under `[scope_guard] strict = true`. Inert when
+    //      the molecule declared no perimeter, so this is a zero-cost return
+    //      for every molecule that predates the knob.
+    let scope_perimeter = mol
+        .variables
+        .get(SCOPE_ALLOW_VAR)
+        .map(|raw| cosmon_core::scope_guard::parse_scope_perimeter(raw))
+        .unwrap_or_default();
+    let advice = check_scope_guard(
+        repo_root,
+        branch,
+        base,
+        &scope_perimeter,
+        cfg.scope_guard.strict,
+    )?;
+    if let Some(advice) = advice {
+        warn(&advice);
+    }
+
+    // 1c'''. Protected paths (issue #94). A molecule born with
+    //        `cs nucleate --protect <path>` declared reference inputs its
+    //        worker must not modify. Refuse, before the trunk lock and the
+    //        merge, a branch that changed any of them — unless the operator
+    //        overrides with `--allow-protected-change`. Unlike the scope guard
+    //        this is never advisory: a rewritten reference turns every later
+    //        validation against it into a tautology. The list is empty for
+    //        every molecule that declared nothing, which keeps this inert.
+    if range.merging && range.exists {
+        check_protected_paths(repo_root, branch, base, protected_paths)?;
+    }
     Ok(())
 }
 
@@ -2314,44 +2492,6 @@ implication, encoded, or composed disclosure. Those remain the responsibility of
 review. The gate reduces the realized failure class to zero; it does not reduce the\n\
 semantic failure class.\n";
 
-/// Refuse `cs done` when a publish-bound artifact's *content* carries a
-/// confidential substring (the operator's blocked term, its aliases, the
-/// operator domain, or email).
-///
-/// Sibling of [`check_git_remote_blocklist`]: that guard inspects the
-/// worktree's *remotes*, this one inspects the *content* of the narrow set
-/// of files matched by `cfg.publish_globs`. Closes the attribution
-/// vacuum (ADR-128) — the fleet stamping the operator's confidential
-/// term into external boilerplate (README,
-/// footer, index). A negative per-molecule guard ("don't say X") fails by
-/// construction; the deterministic merge gate is the structural floor.
-/// V0 file-content floor that [`check_publish_identity_blocklist`] (V1)
-/// widens to the git-identity channel.
-///
-/// Scans **only** files matched by `publish_globs` (NARROW by design — a
-/// `grep -r` would false-positive on internal docs that legitimately name
-/// the entity), and — when `scope` is supplied — further narrows to the
-/// files THIS molecule's branch actually introduces. On any hit: returns
-/// `Err` listing every (file, substring) violation, points at the config
-/// block, and ends with the mandatory residual-risk statement. Hard abort,
-/// identical across all three regimes — Autonomous mode has no operator to
-/// scrub after the fact, so an advisory gate would abandon exactly the
-/// regime that needs it.
-///
-/// `scope` is the harvested molecule's changed-path set
-/// (`git diff --name-only <base>...<branch>`). Passing `Some(diff)` closes
-/// the cross-mission false-positive (task-20260720-b474): a confidential
-/// string another mission already landed on `main` — its own README, its
-/// snapshots — is outside this molecule's diff and must never block an
-/// unrelated harvest. Before diff-scoping the gate scanned the WHOLE merged
-/// tree, so any mission could plant a mine that blocked every other
-/// mission's `cs done`. `None` (or an empty scope) keeps the pre-scoping
-/// whole-tree behavior, the fail-safe fallback for a diff-probe slip — a
-/// probe failure can never SILENTLY skip a real diff (worst case is the old
-/// false-positive, never a new false-negative).
-///
-/// Probed against `repo_root` (the merged checkout) because that is where
-/// the about-to-be-published content lives after the merge step.
 /// Resolve the operator's machine-wide cosmon config path,
 /// `~/.config/cosmon/config.toml` — the SINGLE private home for the
 /// operator's confidential blocklist.
@@ -2431,6 +2571,39 @@ fn effective_confidential_blocklist_from(
     per_galaxy.merged_with(&global)
 }
 
+/// Refuse `cs done` when a publish-bound artifact's *content* carries a
+/// confidential substring (the operator's blocked term, its aliases, the
+/// operator domain, or email).
+///
+/// Sibling of [`check_git_remote_blocklist`]: that guard inspects the
+/// worktree's *remotes*, this one inspects the *content* of the narrow set
+/// of files matched by `cfg.publish_globs`. Closes the attribution
+/// vacuum (ADR-128) — the fleet stamping the operator's confidential
+/// term into external boilerplate (README,
+/// footer, index). A negative per-molecule guard ("don't say X") fails by
+/// construction; the deterministic merge gate is the structural floor.
+/// V0 file-content floor that [`check_publish_identity_blocklist`] (V1)
+/// widens to the git-identity channel.
+///
+/// Scans **only** files matched by `publish_globs` (NARROW by design — a
+/// `grep -r` would false-positive on internal docs that legitimately name
+/// the entity), and — when `scope` is supplied — further narrows to the
+/// files THIS molecule's branch actually introduces. On any hit: returns
+/// `Err` listing every (file, substring) violation, points at the config
+/// block, and ends with the mandatory residual-risk statement. Hard abort,
+/// identical across all three regimes — Autonomous mode has no operator to
+/// scrub after the fact, so an advisory gate would abandon exactly the
+/// regime that needs it.
+///
+/// `scope` holds the files the landing brought ([`landed_files`]). A string
+/// another mission already landed on the base is outside it and never blocks an
+/// unrelated harvest (task-20260720-b474). An empty scope is a landing without
+/// files: nothing is scanned. `None` means that nobody knows what it brought,
+/// and every published file is then scanned: the worst case is a refusal for
+/// somebody else's file, never a leak nobody looked at.
+///
+/// Probed against `repo_root` (the merged checkout) because that is where
+/// the about-to-be-published content lives after the merge step.
 fn check_confidential_blocklist(
     repo_root: &Path,
     cfg: &ConfidentialBlocklistConfig,
@@ -2480,33 +2653,23 @@ fn check_confidential_blocklist(
 ///
 /// The testable intersection half of the cross-mission false-positive fix
 /// (task-20260720-b474). `files` are the paths matched by `publish_globs`
-/// across the merged tree; `scope` is the set of paths this molecule's
-/// branch introduced (`git diff --name-only <base>...<branch>`).
-///
-/// - `Some(non-empty)` → keep only files that are BOTH publish-glob matches
-///   AND in the molecule's diff. A README or snapshot another mission
-///   already landed on `main` is outside this diff and is dropped, so a
-///   confidential string it carries can no longer block this harvest.
-/// - `None` or `Some(empty)` → return `files` unchanged. This is the
-///   fail-safe fallback: a diff-probe slip (missing branch, non-git dir)
-///   yields an empty set, and we must never let a probe failure SILENTLY
-///   skip a real diff. Worst case is the pre-scoping whole-tree scan (an
-///   over-broad false-positive a human can still clear), never a new
-///   false-negative that leaks.
+/// across the merged tree; `scope` holds the files the landing brought. `None`
+/// keeps every file: not knowing what a landing brought is not the same as
+/// knowing that it brought nothing.
 ///
 /// Path forms match: both `collect_publish_files` (via `strip_prefix` of
 /// `repo_root`) and `git diff --name-only` emit repo-root-relative,
 /// forward-slash paths on the platforms cosmon runs.
 fn restrict_publish_files_to_scope(files: Vec<String>, scope: Option<&[String]>) -> Vec<String> {
     match scope {
-        Some(paths) if !paths.is_empty() => {
+        Some(paths) => {
             let allow: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
             files
                 .into_iter()
                 .filter(|f| allow.contains(f.as_str()))
                 .collect()
         }
-        _ => files,
+        None => files,
     }
 }
 
@@ -3104,98 +3267,24 @@ fn run_with_remote_before_lock(
         }
     }
 
-    // 1b'. Range non-emptiness precondition (delib-20260717-194b, F5 / adversary
-    //      A6). Every range-scoped gate below scans `<base>..<branch>`. If base
-    //      MISresolves, that range is empty and every gate passes *vacuously* —
-    //      scanning nothing, disabling them all at once. Fail CLOSED: when the
-    //      branch is NOT already reachable from base (so it genuinely carries
-    //      unlanded work) yet `rev-list --count <base>..<branch>` is zero, the
-    //      base resolved to something unrelated. Refuse rather than let the
-    //      publish-identity gate and the author-slot assertion sleep through an
-    //      empty scan. A probe that could not run (`None`) is NOT treated as a
-    //      zero — only a genuine, git-reported zero-but-unmerged branch aborts.
-    if !args.no_merge
-        && branch_exists(&repo_root, &branch_name)
-        && !is_branch_merged(&repo_root, &branch_name, &base_branch)
-    {
-        if let Some(0) = rev_list_count(&repo_root, &base_branch, &branch_name) {
-            return Err(anyhow::anyhow!(
-                "cs done aborts: branch {branch_name} is not reachable from base \
-                 `{base_branch}`, yet `git rev-list --count {base_branch}..{branch_name}` \
-                 is 0 — the base branch misresolved and every range-scoped publish gate \
-                 would pass scanning an empty range (delib-20260717-194b, F5 / adversary \
-                 A6). Refusing to integrate on a vacuous range. Verify the base branch \
-                 (COSMON_BASE_BRANCH / origin/HEAD) and rerun `cs done` from the main \
-                 checkout."
-            ));
-        }
-    }
-
-    check_publish_identity_blocklist(
-        &repo_root,
-        &branch_name,
-        &base_branch,
-        &project_cfg.publish_identity,
-    )?;
-
-    // 1c''. Author-slot assertion (delib-20260717-194b, F4 — the load-bearing
-    //       backstop). The publish-identity blocklist above ships EMPTY in every
-    //       internal galaxy, so it catches nothing there. This assertion is
-    //       independent of that codebook (T3): it keys on the operator's own git
-    //       identity, resolved from the repo config, and demands that every
-    //       commit the merge would publish is operator-authored AND
-    //       operator-committed. The maker (Noogram) and the real adapter belong
-    //       ONLY on `Co-Authored-By:` trailers — never in the author slot. This
-    //       is the catch for the codex-author leak (P2): even when birth-time
-    //       identity pinning (F2/F3) silently no-ops (tmux boundary, config
-    //       precedence, a late amend), this post-facto scan closes the hole.
-    //
-    //       Gated on a configured `[attribution]` block: a galaxy that adopts
-    //       native attribution promises operator-authored feature commits, so
-    //       the invariant fires for it without asking it to fill a blocklist. A
-    //       zero-config galaxy stays byte-identical (F9). A configured galaxy
-    //       fails closed when operator identity cannot be resolved: silently
-    //       skipping would disable the assertion where it is needed most.
-    if !args.no_merge && !project_cfg.attribution.is_empty() {
-        let operator = require_operator_identity(&repo_root)?;
-        assert_operator_authored_commits(&repo_root, &base_branch, &branch_name, &operator)?;
-    }
-
-    // 1c'. Scope-guard (P3 of task-20260712-3819). When the molecule declared
-    //      a change-perimeter via `--var scope_allow=<globs>`, surface any
-    //      file the merge would introduce outside it. Advisory by default
-    //      (§8b), a hard abort under `[scope_guard] strict = true`. Inert when
-    //      the molecule declared no perimeter, so this is a zero-cost return
-    //      for every molecule that predates the knob.
-    let scope_perimeter = mol
-        .variables
-        .get(SCOPE_ALLOW_VAR)
-        .map(|raw| cosmon_core::scope_guard::parse_scope_perimeter(raw))
-        .unwrap_or_default();
-    check_scope_guard(
-        &repo_root,
-        &branch_name,
-        &base_branch,
-        &scope_perimeter,
-        project_cfg.scope_guard.strict,
-    )?;
-
-    // 1c'''. Protected paths (issue #94). A molecule born with
-    //        `cs nucleate --protect <path>` declared reference inputs its
-    //        worker must not modify. Refuse, before the trunk lock and the
-    //        merge, a branch that changed any of them — unless the operator
-    //        overrides with `--allow-protected-change`. Unlike the scope guard
-    //        this is never advisory: a rewritten reference turns every later
-    //        validation against it into a tautology. The list is empty for
-    //        every molecule that declared nothing, which keeps this inert.
     let protected_paths: &[String] = if args.allow_protected_change {
         &[]
     } else {
         &mol.protected_paths
     };
-    if !args.no_merge && branch_exists(&repo_root, &branch_name) {
-        check_protected_paths(&repo_root, &branch_name, &base_branch, protected_paths)?;
-    }
+    check_branch_guards(
+        &repo_root,
+        &mol,
+        &project_cfg,
+        &GuardedRange {
+            from: &base_branch,
+            to: &branch_name,
+            exists: branch_exists(&repo_root, &branch_name),
+            merging: !args.no_merge,
+        },
+        protected_paths,
+        &mut |advice: &str| eprintln!("⚠ {advice}"),
+    )?;
 
     // 1d. Pre-done gate — the blocking `[hooks] pre_done` hook
     //     (showroom delib-20260701-bfdf, torvalds D1).
@@ -3256,7 +3345,17 @@ fn run_with_remote_before_lock(
                         Some(short_detail(&format!("pre_done gate `{hook_cmd}` refused"))),
                         ContradictsStamp::No,
                     );
-                    report_pre_done_failure(ctx, &mol_id, hook_cmd, &e.to_string());
+                    // A train lands before its members are closed, so the
+                    // branch can be on the base already.
+                    let landed = is_branch_merged(&repo_root, &branch_name, &base_branch)
+                        && !branch_never_had_commits(&repo_root, &branch_name, &base_branch);
+                    report_pre_done_failure(
+                        ctx,
+                        &mol_id,
+                        hook_cmd,
+                        &e.to_string(),
+                        landed.then_some(base_branch.as_str()),
+                    );
                 })?;
             }
         }
@@ -4273,6 +4372,63 @@ fn run_with_remote_before_lock(
                 ));
             }
         }
+        // Confidential-content publish gate (delib-20260617-62ff / ADR-128, D7).
+        //
+        // The merge has landed locally, but nothing has been *published* yet —
+        // the `post_merge` push/deploy hook below is the first external
+        // surface. Scan the narrow `publish_globs` set for the operator's
+        // confidential substrings and HARD ABORT if any appear. Identical
+        // blocking across all three regimes (Inert / Propelled / Autonomous):
+        // Autonomous (`cs run`) has no operator to scrub after the fact, so the
+        // gate is never advisory. A human clears a confidentiality hit, as with
+        // the remote blocklist.
+        //
+        // The per-galaxy blocklist is union-merged with the operator's
+        // machine-wide `~/.config/cosmon/config.toml` one (task-20260622-7207),
+        // so the term is supplied ONCE privately yet guards every galaxy.
+        //
+        // It runs before the completion event below, and so before the
+        // `merged_at` stamp: a refused landing must not read as finished. A
+        // merge by `cs done` then stays without a verdict, and the next run
+        // takes it up again with the same range and the hook still to run. A
+        // branch somebody else landed keeps being theirs.
+        let blocklist = effective_confidential_blocklist(&project_cfg.confidential_blocklist);
+        if !blocklist.is_empty() {
+            let scope = landed_files(
+                &repo_root,
+                &branch_name,
+                &base_branch,
+                &landing,
+                gate_base.as_deref(),
+            );
+            if let Err(found) =
+                check_confidential_blocklist(&repo_root, &blocklist, scope.as_deref())
+            {
+                let gate_owed = landing.needs_gate();
+                // Neither the string nor the file: the journal can be published.
+                let mut verdict = "a published file holds a confidential string".to_owned();
+                if gate_owed {
+                    let _ = write!(verdict, "; {}", own_merge::NOT_CLEARED);
+                }
+                let _ = cosmon_state::event_log::emit_one(
+                    &events_path,
+                    cosmon_core::event_v2::EventV2::MergeCompleted {
+                        molecule: mol_id.clone(),
+                        branch: branch_name.clone(),
+                        result: cosmon_core::event_v2::MergeResult::Error(verdict),
+                        federation_provenance: None,
+                    },
+                    merge_dispatch_seq,
+                );
+                return Err(confidential_refusal(
+                    &found,
+                    &mol_id,
+                    &base_branch,
+                    gate_owed,
+                    scope.is_some(),
+                ));
+            }
+        }
         // The one and only durable merge-result event for a successful merge.
         // Emitted post-gate so it can never assert an `Ok` the gate has not
         // earned; `merge_escalation_retries` was set by the winning merge arm.
@@ -4364,51 +4520,13 @@ fn run_with_remote_before_lock(
     //     Resolve the project config once, unconditionally — the archive
     //     write below needs `archive.enabled` for BOTH the merged path and
     //     the `no_branch` teardown path (a no_branch molecule has nothing to
-    //     merge yet still archives). The publish gate and post-merge hook
-    //     remain gated on `merge_succeeded`: nothing was published when no
-    //     branch landed, so there is nothing to scan or deploy.
+    //     merge yet still archives). The post-merge hook remains gated on
+    //     `merge_succeeded`: no branch landed, so there is nothing to deploy.
     let config_path = resolve_config_from_context(ctx);
     let project_config = cosmon_filestore::load_project_config(&config_path)
         .unwrap_or_else(|_| ProjectConfig::default());
     if merge_succeeded && !resuming_integrated {
         let cfg = &project_config;
-
-        // 2a'. Confidential-content publish gate (delib-20260617-62ff / ADR-128, D7).
-        //
-        //      The merge has landed locally, but nothing has been *published*
-        //      yet — the post-merge push/deploy hook below is the first
-        //      external surface. Scan the narrow `publish_globs` set of the
-        //      merged tree for the operator's confidential substrings and
-        //      HARD ABORT before the hook fires if any appear. Identical
-        //      blocking across all three regimes (Inert / Propelled /
-        //      Autonomous) — Autonomous (`cs run`) has no operator to scrub
-        //      after the fact, so the gate is never advisory. A human clears
-        //      a confidentiality hit, as with the remote blocklist.
-        //
-        //      Probed against `repo_root` (the merged checkout) because that
-        //      is where the about-to-be-published content now lives.
-        //
-        //      The per-galaxy blocklist is union-merged with the operator's
-        //      machine-wide `~/.config/cosmon/config.toml` blocklist
-        //      (task-20260622-7207) so the confidential term — a
-        //      federation-wide secret — is supplied ONCE privately yet guards
-        //      every galaxy, not just the one that hand-typed the section.
-        //      Scope the scan to the files THIS molecule's branch introduces —
-        //      NOT the whole merged tree (task-20260720-b474). Before this, the
-        //      gate walked every publish-glob match in `repo_root`, so a
-        //      confidential string another mission had already landed on `main`
-        //      (its own README, its snapshots) blocked the harvest of every
-        //      unrelated molecule — one mission's mine detonated under all the
-        //      others. The diff over `<base>...<branch>` is the exact set of
-        //      paths this merge introduced (the same merge-base three-dot range
-        //      the scope-guard uses); the branch ref still exists here (branch
-        //      deletion is a later step). An empty probe result falls back to
-        //      the whole-tree scan inside `check_confidential_blocklist`, so a
-        //      probe slip never silently skips a real diff.
-        let publish_scope = git_diff_names(&repo_root, &format!("{base_branch}...{branch_name}"));
-        let publish_scope = (!publish_scope.is_empty()).then_some(publish_scope);
-        let merged_blocklist = effective_confidential_blocklist(&cfg.confidential_blocklist);
-        check_confidential_blocklist(&repo_root, &merged_blocklist, publish_scope.as_deref())?;
 
         // All gates that can refuse integration have passed. Only now may a
         // prepared reservation become durable integration evidence. The
@@ -4566,15 +4684,13 @@ fn run_with_remote_before_lock(
                 // binary which commit it was built from and assert it matches
                 // the just-merged HEAD; warn loudly on divergence, never
                 // silently succeed. Sibling guard to the multiplicity check.
-                let deploy = verify_deploy(&repo_root);
-                let (note, warn_lines) = format_deploy_verification(&deploy);
-                if let Some(note) = note {
-                    actions.push(note);
-                }
-                if let Some(lines) = warn_lines {
-                    for line in lines {
-                        warnings.push(line);
-                    }
+                // Only the repository `cs` is built from has an answer: the
+                // hook of any other galaxy deploys something else.
+                let deploy = builds_cs(&repo_root).then(|| verify_deploy(&repo_root));
+                if let Some(deploy) = &deploy {
+                    let (note, warn_lines) = format_deploy_verification(deploy);
+                    actions.extend(note);
+                    warnings.extend(warn_lines.into_iter().flatten());
                 }
                 // Durable, harvest-path-independent witness (task-20260720-912f).
                 // When the hook actually ran, fold the deploy-verification verdict
@@ -4590,7 +4706,8 @@ fn run_with_remote_before_lock(
                         hook_cmd,
                         cosmon_core::event_v2::PostMergeHookResult::Ran {
                             exit_code,
-                            deploy_verified: matches!(deploy, DeployVerification::Match { .. }),
+                            deploy_verified: deploy
+                                .map(|deploy| matches!(deploy, DeployVerification::Match { .. })),
                         },
                         merge_dispatch_seq,
                         &mut warnings,
@@ -6629,9 +6746,16 @@ const STATE_DIR: &str = ".cosmon/state/";
 /// refuse one file of many, or the commit once all of them are staged, and the
 /// operator's index must not keep the part that was done.
 fn commit_state_dir_changes(repo_root: &Path, message: &str) -> anyhow::Result<bool> {
-    // Short-circuit when `.cosmon/state/` has no pending changes.
+    // Short-circuit when `.cosmon/state/` has no pending changes. New files
+    // count, also where `status.showUntrackedFiles` hides them.
     let status = git_on_index(repo_root, None)
-        .args(["status", "--porcelain", "--", STATE_DIR])
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            STATE_DIR,
+        ])
         .output()?;
     anyhow::ensure!(
         status.status.success(),
@@ -8879,7 +9003,10 @@ fn reverse_dependency_closure(metadata: &CargoMetadata, seed: &BTreeSet<String>)
 /// Security-tagged work may only cross `done` with an explicit durable review
 /// verdict. The tag trigger is monotone in `ops::tag`, so a worker cannot
 /// evade this gate by removing `needs-review`, `security`, or `security:*`.
-fn require_security_review_verdict(state_dir: &Path, mol: &MoleculeData) -> anyhow::Result<()> {
+pub(crate) fn require_security_review_verdict(
+    state_dir: &Path,
+    mol: &MoleculeData,
+) -> anyhow::Result<()> {
     let review_required = mol.tags.iter().any(|tag| {
         tag.as_str() == "needs-review"
             || tag.as_str() == "security"
@@ -9178,13 +9305,23 @@ fn run_pre_done_hook(repo_root: &Path, hook_cmd: &str, mol_id: &MoleculeId) -> a
 /// the operator is never misled into believing work shipped. In `--json`
 /// mode it emits the same `{ok:false, merged:false, teardown:false}` shape
 /// as the merge-failure path, with `outcome: "pre_done_refused"`.
-fn report_pre_done_failure(ctx: &Context, mol_id: &MoleculeId, hook_cmd: &str, reason: &str) {
+///
+/// `landed_on` names the base when the branch is already on it, as after
+/// `cs land-train`: the refusal then stops the closure, not the landing, and
+/// `merged` is true.
+fn report_pre_done_failure(
+    ctx: &Context,
+    mol_id: &MoleculeId,
+    hook_cmd: &str,
+    reason: &str,
+    landed_on: Option<&str>,
+) {
     if ctx.json {
         let out = serde_json::json!({
             "command": "done",
             "molecule": mol_id.as_str(),
             "ok": false,
-            "merged": false,
+            "merged": landed_on.is_some(),
             "teardown": false,
             "outcome": "pre_done_refused",
             "hook": hook_cmd,
@@ -9192,7 +9329,11 @@ fn report_pre_done_failure(ctx: &Context, mol_id: &MoleculeId, hook_cmd: &str, r
         });
         println!("{}", serde_json::to_string(&out).unwrap_or_default());
     } else {
-        println!("❌ {mol_id} PRE-DONE GATE REFUSED — not merged, nothing torn down");
+        let merged = landed_on.map_or_else(
+            || "not merged".to_owned(),
+            |base| format!("the branch is already on {base}"),
+        );
+        println!("❌ {mol_id} PRE-DONE GATE REFUSED — {merged}, nothing torn down");
         println!("  hook: {hook_cmd}");
         for line in reason.lines() {
             println!("  {line}");
@@ -9366,6 +9507,46 @@ fn classify_deploy_trees(deployed_tree: &str, head_tree: &str) -> DeployVerifica
             head_tree_short: short(head_tree),
         }
     }
+}
+
+/// The manifest of the crate that builds `cs`, in the repository it lives in.
+const CS_MANIFEST: &str = "crates/cosmon-cli/Cargo.toml";
+
+/// Whether the merged tree holds the source of `cs`, which is what gives
+/// [`verify_deploy`] a meaning.
+///
+/// The sign is the crate itself: a tracked [`CS_MANIFEST`] that declares a
+/// binary named `cs`. A fork, a renamed clone, a worktree and the scrubbed
+/// public projection all carry it, and nothing has to be configured. It is read
+/// from HEAD, so an uncommitted file does not count. It is wrong for a fork
+/// that moved the crate or renamed the binary (the check is then silently off)
+/// and for a repository that tracks a copy of the whole workspace at its root
+/// without deploying it (the check then warns as it did everywhere).
+fn builds_cs(repo_root: &Path) -> bool {
+    git_stdout(
+        repo_root,
+        &["cat-file", "blob", &format!("HEAD:{CS_MANIFEST}")],
+    )
+    .is_some_and(|manifest| declares_cs(&manifest))
+}
+
+/// Whether a Cargo manifest declares a binary named `cs`.
+fn declares_cs(manifest: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        bin: Vec<Binary>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Binary {
+        name: Option<String>,
+    }
+    toml::from_str::<Manifest>(manifest).is_ok_and(|manifest| {
+        manifest
+            .bin
+            .iter()
+            .any(|binary| binary.name.as_deref() == Some("cs"))
+    })
 }
 
 /// Ask the deployed `cs` binary what source it was built from and compare
@@ -13757,6 +13938,23 @@ mod tests {
         );
     }
 
+    /// The setting hides new files from the question "is there anything to
+    /// commit?", and the harvest then left them out without a word.
+    #[test]
+    fn new_state_files_are_committed_whatever_git_is_configured_to_show() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        git(repo, &["config", "status.showUntrackedFiles", "no"]);
+        let events = ".cosmon/state/fleets/default/molecules/mol-b/events.jsonl";
+        std::fs::create_dir_all(repo.join(events).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(events), "new-event\n").unwrap();
+
+        assert!(flush_state_dir_changes(repo).expect("flush must succeed"));
+        let committed = git(repo, &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&committed.stdout).trim(), events);
+    }
+
     #[test]
     fn test_merge_branch_succeeds_when_state_dir_is_dirty_pre_merge() {
         // End-to-end: cs done's own MergeDispatched write dirties
@@ -14668,6 +14866,27 @@ mod tests {
         let note = note.expect("inconclusive still records why it was skipped");
         assert!(note.contains("deploy unverified"));
         assert!(note.contains("no `cs` found on PATH"));
+    }
+
+    /// The sign is read from this workspace, so that moving the crate or
+    /// renaming its binary fails here instead of switching the check off.
+    #[test]
+    fn this_workspace_is_recognized_as_the_source_of_cs() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = std::fs::read_to_string(workspace.join(CS_MANIFEST)).unwrap();
+        assert!(declares_cs(&manifest));
+    }
+
+    #[test]
+    fn a_manifest_without_a_binary_named_cs_is_not_the_source_of_cs() {
+        for manifest in [
+            "",
+            "not a manifest",
+            "[package]\nname = \"cs\"\n",
+            "[package]\nname = \"cosmon-cli\"\n\n[[bin]]\nname = \"other\"\n",
+        ] {
+            assert!(!declares_cs(manifest), "{manifest}");
+        }
     }
 
     #[test]
@@ -17322,11 +17541,10 @@ forbidden_substrings = ["Tenant-Demo Research", "Tenant-Demo"]
     }
 
     #[test]
-    fn restrict_publish_files_to_scope_none_or_empty_is_whole_tree_fallback() {
-        // Fail-safe: a diff-probe slip (empty scope) or an explicit `None`
-        // returns the full glob-matched set unchanged — a probe failure must
-        // never SILENTLY skip a real diff (worst case = old false-positive,
-        // never a new false-negative).
+    fn an_unknown_scope_keeps_every_file_and_an_empty_one_keeps_none() {
+        // Not knowing what the landing brought must never skip a file. A
+        // landing known to bring none has nothing to answer for: reading it as
+        // unknown made every mission answer for the whole base.
         let matched = vec!["README.md".to_owned(), "site/index.html".to_owned()];
         assert_eq!(
             restrict_publish_files_to_scope(matched.clone(), None),
@@ -17334,9 +17552,9 @@ forbidden_substrings = ["Tenant-Demo Research", "Tenant-Demo"]
             "None → whole-tree fallback"
         );
         assert_eq!(
-            restrict_publish_files_to_scope(matched.clone(), Some(&[])),
-            matched,
-            "empty scope → whole-tree fallback"
+            restrict_publish_files_to_scope(matched, Some(&[])),
+            Vec::<String>::new(),
+            "empty scope → nothing to scan"
         );
     }
 

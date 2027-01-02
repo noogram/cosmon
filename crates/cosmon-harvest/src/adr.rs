@@ -185,8 +185,10 @@ pub fn renumbered_path(old_path: &str, new_number: u32) -> Option<String> {
 /// *added* relative to that base. A branch-added ADR is renumbered when its
 /// number is already owned by the base, or when an earlier branch-added ADR
 /// already claimed it in this batch; the first un-owned claimant keeps its
-/// number. New numbers are assigned strictly above the running maximum, so
-/// the output is collision-free and monotonic regardless of input order.
+/// number. Every number that stays is known before the first new one is given:
+/// a file that collides must not take the number of another that does not. New
+/// numbers are assigned strictly above the running maximum, so the output is
+/// collision-free and monotonic regardless of input order.
 ///
 /// Processing order is the sorted `branch_added` order, making the plan a
 /// pure function of its inputs (two workers landing in either order get the
@@ -209,27 +211,30 @@ pub fn plan_renumber(base_numbers: &[u32], branch_added: &[String]) -> Vec<Renum
     let mut sorted: Vec<&String> = branch_added.iter().collect();
     sorted.sort();
 
-    let mut plans = Vec::new();
+    // The first un-owned claimant keeps its number. What is left collides with
+    // the base or with an earlier ADR of the branch.
+    let mut colliding = Vec::new();
     for path in sorted {
         let Some(n) = parse_adr_number(path) else {
             continue;
         };
-        if used.contains(&n) {
-            // Collision: base (or an earlier branch ADR) already owns `n`.
-            let used_vec: Vec<u32> = used.iter().copied().collect();
-            let new_number = next_free_number(&used_vec);
-            if let Some(new_path) = renumbered_path(path, new_number) {
-                plans.push(RenumberPlan {
-                    old_path: path.clone(),
-                    new_path,
-                    old_number: n,
-                    new_number,
-                });
-                used.insert(new_number);
-            }
-        } else {
-            // First un-owned claimant keeps its number.
-            used.insert(n);
+        if !used.insert(n) {
+            colliding.push((path, n));
+        }
+    }
+
+    let mut plans = Vec::new();
+    for (path, old_number) in colliding {
+        let used_vec: Vec<u32> = used.iter().copied().collect();
+        let new_number = next_free_number(&used_vec);
+        if let Some(new_path) = renumbered_path(path, new_number) {
+            plans.push(RenumberPlan {
+                old_path: path.clone(),
+                new_path,
+                old_number,
+                new_number,
+            });
+            used.insert(new_number);
         }
     }
     plans
@@ -377,6 +382,30 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].old_path, "docs/adr/120-zzz.md");
         assert_eq!(plan[0].new_number, 121);
+    }
+
+    /// The branch's `118` is free on the base. Giving that number to the file
+    /// that collides would move a second ADR nobody asked to move.
+    #[test]
+    fn a_free_number_is_kept_when_another_file_collides() {
+        let added = ["117-a.md", "118-b.md"].map(str::to_owned);
+        let plan = plan_renumber(&[1, 117], &added);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert_eq!(plan[0].old_path, "117-a.md");
+        assert_eq!(plan[0].new_path, "119-a.md");
+    }
+
+    /// `117-a` collides with the base and `118-c` with its neighbour. `118-b`
+    /// lies between them and keeps the number it holds.
+    #[test]
+    fn a_free_number_between_two_collisions_is_kept() {
+        let added = ["117-a.md", "118-b.md", "118-c.md"].map(str::to_owned);
+        let plan = plan_renumber(&[1, 117], &added);
+        let moves: Vec<(&str, &str)> = plan
+            .iter()
+            .map(|p| (p.old_path.as_str(), p.new_path.as_str()))
+            .collect();
+        assert_eq!(moves, [("117-a.md", "119-a.md"), ("118-c.md", "120-c.md")]);
     }
 
     #[test]
