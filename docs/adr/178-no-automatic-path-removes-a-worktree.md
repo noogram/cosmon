@@ -60,6 +60,15 @@ tears down the worktree it harvested, and an operator runs `git worktree
 remove` by hand. Both are moments a human asked for the removal of one named
 tree. Neither is widened by this ADR, and no new one is created.
 
+*Amended 2027-01-02.* Asking for the removal is not asking for the loss of what
+git does not show. `cs done` copies the ignored files of the worktree to
+`rescued-ignored/` in the molecule's directory before it removes the tree,
+except what can be rebuilt. It keeps the worktree and its branch when the files
+are over a limit, hold another repository, cannot be listed or cannot be
+copied. `cs done --if-completed` copies nothing and keeps such a worktree. The
+rule and the limits are in [the reclamation
+guide](../guides/worktree-reclamation.md#what-cs-done-copies-first).
+
 **D4.** Any future mechanism that would remove a worktree automatically
 requires a successor ADR. Reaching `durable_eligibility` from a removal path is
 the thing that is forbidden; adding a new advisory reader is not.

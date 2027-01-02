@@ -490,3 +490,50 @@ fn a_flush_refused_by_an_index_lock_leaves_the_index_and_the_base() {
         fs::write(repo.join(".git/index.lock"), "").expect("index lock");
     });
 }
+
+/// Ignored files may hold secrets. Their copies stay out of every commit, also
+/// where the galaxy tracks the directories of its molecules, and whatever the
+/// copied ignore rules say.
+#[test]
+fn a_copied_secret_reaches_no_commit_where_the_state_is_tracked() {
+    let (tmp, a, b) = tracked_archive_fixture();
+    let repo = tmp.path();
+    fs::write(
+        repo.join(".cosmon/.gitignore"),
+        "state/*\n!state/archive/\n!state/frontier.json\n!state/fleets/\n",
+    )
+    .expect("track the molecules");
+    git_ok(repo, &["commit", "-qam", "track the molecules"]);
+    fs::write(repo.join(".git/info/exclude"), ".env\nprivate/\n").expect("ignore rules");
+    let worktree = repo.join(".worktrees").join(&a);
+    let path = worktree.to_str().expect("UTF-8 path");
+    git_ok(repo, &["worktree", "add", "-q", path, &format!("feat/{a}")]);
+    fs::create_dir(worktree.join("private")).expect("private dir");
+    fs::write(worktree.join(".env"), "TOKEN=abc123\n").expect("secret");
+    fs::write(worktree.join("private/key"), "TOKEN=abc123\n").expect("secret");
+    fs::write(worktree.join("private/.gitignore"), "!*\n").expect("inner rules");
+
+    land(repo, &a);
+    land(repo, &b);
+
+    let molecule = repo.join(".cosmon/state/fleets/default/molecules").join(&a);
+    for file in [".env", "private/key", "private/.gitignore"] {
+        assert!(
+            molecule.join("rescued-ignored/1").join(file).is_file(),
+            "{file} was not copied"
+        );
+    }
+    let committed = git(repo, &["log", "--all", "--format=", "--name-only"]);
+    let committed = String::from_utf8_lossy(&committed.stdout).into_owned();
+    assert!(
+        committed.contains(&format!("molecules/{a}/prompt.md")),
+        "fixture: this galaxy must track its molecules: {committed}"
+    );
+    assert!(!committed.contains("rescued-ignored"), "{committed}");
+    let holding = git(repo, &["log", "--all", "--oneline", "-S", "TOKEN=abc123"]);
+    assert!(holding.status.success());
+    assert_eq!(String::from_utf8_lossy(&holding.stdout), "");
+    let status = git(repo, &["status", "--porcelain", "--untracked-files=all"]);
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(!status.contains("rescued-ignored"), "{status}");
+}

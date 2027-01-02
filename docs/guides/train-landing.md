@@ -294,6 +294,10 @@ branch on purpose. `cs done` warns and exits 0, so `cs land-train` counts the
 member as closed and goes on to the next one. Once the worker has exited, run
 `cs done <id>` or rerun the train: both finish that teardown.
 
+The same holds for a member whose worktree holds ignored files that `cs done`
+could not copy to the molecule: the worktree and the branch stay, a warning
+names the files, and the member counts as closed.
+
 ## When the shell-surface check refuses
 
 If the train already landed upstream, switch to the local base branch and run

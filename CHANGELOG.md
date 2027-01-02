@@ -47,6 +47,9 @@ this stage.
 - fix: With `[harvest_authority] required = true`, a rerun of a finished `cs done` now removes a worktree that the first run left behind. It used to return at once. A worktree with uncommitted changes is still refused.
 - fix: `cs done` retries a worktree removal that failed half-way also when git speaks another language than English.
 - fix: `cs land-train` sees a change to a trusted script marked `export-ignore` in `.gitattributes`, and no longer refuses a valid grant over a script marked `export-subst`.
+- fix: **Deleted ignored files.** `git status` does not list the files git ignores, so `cs done` removed a worktree with the results, logs or `.env` a worker had left there, and said nothing. It now copies them to `rescued-ignored/` in the molecule's directory first, where no commit takes them. What can be rebuilt is not copied: `target`, `node_modules`, `__pycache__`, `*.pyc`, Python environments and directories with a `CACHEDIR.TAG`. The report names both.
+- fix: **Changes when `cs done` keeps a worktree.** It keeps the worktree and its branch when the ignored files are over 200 MiB or 10 000, hold another git repository, or cannot be listed or copied, and when an untracked file cannot be copied under `--force`. The molecule is closed and the exit code is 0; a warning gives the command that finishes the teardown. `cs done --if-completed` on a merged molecule copies nothing and keeps a worktree whose ignored files would be lost.
+- fix: `cs done --if-completed --dry-run` removed the worktree and the branch of a merged molecule. It now prints the plan and changes nothing.
 
 ## [0.13.0] — 2026-12-27
 

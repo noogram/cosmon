@@ -23,7 +23,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn cs() -> Command {
@@ -85,8 +85,13 @@ fn script(path: &Path, body: &str) {
 }
 
 fn done(repo: &Path, mol_id: &str) -> (bool, String) {
+    done_with(repo, mol_id, &[])
+}
+
+fn done_with(repo: &Path, mol_id: &str, flags: &[&str]) -> (bool, String) {
     let out = cs_isolated(repo)
         .args(["done", mol_id, "--no-auto-propel"])
+        .args(flags)
         // The gate declared by a fixture is its own; without trust it never runs.
         .env("COSMON_ASSUME_TRUSTED", "1")
         .output()
@@ -866,4 +871,413 @@ fn an_accented_untracked_file_is_rescued_from_the_worktree() {
         "the only copy must be in the molecule directory: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ignored files of the worktree
+// ---------------------------------------------------------------------------
+
+/// A terminal molecule with its worktree, in a repository that ignores some
+/// caches and one directory of results.
+fn worker_that_ignores_results(repo: &Path) -> (String, PathBuf) {
+    setup_repo(repo);
+    fs::write(
+        repo.join(".gitignore"),
+        ".cosmon/\n.worktrees/\nresults/\ntarget/\nnode_modules/\n__pycache__/\n.pytest_cache/\n",
+    )
+    .unwrap();
+    let mol_id = nucleate_terminal(repo);
+    let worktree = stage_worker(repo, &mol_id);
+    (mol_id, worktree)
+}
+
+fn put(root: &Path, file: &str, body: &str) {
+    let path = root.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+/// Where `cs done` copies the ignored files of a molecule's worktree.
+fn rescued_ignored(repo: &Path, mol_id: &str) -> PathBuf {
+    repo.join(".cosmon/state/fleets/default/molecules")
+        .join(mol_id)
+        .join("rescued-ignored")
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn has_branch(repo: &Path, mol_id: &str) -> bool {
+    git(
+        repo,
+        &["rev-parse", "-q", "--verify", &format!("feat/{mol_id}")],
+    )
+    .status
+    .success()
+}
+
+/// The molecule is closed and its worktree is still there, with its branch.
+/// The output names the worktree and the command to run next.
+fn assert_closed_but_worktree_kept(repo: &Path, mol_id: &str, (ok, text): &(bool, String)) {
+    let worktree = repo.join(".worktrees").join(mol_id);
+    assert!(worktree.join("worker.txt").exists(), "the worktree: {text}");
+    assert!(has_branch(repo, mol_id), "the branch: {text}");
+    assert!(*ok, "the merge landed, so the exit code is 0: {text}");
+    assert!(on_base(repo, "worker.txt"), "{text}");
+    assert!(text.contains(worktree.to_str().unwrap()), "{text}");
+    assert!(text.contains(&format!("`cs done {mol_id}")), "{text}");
+    assert!(
+        !text.contains("branch delete failed"),
+        "a deletion git must refuse was tried: {text}"
+    );
+}
+
+fn assert_torn_down(repo: &Path, mol_id: &str, (ok, text): &(bool, String)) {
+    assert!(*ok, "{text}");
+    assert!(!repo.join(".worktrees").join(mol_id).exists(), "{text}");
+    assert!(!has_branch(repo, mol_id), "{text}");
+}
+
+#[test]
+fn an_ignored_result_is_copied_before_the_worktree_goes() {
+    for flag in [None, Some("--force"), Some("--no-merge")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let (mol_id, worktree) = worker_that_ignores_results(repo);
+        put(&worktree, "results/run1.csv", "a,b\n");
+        let result = worktree.join("results/run1.csv");
+        fs::set_permissions(&result, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let (ok, text) = done_with(repo, &mol_id, flag.as_slice());
+        assert!(ok, "{flag:?}: {text}");
+        assert!(!worktree.exists(), "{flag:?}: {text}");
+        let kept = rescued_ignored(repo, &mol_id);
+        let copy = kept.join("1/results/run1.csv");
+        assert_eq!(
+            fs::read_to_string(&copy).ok().as_deref(),
+            Some("a,b\n"),
+            "{flag:?}: the only copy is gone: {text}"
+        );
+        let mode = fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640, "{flag:?}");
+        assert!(
+            text.contains("copied 1 ignored file(s), 4 B, to ")
+                && text.contains(kept.to_str().unwrap()),
+            "{flag:?}: the report must name the copy: {text}"
+        );
+    }
+}
+
+/// Control: nothing is copied when all that git ignores can be rebuilt. Git
+/// lists the content of a directory that also holds a tracked file, and not
+/// the directory.
+#[test]
+fn rebuildable_content_goes_with_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, "target/debug/app", "binary\n");
+    put(&worktree, "web/node_modules/README", "tracked\n");
+    git_ok(&worktree, &["add", "-f", "web/node_modules/README"]);
+    git_ok(&worktree, &["commit", "-qm", "a tracked file in a cache"]);
+    put(&worktree, "web/node_modules/lib/index.js", "code\n");
+    put(&worktree, "src/__pycache__/mod.cpython-313.pyc", "code\n");
+
+    let closed = done(repo, &mol_id);
+    assert_torn_down(repo, &mol_id, &closed);
+    assert!(!rescued_ignored(repo, &mol_id).exists(), "{}", closed.1);
+}
+
+/// `python -m venv` writes a `.gitignore` holding `*` inside the environment.
+/// Git then lists what the directory contains, and the directory itself is not
+/// ignored by any rule.
+#[test]
+fn an_environment_ignored_from_inside_is_not_copied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, ".venv/.gitignore", "*\n");
+    put(&worktree, ".venv/pyvenv.cfg", "home = /usr/bin\n");
+    put(&worktree, ".venv/lib/module.py", "code\n");
+    put(&worktree, "results/run1.csv", "a,b\n");
+
+    let closed = done(repo, &mol_id);
+    assert_torn_down(repo, &mol_id, &closed);
+    let text = closed.1;
+    let kept = rescued_ignored(repo, &mol_id);
+    assert!(kept.join("1/results/run1.csv").exists(), "{text}");
+    assert_eq!(names_in(&kept.join("1")), ["results"], "{text}");
+    assert!(
+        text.contains("not copied, rebuildable: .venv\n"),
+        "one line must name what was left: {text}"
+    );
+}
+
+/// The file is sparse: it has the size and takes no room on the disk.
+#[test]
+fn ignored_files_over_the_size_limit_keep_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, "results/small.csv", "a,b\n");
+    let big = worktree.join("results/big.bin");
+    let over = 200 * 1024 * 1024 + 1;
+    fs::File::create(&big).unwrap().set_len(over).unwrap();
+
+    let closed = done(repo, &mol_id);
+    assert_closed_but_worktree_kept(repo, &mol_id, &closed);
+    let text = closed.1;
+    assert!(big.exists(), "{text}");
+    assert!(
+        text.contains("2 ignored file(s), 200.0 MiB") && text.contains("results (200.0 MiB"),
+        "the output must name the size and the largest entry: {text}"
+    );
+    assert!(
+        !rescued_ignored(repo, &mol_id).exists(),
+        "nothing may be copied: {text}"
+    );
+
+    fs::remove_file(&big).unwrap();
+    let closed = done(repo, &mol_id);
+    assert_torn_down(repo, &mol_id, &closed);
+    assert!(rescued_ignored(repo, &mol_id)
+        .join("1/results/small.csv")
+        .exists());
+}
+
+#[test]
+fn ignored_files_over_the_count_limit_keep_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    fs::create_dir(worktree.join("results")).unwrap();
+    for n in 0..=10_000 {
+        fs::File::create(worktree.join(format!("results/{n}"))).unwrap();
+    }
+
+    let closed = done(repo, &mol_id);
+    assert_closed_but_worktree_kept(repo, &mol_id, &closed);
+    assert!(closed.1.contains("10001 ignored file(s)"), "{}", closed.1);
+    assert!(!rescued_ignored(repo, &mol_id).exists(), "{}", closed.1);
+}
+
+/// A clone or a linked worktree holds work of its own, which a copy of its
+/// files would not keep usable.
+#[test]
+fn a_repository_inside_the_ignored_files_keeps_the_worktree() {
+    for (nested, command) in [
+        ("results/clone", &["init", "-q"][..]),
+        (".worktrees/child", &["worktree", "add", "-qb", "child"][..]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let (mol_id, worktree) = worker_that_ignores_results(repo);
+        let inner = worktree.join(nested);
+        let mut args = command.to_vec();
+        args.push(inner.to_str().unwrap());
+        git_ok(&worktree, &args);
+        put(&inner, "draft.md", "only copy\n");
+
+        let closed = done(repo, &mol_id);
+        assert_closed_but_worktree_kept(repo, &mol_id, &closed);
+        assert!(inner.join("draft.md").exists(), "{nested}: {}", closed.1);
+        assert!(closed.1.contains(nested), "{nested}: {}", closed.1);
+        assert!(!rescued_ignored(repo, &mol_id).exists(), "{}", closed.1);
+    }
+}
+
+/// Names are bytes, and a link is copied as a link: what it points at is
+/// neither read nor changed.
+#[test]
+fn awkward_names_and_links_are_copied_as_they_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = &tmp.path().join("repo");
+    fs::create_dir(repo).unwrap();
+    let outside = tmp.path().join("outside");
+    put(&outside, "private.txt", "not yours\n");
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    let names = [
+        format!("{ACCENTED}.csv"),
+        "two\nlines.csv".to_owned(),
+        " -quoted\" .csv".to_owned(),
+    ];
+    for name in &names {
+        put(&worktree, &format!("results/{name}"), name);
+    }
+    let link = |to: &Path, name: &str| {
+        std::os::unix::fs::symlink(to, worktree.join("results").join(name)).unwrap();
+    };
+    link(&outside, "directory");
+    link(Path::new("nowhere"), "dangling");
+
+    let closed = done(repo, &mol_id);
+    assert_torn_down(repo, &mol_id, &closed);
+    let copied = rescued_ignored(repo, &mol_id).join("1/results");
+    for name in &names {
+        assert_eq!(
+            fs::read_to_string(copied.join(name)).ok().as_ref(),
+            Some(name),
+            "{}",
+            closed.1
+        );
+    }
+    assert_eq!(fs::read_link(copied.join("directory")).unwrap(), outside);
+    assert_eq!(
+        fs::read_link(copied.join("dangling")).unwrap(),
+        Path::new("nowhere")
+    );
+    assert_eq!(names_in(&outside), ["private.txt"]);
+}
+
+/// Make `path` impossible to read, whoever owns it.
+fn make_unreadable(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    // A process running as root ignores the mode and the premise is void.
+    assert!(fs::read(path).is_err(), "premise (running as root?)");
+}
+
+/// The rerun finishes the copy. What the first run copied is recognized, and
+/// what a killed run left half written is not taken for a copy.
+#[test]
+fn a_copy_that_fails_keeps_the_worktree_and_a_rerun_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, "results/a.csv", "a\n");
+    put(&worktree, "results/locked.csv", "only copy\n");
+    let locked = worktree.join("results/locked.csv");
+    make_unreadable(&locked);
+
+    let closed = done(repo, &mol_id);
+    assert_closed_but_worktree_kept(repo, &mol_id, &closed);
+    assert!(closed.1.contains("results/locked.csv"), "{}", closed.1);
+
+    let kept = rescued_ignored(repo, &mol_id);
+    put(&kept, "partial-killed/file", "only c");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    let closed = done(repo, &mol_id);
+    assert_torn_down(repo, &mol_id, &closed);
+    assert_eq!(names_in(&kept), [".gitignore", "1"], "{}", closed.1);
+    let copied = kept.join("1/results");
+    assert_eq!(names_in(&copied), ["a.csv", "locked.csv"]);
+    assert_eq!(
+        fs::read_to_string(copied.join("locked.csv")).unwrap(),
+        "only copy\n"
+    );
+}
+
+/// The first run copies the file and cannot remove the worktree. The file then
+/// changes: both versions must be there in the end.
+#[test]
+fn a_file_changed_between_two_runs_is_kept_in_both_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, "results/run1.csv", "first\n");
+    put(&worktree, "results/same.csv", "same\n");
+    let path = worktree.to_str().unwrap();
+    git_ok(repo, &["worktree", "lock", path]);
+    let (ok, text) = done(repo, &mol_id);
+    assert!(
+        ok && worktree.exists(),
+        "fixture: the removal is refused: {text}"
+    );
+
+    put(&worktree, "results/run1.csv", "second\n");
+    git_ok(repo, &["worktree", "unlock", path]);
+    let closed = done(repo, &mol_id);
+    assert_torn_down(repo, &mol_id, &closed);
+    let kept = rescued_ignored(repo, &mol_id);
+    for (run, body) in [("1", "first\n"), ("2", "second\n")] {
+        assert_eq!(
+            fs::read_to_string(kept.join(run).join("results/run1.csv"))
+                .ok()
+                .as_deref(),
+            Some(body),
+            "{}",
+            closed.1
+        );
+    }
+    assert_eq!(names_in(&kept.join("2/results")), ["run1.csv"]);
+}
+
+/// A list git could not give is not an empty list.
+#[test]
+fn ignored_files_that_cannot_be_listed_keep_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, "results/run1.csv", "a,b\n");
+    let path = git_with_a_step_before(
+        repo,
+        "case \"$*\" in *.worktrees/*--ignored*) true ;; *) false ;; esac",
+        "echo no list today >&2; exit 3",
+    );
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .env("DONE_REAL_PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", path)
+        .output()
+        .expect("cs done");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let closed = (out.status.success(), text);
+    assert_closed_but_worktree_kept(repo, &mol_id, &closed);
+    assert!(closed.1.contains("no list today"), "{}", closed.1);
+    assert!(worktree.join("results/run1.csv").exists());
+}
+
+/// Git refuses to remove a worktree with untracked files, unless the
+/// repository hides them: then only `cs done` can notice that the copy failed.
+#[test]
+fn an_untracked_file_that_cannot_be_copied_keeps_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    git_ok(repo, &["config", "status.showUntrackedFiles", "no"]);
+    put(&worktree, "note.md", "only copy\n");
+    make_unreadable(&worktree.join("note.md"));
+
+    let closed = done_with(repo, &mol_id, &["--force"]);
+    assert_closed_but_worktree_kept(repo, &mol_id, &closed);
+    assert!(worktree.join("note.md").exists(), "{}", closed.1);
+}
+
+#[test]
+fn a_dry_run_announces_the_copy_or_the_refusal_and_copies_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let (mol_id, worktree) = worker_that_ignores_results(repo);
+    put(&worktree, "results/run1.csv", "a,b\n");
+    let kept = rescued_ignored(repo, &mol_id);
+
+    let (ok, text) = done_with(repo, &mol_id, &["--dry-run"]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("copy 1 ignored file(s), 4 B, to ") && text.contains("remove worktree"),
+        "{text}"
+    );
+
+    let over = 200 * 1024 * 1024 + 1;
+    let big = fs::File::create(worktree.join("results/big.bin")).unwrap();
+    big.set_len(over).unwrap();
+    let (ok, text) = done_with(repo, &mol_id, &["--dry-run"]);
+    assert!(ok, "{text}");
+    assert!(text.contains("2 ignored file(s), 200.0 MiB"), "{text}");
+    for announced in ["remove worktree", "delete branch", "copy 2 ignored"] {
+        assert!(!text.contains(announced), "`{announced}` in: {text}");
+    }
+
+    assert!(!kept.exists());
+    assert!(worktree.join("results/run1.csv").exists());
+    assert!(has_branch(repo, &mol_id));
 }

@@ -2438,6 +2438,46 @@ fn a_rerun_finishes_a_member_whose_closure_stopped_after_the_stamp() {
     );
 }
 
+/// Closing a member removes its worktree. What git ignores there is copied to
+/// the molecule first, or the worktree stays, as with `cs done` alone.
+#[test]
+fn closing_a_member_does_not_delete_its_ignored_files() {
+    let t = happy_train(Fixture::new("", false));
+    fs::write(t.fx.repo.join(".git/info/exclude"), "results/\n").unwrap();
+    let worktree_of = |id: &str| t.fx.repo.join(".worktrees").join(id);
+    for id in [&t.a, &t.b] {
+        let worktree = worktree_of(id);
+        let path = worktree.to_str().unwrap();
+        git_ok(
+            &t.fx.repo,
+            &["worktree", "add", "-q", path, &format!("feat/{id}")],
+        );
+        fs::create_dir(worktree.join("results")).unwrap();
+        fs::write(worktree.join("results/run1.csv"), "a,b\n").unwrap();
+    }
+    let big = fs::File::create(worktree_of(&t.b).join("results/big.bin")).unwrap();
+    big.set_len(200 * 1024 * 1024 + 1).unwrap();
+
+    let landed = t.land();
+    let text = combined(&landed);
+    assert!(landed.status.success(), "{text}");
+    let copy =
+        t.fx.repo
+            .join(".cosmon/state/fleets/default/molecules")
+            .join(&t.a)
+            .join("rescued-ignored/1/results/run1.csv");
+    assert_eq!(
+        fs::read_to_string(copy).ok().as_deref(),
+        Some("a,b\n"),
+        "{text}"
+    );
+    assert!(!worktree_of(&t.a).exists(), "{text}");
+    assert!(
+        worktree_of(&t.b).join("results/run1.csv").exists(),
+        "{text}"
+    );
+}
+
 const BUILD: &str = "scripts/build.sh";
 
 /// A trusted galaxy whose build script carries the git attribute `attribute`.
