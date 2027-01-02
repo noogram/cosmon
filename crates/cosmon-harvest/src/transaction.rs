@@ -10621,6 +10621,78 @@ mod tests {
         assert!(ledger.has_receipt_for(&molecule).expect("ledger"));
     }
 
+    /// A sealed closure is final, but it may have left the worktree and the
+    /// branch to a supervised worker it could not stop. The replay that finds
+    /// the receipt finishes that teardown and lands nothing again.
+    #[cfg(unix)]
+    #[test]
+    fn finalized_retry_finishes_the_teardown_of_an_unresolved_launch() {
+        use cosmon_core::process::MoleculeProcess;
+        use cosmon_core::worker_exit::{
+            LaunchRequest, LaunchToken, WorkerExitObservation, WorkerExitReceipt,
+            WorkerExitStore as _,
+        };
+        use cosmon_state::worker_exit::FileWorkerExitStore;
+
+        let (root, ctx, mut args, molecule) = recovery_fixture();
+        args.no_kill = false;
+        args.no_worktree_remove = false;
+        args.no_branch_delete = false;
+        let branch = format!("feat/{molecule}");
+        let tip = branch_head_oid(root.path(), &branch)
+            .expect("branch")
+            .expect("tip");
+        run(&ctx, &args).expect("first harvest");
+        let head = git_head(root.path()).expect("head");
+
+        // What a refused stop leaves behind, and the receipt that came since.
+        let worktree = root.path().join(".worktrees").join(molecule.as_str());
+        let path = worktree.to_str().expect("utf-8 path");
+        let added = git(
+            root.path(),
+            &["worktree", "add", "-q", "-b", &branch, path, &tip],
+        );
+        assert!(added.status.success());
+        let store = FileStore::new(root.path().join(".cosmon/state"));
+        let request = LaunchRequest::bind(
+            molecule.clone(),
+            LaunchToken::from_bytes([1; 16]),
+            LaunchToken::from_bytes([2; 16]),
+            "worker",
+            &[],
+            Path::new("/work"),
+            &[],
+        )
+        .expect("request");
+        let identity = request.identity.clone();
+        let launch = FileWorkerExitStore::prepare(&store.molecule_dir(&molecule), request)
+            .expect("launch evidence");
+        launch.claim(4001).expect("claim");
+        launch.record_birth(4001, 4002).expect("birth");
+        launch
+            .publish(&WorkerExitReceipt {
+                identity: identity.clone(),
+                supervisor_pid: 4001,
+                child_pid: Some(4002),
+                observation: WorkerExitObservation::Exited { code: 0 },
+            })
+            .expect("receipt");
+        let mut latest = store.load_molecule(&molecule).expect("molecule");
+        let mut process = MoleculeProcess::new(WorkerId::new("worker-a").expect("id"), "worker-a");
+        process.worker_launch = Some(identity);
+        latest.process = Some(process);
+        store
+            .save_molecule(&molecule, &latest)
+            .expect("unresolved launch");
+
+        run(&ctx, &args).expect("replay with a receipt");
+        assert!(!worktree.exists(), "the worktree was left for this run");
+        assert!(!branch_exists(root.path(), &branch));
+        let closed = store.load_molecule(&molecule).expect("closed molecule");
+        assert!(closed.process.is_none());
+        assert_eq!(git_head(root.path()).expect("head"), head);
+    }
+
     #[test]
     fn changed_feature_head_refuses_a_prepared_retry_before_merge_dispatch() {
         let (root, ctx, args, molecule) = recovery_fixture();
