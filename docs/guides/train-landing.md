@@ -289,6 +289,11 @@ worktree, is not finished: the member still has its branch, which `cs done`
 deletes last, and the rerun closes it again. Its `merged_at` does not change. A
 member whose branch is gone is left alone.
 
+A member whose supervised worker could not be stopped keeps its worktree and its
+branch on purpose. `cs done` warns and exits 0, so `cs land-train` counts the
+member as closed and goes on to the next one. Once the worker has exited, run
+`cs done <id>` or rerun the train: both finish that teardown.
+
 ## When the shell-surface check refuses
 
 If the train already landed upstream, switch to the local base branch and run

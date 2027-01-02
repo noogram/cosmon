@@ -70,6 +70,15 @@ an ambiguous orphan: do not delete a claim or infer resolution from a vanished
 PID. A new supervised dispatch is allowed only after terminal evidence exists
 and the existing explicit dispatch checks permit it.
 
+`cs done` stops a supervised worker through its parent. When it gets no terminal
+receipt it kills nothing and keeps the launch record, the fleet entry, the
+worktree and the branch, because the worker may still be writing. Its warning
+names them. Run `cs done <id>` again once the worker has exited. If the parent
+was killed, no receipt will come: check that no process of the worker is left,
+then run `cs done <id> --no-kill`, which asks for no stop and tears down. In a
+galaxy with `[harvest_authority] required = true` a rerun cannot change its
+options; remove the worktree and the branch by hand there.
+
 Domain, storage, direct-wait, concurrency and six-window crash tests run in
 the ordinary suite. Real tmux qualification is run explicitly:
 
