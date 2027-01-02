@@ -10815,6 +10815,7 @@ mod tests {
         init_repo(root.path());
         let id = MoleculeId::new("task-20270102-dddd").expect("id");
         let mut args = default_args(id.as_str());
+        args.no_merge = false;
 
         let text = withheld_teardown_warning(root.path(), &id, &args, false);
         assert!(text.contains("`cs done task-20270102-dddd`"), "{text}");
