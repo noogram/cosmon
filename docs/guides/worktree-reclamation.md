@@ -200,6 +200,40 @@ Removing a worktree stays a thing a human asks for by name: `cs done` after a
 harvest, or `git worktree remove`. The register above is what makes that choice
 informed.
 
+## What `cs done` copies first
+
+`git worktree remove` deletes the files git ignores, and `git status` does not
+list them. Before it removes a worktree, `cs done` copies them to
+`rescued-ignored/1/` in the molecule's directory, under the path they had. Names,
+modes and links are kept; a link is copied as a link. The directory holds its
+own `.gitignore`, so the copies reach no commit, also in a galaxy that tracks
+its molecules. They are there to be read and deleted by hand: nothing in cosmon
+removes them.
+
+The report names the number of files, their size and the destination, and in one
+line what was not copied because it can be rebuilt:
+
+- a directory with a valid `CACHEDIR.TAG`, or with a `pyvenv.cfg`;
+- `target` at the root of the worktree;
+- `node_modules` and `__pycache__` at any depth, and `*.pyc` files.
+
+Everything else is copied, `build/`, `dist/` and `.env` included: a name alone
+does not prove that a directory can be rebuilt. This rule is separate from the
+one `cs purge --worktrees` applies, which has not changed.
+
+The worktree and its branch stay, and nothing ignored is copied, when the files
+are larger than 200 MiB or more than 10 000, or when they hold a git repository
+or a worktree. They also stay when git cannot list the files or when a copy
+fails. The merge stands and the exit code is 0, as for a supervised worker that
+could not be stopped; a warning gives the size, the largest entries and the
+command to run once the files are saved or deleted. That command is `cs done
+<id>` again. It recognizes the copies already made, and a file that changed
+since goes to `rescued-ignored/2/`.
+
+`cs done --if-completed` on a merged molecule copies nothing: it keeps the
+worktree when something would be lost. `cs done --dry-run` announces the copy or
+the refusal.
+
 ## `[admission]` — refusing a spawn on machine state
 
 ```toml

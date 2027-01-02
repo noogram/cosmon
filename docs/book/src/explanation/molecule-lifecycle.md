@@ -127,6 +127,12 @@ and inspects the feature branch against the base branch.
    `.worktrees/<id>`, and deletes `feat/<id>` once Git confirms the branch is
    reachable from the base. Guards preserve a branch whose committed work did
    not land.
+   The files git ignores in the worktree are first copied to `rescued-ignored/`
+   in the molecule's directory, except caches and environments that can be
+   rebuilt. When they are too large (200 MiB or 10 000 files), hold another
+   repository, or cannot be listed or copied, Cosmon keeps the worktree and the
+   branch and says so in a warning. Save or delete the files, then run
+   `cs done <id>` again.
    One worker is not torn down this way: a supervised one
    (`worker_exit_receipts = true`) that could not be stopped. It may still be
    writing, so Cosmon keeps its session, its fleet entry, its worktree and its

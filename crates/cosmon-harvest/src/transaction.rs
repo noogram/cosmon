@@ -76,6 +76,7 @@ use cosmon_filestore::FileStore;
 
 use crate::authorization_facts::{AuthorizationFacts, AuthorizationSources};
 use crate::git_paths;
+use crate::ignored_files::IgnoredFiles;
 use crate::own_merge::{self, Unfinished};
 use crate::worktree_reclaim::observe_dirty;
 use cosmon_state::{MoleculeData, StateStore};
@@ -811,7 +812,10 @@ fn compute_teardown_plan(
             "molecule is {mol_status} (not terminal) — will refuse without --force"
         ));
     }
-    if !args.no_merge && merge_needed {
+    // `--if-completed` on a merged molecule merges nothing and never forces:
+    // see `reclaim_merged_git_artifacts`.
+    let sweep = args.if_completed && molecule.as_ref().is_some_and(|m| m.merged_at.is_some());
+    if !args.no_merge && merge_needed && !sweep {
         planned_actions.push(format!("merge branch {branch_name} into {base}"));
     }
     if !args.no_merge && branch_merged {
@@ -839,10 +843,22 @@ fn compute_teardown_plan(
     if worker_registered {
         planned_actions.push("purge worker from fleet".to_owned());
     }
-    if !args.no_worktree_remove && worktree_exists {
-        planned_actions.push(format!("remove worktree {}", worktree_path.display()));
+    let mut worktree_kept = sweep && !worktree_dirty_files.is_empty();
+    if !args.no_worktree_remove && worktree_exists && !worktree_kept {
+        let molecule_dir = store.molecule_dir(mol_id);
+        match plan_ignored_files(&worktree_path, &molecule_dir, sweep) {
+            Ok(planned) => {
+                planned_actions.extend(planned);
+                planned_actions.push(format!("remove worktree {}", worktree_path.display()));
+            }
+            Err(why) => {
+                warnings.push(kept_worktree_warning(&worktree_path, mol_id, args, &why));
+                worktree_kept = true;
+            }
+        }
     }
-    if !effective_no_branch_delete && branch_present {
+    let branch_stays = effective_no_branch_delete || worktree_kept || (sweep && merge_needed);
+    if !branch_stays && branch_present {
         planned_actions.push(format!("delete branch {branch_name}"));
     }
     planned_actions.push("auto-commit molecule artifacts (if any)".to_owned());
@@ -2925,7 +2941,10 @@ fn run_with_remote_before_lock(
     // already-merged molecule as `running/diverged` indefinitely. Attempt
     // a best-effort purge before returning so the hook/patrol sweep path
     // converges to a clean state even after a partial prior teardown.
-    if args.if_completed && !has_prior_attempt {
+    let already_merged =
+        mol.status == cosmon_core::molecule::MoleculeStatus::Completed && mol.merged_at.is_some();
+    // On a merged molecule this entry acts, so `--dry-run` goes on to the plan.
+    if args.if_completed && !has_prior_attempt && !(args.dry_run && already_merged) {
         use cosmon_core::molecule::MoleculeStatus;
         // Already-terminal short-circuit. `merged_at` is the merged-branch
         // marker; `archived` is the terminal-Inert marker that a `no_branch`
@@ -2941,7 +2960,6 @@ fn run_with_remote_before_lock(
             } else {
                 "already_archived"
             };
-            let already_merged = mol.status == MoleculeStatus::Completed && mol.merged_at.is_some();
             let mut actions: Vec<String> = Vec::new();
             let mut closure_warnings: Vec<String> = Vec::new();
             // A supervised worker that could not be stopped may still write to
@@ -2972,6 +2990,8 @@ fn run_with_remote_before_lock(
                             &mol_id,
                             mol.base_branch.as_deref(),
                             configured_trunk_for(ctx).as_deref(),
+                            args,
+                            &mut closure_warnings,
                         )
                     },
                 )
@@ -4851,6 +4871,7 @@ fn run_with_remote_before_lock(
     if !args.no_worktree_remove && !worktree_path.exists() {
         prune_worktrees(&repo_root);
     }
+    let mut worktree_kept = false;
     if worker_gone && !args.no_worktree_remove && worktree_path.exists() {
         match worktree_removal_decision(&observe_dirty(&worktree_path), args.force) {
             WorktreeRemovalDecision::RefuseDirty(dirty_files) => {
@@ -4863,21 +4884,17 @@ fn run_with_remote_before_lock(
                 ));
             }
             WorktreeRemovalDecision::Remove => {
-                // Rescue untracked files before worktree removal destroys them.
+                // The removal deletes every file git does not track.
                 let molecule_dir = store.molecule_dir(&mol_id);
-                match rescue_untracked_files(&worktree_path, &molecule_dir) {
-                    Ok(rescued) if !rescued.is_empty() => {
-                        actions.push(format!("rescued {} untracked file(s)", rescued.len()));
+                match save_what_git_does_not_track(&worktree_path, &molecule_dir, &mut actions) {
+                    Ok(()) => match remove_worktree(&repo_root, &worktree_path) {
+                        Ok(()) => actions.push("removed_worktree".to_owned()),
+                        Err(e) => warnings.push(format!("worktree remove failed: {e}")),
+                    },
+                    Err(why) => {
+                        warnings.push(kept_worktree_warning(&worktree_path, &mol_id, args, &why));
+                        worktree_kept = true;
                     }
-                    Err(e) => {
-                        warnings.push(format!("rescue untracked failed: {e}"));
-                    }
-                    _ => {}
-                }
-                // Clean or --force: proceed with removal.
-                match remove_worktree(&repo_root, &worktree_path) {
-                    Ok(()) => actions.push("removed_worktree".to_owned()),
-                    Err(e) => warnings.push(format!("worktree remove failed: {e}")),
                 }
             }
             // Issue 61: a failed observation is not evidence of a clean tree.
@@ -4892,7 +4909,8 @@ fn run_with_remote_before_lock(
 
     // 6. Delete branch — gated by three guards, in order:
     //    - FIX 3: effective_no_branch_delete (skip entirely). A worker that
-    //      could not be stopped keeps its branch the same way.
+    //      could not be stopped keeps its branch the same way, and so does a
+    //      worktree kept for the files it holds.
     //    - GUARD anti-wipe (raté 5eba): an *independent, fresh* topology
     //      probe `git merge-base --is-ancestor <branch> <base>` taken
     //      right here, immediately before `git branch -d`. If the branch
@@ -4907,7 +4925,7 @@ fn run_with_remote_before_lock(
         branch_present && branch_is_ancestor_of(&repo_root, &branch_name, &base_branch);
     match decide_branch_delete(
         branch_present,
-        effective_no_branch_delete || !worker_gone,
+        effective_no_branch_delete || !worker_gone || worktree_kept,
         branch_in_base,
         merge_succeeded,
         args.force,
@@ -5268,8 +5286,10 @@ fn archive_molecule(
 /// safe, because it runs on a *no-op* path where the operator has not asked
 /// for a teardown and cannot pass `--force`:
 ///
-/// - the worktree is removed only when `worktree_is_dirty` reports it clean —
-///   never forced, never after a rescue;
+/// - the worktree is removed only when `worktree_is_dirty` reports it clean and
+///   git ignores nothing in it that would be lost — never forced, never after
+///   a rescue. Ignored files that keep it are named in `warnings`, since git's
+///   status shows nothing of them;
 /// - the branch is deleted only when it is an ancestor of the base branch,
 ///   the same anti-wipe topology probe the main path uses (the 5eba guard).
 ///   `merged_at` alone is *not* accepted as proof: it is a stamp we wrote,
@@ -5282,6 +5302,8 @@ fn reclaim_merged_git_artifacts(
     mol_id: &MoleculeId,
     persisted_base: Option<&str>,
     configured_trunk: Option<&str>,
+    args: &Args,
+    warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let mut actions = Vec::new();
     let worktree_path = repo_root.join(".worktrees").join(mol_id.as_str());
@@ -5291,8 +5313,19 @@ fn reclaim_merged_git_artifacts(
         // Clean-only: a dirty worktree holds work nobody has looked at, and
         // this path has no `--force` for the operator to reach for.
         if let Ok(dirty) = worktree_is_dirty(&worktree_path) {
-            if dirty.is_empty() && remove_worktree(repo_root, &worktree_path).is_ok() {
-                actions.push("removed_worktree".to_owned());
+            if dirty.is_empty() {
+                match rebuildable_ignored_files(&worktree_path) {
+                    Ok(note) => {
+                        if remove_worktree(repo_root, &worktree_path).is_ok() {
+                            actions.extend(note);
+                            actions.push("removed_worktree".to_owned());
+                        }
+                    }
+                    Err(why) => {
+                        warnings.push(kept_worktree_warning(&worktree_path, mol_id, args, &why));
+                        return actions;
+                    }
+                }
             }
         }
     }
@@ -7306,6 +7339,108 @@ fn withheld_worktree_warning(err: &ObservationError) -> String {
     )
 }
 
+/// The report when a worktree stays because removing it would lose files.
+fn kept_worktree_warning(
+    worktree_path: &Path,
+    mol_id: &MoleculeId,
+    args: &Args,
+    why: &str,
+) -> String {
+    // Without them the rerun would merge what this run was told to leave, or
+    // refuse what it was told to accept.
+    let no_merge = if args.no_merge { " --no-merge" } else { "" };
+    let force = if args.force { " --force" } else { "" };
+    format!(
+        "worktree {} stays, with its branch: {why}. Save or delete what is there, then run \
+         `cs done {mol_id}{no_merge}{force}` to finish the teardown",
+        worktree_path.display()
+    )
+}
+
+/// The ignored files of a worktree, or why they cannot be copied.
+fn copyable_ignored_files(worktree_path: &Path) -> Result<IgnoredFiles, String> {
+    let found = survey_ignored_files(worktree_path)?;
+    match found.refusal() {
+        Some(why) => Err(format!(
+            "it holds {}, not copied: {why}. Largest: {}",
+            found.extent(),
+            found.largest()
+        )),
+        None => Ok(found),
+    }
+}
+
+fn survey_ignored_files(worktree_path: &Path) -> Result<IgnoredFiles, String> {
+    IgnoredFiles::survey(worktree_path)
+        .map_err(|e| format!("its ignored files could not be listed: {e}"))
+}
+
+/// What `--if-completed` leaves behind when all that git ignores can be
+/// rebuilt, or why the worktree must stay: that entry copies nothing.
+fn rebuildable_ignored_files(worktree_path: &Path) -> Result<Option<String>, String> {
+    let found = survey_ignored_files(worktree_path)?;
+    if found.is_empty() {
+        return Ok(found.rebuildable_note());
+    }
+    Err(format!(
+        "it holds {}, which --if-completed does not copy. Largest: {}",
+        found.extent(),
+        found.largest()
+    ))
+}
+
+/// What `cs done` would do with the ignored files, or why the worktree would
+/// stay. `sweep` is the `--if-completed` entry on a merged molecule.
+fn plan_ignored_files(
+    worktree_path: &Path,
+    molecule_dir: &Path,
+    sweep: bool,
+) -> Result<Vec<String>, String> {
+    if sweep {
+        return rebuildable_ignored_files(worktree_path).map(|note| note.into_iter().collect());
+    }
+    let found = copyable_ignored_files(worktree_path)?;
+    let mut planned = Vec::new();
+    if !found.is_empty() {
+        planned.push(format!(
+            "copy {}, to {}",
+            found.extent(),
+            IgnoredFiles::destination(molecule_dir).display()
+        ));
+    }
+    planned.extend(found.rebuildable_note());
+    Ok(planned)
+}
+
+/// Copy to the molecule's directory the files that go with the worktree and
+/// are in no commit: the untracked ones and the ignored ones. The error says
+/// why the worktree must stay.
+fn save_what_git_does_not_track(
+    worktree_path: &Path,
+    molecule_dir: &Path,
+    actions: &mut Vec<String>,
+) -> Result<(), String> {
+    // Before the first copy, so that a refusal leaves nothing half done.
+    let ignored = copyable_ignored_files(worktree_path)?;
+    let rescued = rescue_untracked_files(worktree_path, molecule_dir)
+        .map_err(|e| format!("its untracked files could not be copied: {e}"))?;
+    if !rescued.is_empty() {
+        actions.push(format!("rescued {} untracked file(s)", rescued.len()));
+    }
+    ignored
+        .copy_to(worktree_path, molecule_dir)
+        .map_err(|e| format!("its ignored files could not all be copied: {e}"))?;
+    if !ignored.is_empty() {
+        actions.push(format!(
+            "copied {}, to {}",
+            ignored.extent(),
+            IgnoredFiles::destination(molecule_dir).display()
+        ));
+    }
+    actions.extend(ignored.rebuildable_note());
+    Ok(())
+}
+
 /// Rescue untracked files from a worktree before it is destroyed.
 ///
 /// `git worktree remove` silently deletes untracked files. This function
@@ -7329,7 +7464,7 @@ fn rescue_untracked_files(
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&src, &dst)?;
+        std::fs::copy(&src, &dst).map_err(|e| anyhow::anyhow!("{}: {e}", git_paths::shown(rel)))?;
     }
     Ok(files)
 }
@@ -11636,13 +11771,18 @@ mod tests {
                 .success()
         );
 
-        let actions = reclaim_merged_git_artifacts(repo, &mol_id, None, None);
+        let actions = reclaim(repo, &mol_id);
 
         assert!(
             actions.contains(&"deleted_branch".to_owned()),
             "a merged branch must be reclaimed; got {actions:?}"
         );
         assert!(!branch_exists(repo, &branch));
+    }
+
+    fn reclaim(repo: &Path, mol_id: &MoleculeId) -> Vec<String> {
+        let args = default_args(mol_id.as_str());
+        reclaim_merged_git_artifacts(repo, mol_id, None, None, &args, &mut Vec::new())
     }
 
     /// The 5eba anti-wipe guard, on the no-op path. `merged_at` is a stamp
@@ -11664,7 +11804,7 @@ mod tests {
         assert!(git(repo, &["checkout", "-q", "main"]).status.success());
         // Deliberately NOT merged.
 
-        let actions = reclaim_merged_git_artifacts(repo, &mol_id, None, None);
+        let actions = reclaim(repo, &mol_id);
 
         assert!(
             !actions.contains(&"deleted_branch".to_owned()),
@@ -11684,7 +11824,7 @@ mod tests {
         init_repo(repo);
 
         let mol_id = MoleculeId::new("cs-20260719-non1").unwrap();
-        assert!(reclaim_merged_git_artifacts(repo, &mol_id, None, None).is_empty());
+        assert!(reclaim(repo, &mol_id).is_empty());
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub mod done_authority;
 pub mod egress_delegate;
 // Every list of paths read from git, byte for byte.
 mod git_paths;
+// What git ignores in a worktree, copied before the worktree is removed.
+mod ignored_files;
 // The census of everywhere `cs` can put text in a worker's composer
 // (COSMON #26 residual).
 //
