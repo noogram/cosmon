@@ -11,7 +11,7 @@
 //! harvestable.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn cs() -> Command {
@@ -348,19 +348,12 @@ fn cs_done_if_completed_archives_a_legacy_merged_molecule() {
     );
 }
 
-/// The same sweep removes the worktree of a merged molecule, but only a clean
-/// one. A repository that hides untracked files from `git status` must not make
-/// it delete one: nothing else in this path would notice.
-#[test]
-fn the_sweep_keeps_a_worktree_with_an_untracked_file_git_does_not_show() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    let home = tmp.path().join("home");
+/// A merged molecule whose worktree and branch are still there, in `<tmp>/repo`.
+fn merged_with_a_worktree(tmp: &Path) -> (PathBuf, String, PathBuf) {
+    let repo = tmp.join("repo");
     fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(tmp.join("home")).unwrap();
     setup_repo(&repo);
-    git_ok(&repo, &["config", "status.showUntrackedFiles", "no"]);
-
     let id = nucleate_completed_no_branch(&repo);
     let branch = format!("feat/{id}");
     let worktree = repo.join(".worktrees").join(&id);
@@ -374,37 +367,134 @@ fn the_sweep_keeps_a_worktree_with_an_untracked_file_git_does_not_show() {
     git_ok(&worktree, &["commit", "-qm", "worker change"]);
     git_ok(&repo, &["merge", "-q", "--no-ff", "--no-edit", &branch]);
     make_legacy_merged(&repo.join(".cosmon/state"), &id, true);
+    (repo, id, worktree)
+}
+
+/// `cs done <flags>` on a repository of [`merged_with_a_worktree`].
+fn done(repo: &Path, id: &str, flags: &[&str]) -> std::process::Output {
+    let out = cs_isolated(repo)
+        .env("HOME", repo.parent().unwrap().join("home"))
+        .args(["--json", "done", id, "--no-auto-propel"])
+        .args(flags)
+        .output()
+        .expect("cs done");
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// The automatic entry of `cs done`, and what it answers.
+fn sweep(repo: &Path, id: &str) -> serde_json::Value {
+    let out = done(repo, id, &["--if-completed"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let said: serde_json::Value =
+        serde_json::from_str(stdout.trim().lines().last().unwrap_or("")).unwrap();
+    assert_eq!(said["outcome"], "already_merged", "{said}");
+    said
+}
+
+/// The same sweep removes the worktree of a merged molecule, but only a clean
+/// one. A repository that hides untracked files from `git status` must not make
+/// it delete one: nothing else in this path would notice.
+#[test]
+fn the_sweep_keeps_a_worktree_with_an_untracked_file_git_does_not_show() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, id, worktree) = merged_with_a_worktree(tmp.path());
+    git_ok(&repo, &["config", "status.showUntrackedFiles", "no"]);
     let notes = worktree.join("notes.md");
     fs::write(&notes, "nobody has read this\n").unwrap();
 
-    let sweep = || {
-        let out = cs_isolated(&repo)
-            .env("HOME", &home)
-            .args(["--json", "done", &id, "--if-completed", "--no-auto-propel"])
-            .output()
-            .expect("cs done --if-completed");
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(
-            out.status.success(),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let said: serde_json::Value =
-            serde_json::from_str(stdout.trim().lines().last().unwrap_or("")).unwrap();
-        assert_eq!(said["outcome"], "already_merged", "{said}");
-        said
-    };
-
-    let said = sweep();
+    let said = sweep(&repo, &id);
     assert!(notes.is_file(), "the untracked file was deleted: {said}");
     assert!(!said["reclaimed"].to_string().contains("removed_worktree"));
 
     // Without it, the same command removes the worktree.
     fs::remove_file(&notes).unwrap();
-    let said = sweep();
+    let said = sweep(&repo, &id);
     assert!(
         said["reclaimed"].to_string().contains("removed_worktree"),
         "{said}"
     );
     assert!(!worktree.exists());
+}
+
+/// The sweep copies nothing. It keeps a worktree whose ignored files would be
+/// lost and names the command that copies them.
+#[test]
+fn the_sweep_keeps_a_worktree_with_ignored_files_and_cs_done_copies_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, id, worktree) = merged_with_a_worktree(tmp.path());
+    fs::write(repo.join(".git/info/exclude"), "results/\n__pycache__/\n").unwrap();
+    fs::create_dir_all(worktree.join("results")).unwrap();
+    let result = worktree.join("results/run1.csv");
+    fs::write(&result, "a,b\n").unwrap();
+
+    let said = sweep(&repo, &id);
+    assert!(result.is_file(), "the ignored file was deleted: {said}");
+    assert_eq!(said["reclaimed"], serde_json::json!([]), "{said}");
+    let warnings = said["warnings"].to_string();
+    assert!(
+        warnings.contains("1 ignored file(s)") && warnings.contains(&format!("`cs done {id}`")),
+        "{said}"
+    );
+    let kept = repo
+        .join(".cosmon/state/fleets/default/molecules")
+        .join(&id)
+        .join("rescued-ignored");
+    assert!(!kept.exists(), "{said}");
+
+    done(&repo, &id, &[]);
+    assert!(!worktree.exists());
+    assert_eq!(
+        fs::read_to_string(kept.join("1/results/run1.csv")).unwrap(),
+        "a,b\n"
+    );
+}
+
+/// Control: a cache keeps no worktree.
+#[test]
+fn the_sweep_removes_a_worktree_whose_ignored_files_can_be_rebuilt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, id, worktree) = merged_with_a_worktree(tmp.path());
+    fs::write(repo.join(".git/info/exclude"), "__pycache__/\n").unwrap();
+    fs::create_dir_all(worktree.join("__pycache__")).unwrap();
+    fs::write(worktree.join("__pycache__/mod.pyc"), "code\n").unwrap();
+
+    let said = sweep(&repo, &id);
+    assert!(!worktree.exists(), "{said}");
+    assert!(said["reclaimed"].to_string().contains("removed_worktree"));
+}
+
+/// `--dry-run` also holds for the sweep: it used to remove the worktree.
+#[test]
+fn a_dry_run_of_the_sweep_removes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, id, worktree) = merged_with_a_worktree(tmp.path());
+    fs::write(repo.join(".git/info/exclude"), "results/\n").unwrap();
+    let state = repo
+        .join(".cosmon/state/fleets/default/molecules")
+        .join(&id);
+    let record = fs::read_to_string(state.join("state.json")).unwrap();
+
+    let plan = |said: &std::process::Output| String::from_utf8_lossy(&said.stdout).into_owned();
+    let said = plan(&done(&repo, &id, &["--if-completed", "--dry-run"]));
+    assert!(worktree.join("work.md").is_file(), "{said}");
+    assert!(said.contains("remove worktree"), "{said}");
+
+    fs::create_dir_all(worktree.join("results")).unwrap();
+    fs::write(worktree.join("results/run1.csv"), "a,b\n").unwrap();
+    let said = plan(&done(&repo, &id, &["--if-completed", "--dry-run"]));
+    assert!(worktree.join("results/run1.csv").is_file(), "{said}");
+    assert!(
+        said.contains("1 ignored file(s)") && !said.contains("remove worktree"),
+        "the sweep would keep it: {said}"
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("state.json")).unwrap(),
+        record
+    );
 }
