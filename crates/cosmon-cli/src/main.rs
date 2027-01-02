@@ -338,7 +338,11 @@ enum Command {
     /// moves by a compare-and-swap fast-forward to the train tip, after every
     /// check passed; the lock is released, then each member is closed by
     /// `cs done <id> --expect-head <head>`. A rerun after a kill skips the
-    /// landing and closes only the members still open.
+    /// landing and closes only the members still open or left half closed.
+    ///
+    /// The checks include the guards `cs done` runs before its merge, for each
+    /// member over its own commits. `[hooks] pre_done` is not one of them: it
+    /// runs when each member is closed, after the base has moved.
     #[command(after_help = cmd::examples::LAND_TRAIN)]
     LandTrain(cmd::land_train::Args),
 

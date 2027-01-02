@@ -2074,3 +2074,418 @@ fn a_train_moving_a_file_out_of_the_shell_surface_is_refused() {
     t.assert_refused_naming(&t.check(), FORMULA, &base);
     t.assert_refused_naming(&t.land(), FORMULA, &base);
 }
+
+// The guards `cs done` runs before its merge. In a train the base moves before
+// any member is closed, so each of them has to be answered before that move.
+
+/// The train of two members whose branches are ready, in that order.
+fn assemble(fx: Fixture, a: String, b: String, ha: String, hb: String) -> Train {
+    let base = rev(&fx.repo, "main");
+    fx.merge_member_into_train(&a);
+    fx.merge_member_into_train(&b);
+    let tip = rev(&fx.repo, "train");
+    Train {
+        fx,
+        a,
+        b,
+        ha,
+        hb,
+        base,
+        tip,
+    }
+}
+
+/// A train whose first member adds `a.txt` and whose second, nucleated with
+/// `extra`, writes `file`.
+fn train_with_second_member(fx: Fixture, extra: &[&str], file: &str) -> Train {
+    let a = fx.completed_molecule("member a");
+    let b = fx.nucleate("member b", extra);
+    fx.complete(&b);
+    let ha = fx.commit_on_branch(&a, "main", "a.txt", "a\n");
+    let hb = fx.commit_on_branch(&b, "main", file, "b\n");
+    assemble(fx, a, b, ha, hb)
+}
+
+/// A train whose second member's commit carries the git identity `name`,
+/// `email`. The fixture's operator is `Test <test@example.com>`.
+fn train_with_second_author(fx: Fixture, name: &str, email: &str) -> Train {
+    let a = fx.completed_molecule("member a");
+    let b = fx.completed_molecule("member b");
+    let ha = fx.commit_on_branch(&a, "main", "a.txt", "a\n");
+    git_ok(&fx.repo, &["config", "user.name", name]);
+    git_ok(&fx.repo, &["config", "user.email", email]);
+    let hb = fx.commit_on_branch(&b, "main", "b.txt", "b\n");
+    git_ok(&fx.repo, &["config", "user.name", "Test"]);
+    git_ok(&fx.repo, &["config", "user.email", "test@example.com"]);
+    assemble(fx, a, b, ha, hb)
+}
+
+/// Everything a refusal must leave alone: refs, index, checkout, members.
+fn landing_state(t: &Train) -> Vec<String> {
+    let repo = &t.fx.repo;
+    vec![
+        git_ok(repo, &["for-each-ref"]),
+        git_ok(repo, &["ls-files", "--stage"]),
+        git_ok(repo, &["status", "--porcelain"]),
+        t.fx.state(&t.a).to_string(),
+        t.fx.state(&t.b).to_string(),
+    ]
+}
+
+/// `--check` and the landing both refuse `member` with exit `code`, name it
+/// and every one of `needles`, and change nothing. `cs done` answers the same
+/// branch with the same code.
+fn assert_guard_refuses(t: &Train, member: &str, code: i32, needles: &[&str]) {
+    let before = landing_state(t);
+    for out in [t.check(), t.land()] {
+        t.assert_refused_naming(&out, member, &t.base);
+        let text = combined(&out);
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        for needle in needles {
+            assert!(text.contains(needle), "must name `{needle}`: {text}");
+        }
+        assert_eq!(landing_state(t), before, "a refusal changes nothing");
+    }
+    let serial =
+        t.fx.cs()
+            .args(["done", member, "--no-auto-propel"])
+            .output();
+    let serial = serial.unwrap();
+    assert_eq!(serial.status.code(), Some(code), "{}", combined(&serial));
+}
+
+/// `--check` passes, then the train lands and closes both members. Returns
+/// what the two commands wrote.
+fn assert_checks_and_lands(t: &Train) -> [String; 2] {
+    let check = t.check();
+    assert!(check.status.success(), "{}", combined(&check));
+    let landed = t.land();
+    assert!(landed.status.success(), "{}", combined(&landed));
+    assert_eq!(rev(&t.fx.repo, "main"), t.tip);
+    assert!(t.fx.is_closed(&t.a) && t.fx.is_closed(&t.b));
+    [combined(&check), combined(&landed)]
+}
+
+#[test]
+fn a_member_changing_its_protected_path_is_refused() {
+    let fx = Fixture::new("", false);
+    let t = train_with_second_member(fx, &["--protect", "base.txt"], "base.txt");
+    assert_guard_refuses(&t, &t.b, 78, &["protected_path_modified", "base.txt"]);
+}
+
+#[test]
+fn a_member_leaving_its_protected_path_alone_lands() {
+    let fx = Fixture::new("", false);
+    let t = train_with_second_member(fx, &["--protect", "base.txt"], "b.txt");
+    assert_checks_and_lands(&t);
+}
+
+/// The second member was built on the first, which had already changed the
+/// path. The protection binds the worker of the member that declares it, so
+/// that change is not charged to it. Serial `cs done` answers the same: the
+/// path changed on the base, not on the branch.
+#[test]
+fn a_protected_path_changed_by_an_earlier_member_is_not_charged_to_a_later_one() {
+    let fx = Fixture::new("", false);
+    let a = fx.completed_molecule("member a");
+    let b = fx.nucleate("member b", &["--protect", "base.txt"]);
+    fx.complete(&b);
+    let ha = fx.commit_on_branch(&a, "main", "base.txt", "changed by a\n");
+    let hb = fx.commit_on_branch(&b, &ha, "b.txt", "b\n");
+    let t = assemble(fx, a, b, ha, hb);
+    assert_checks_and_lands(&t);
+}
+
+/// The whole train leaves the protected path as it was. The member that
+/// changed it is refused all the same, as it would be by its own `cs done`.
+#[test]
+fn a_protected_path_restored_by_a_later_member_is_still_refused() {
+    let fx = Fixture::new("", false);
+    let a = fx.nucleate("member a", &["--protect", "base.txt"]);
+    fx.complete(&a);
+    let b = fx.completed_molecule("member b");
+    let ha = fx.commit_on_branch(&a, "main", "base.txt", "changed by a\n");
+    let hb = fx.commit_on_branch(&b, &ha, "base.txt", "base\n");
+    let t = assemble(fx, a, b, ha, hb);
+    assert_eq!(
+        git_ok(&t.fx.repo, &["diff", "--name-only", &t.base, &t.tip]),
+        ""
+    );
+    assert_guard_refuses(&t, &t.a, 78, &["protected_path_modified", "base.txt"]);
+}
+
+const STRICT_SCOPE: &str = "[scope_guard]\nstrict = true\n";
+const DOCS_ONLY: [&str; 2] = ["--var", "scope_allow=docs/**"];
+
+#[test]
+fn a_member_leaving_a_strict_scope_is_refused() {
+    let fx = Fixture::new(STRICT_SCOPE, false);
+    let t = train_with_second_member(fx, &DOCS_ONLY, "b.txt");
+    assert_guard_refuses(&t, &t.b, 1, &["scope-guard", "b.txt"]);
+}
+
+#[test]
+fn a_member_inside_a_strict_scope_lands() {
+    let fx = Fixture::new(STRICT_SCOPE, false);
+    let t = train_with_second_member(fx, &DOCS_ONLY, "docs/b.txt");
+    assert_checks_and_lands(&t);
+}
+
+/// The default scope guard warns. The warning says which member it is about,
+/// which the closures after the landing could no longer tell.
+#[test]
+fn an_advisory_scope_warning_names_the_member_and_the_train_lands() {
+    let fx = Fixture::new("", false);
+    let t = train_with_second_member(fx, &DOCS_ONLY, "b.txt");
+    for text in assert_checks_and_lands(&t) {
+        let warned: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("scope-guard:"))
+            .collect();
+        assert_eq!(warned.len(), 1, "one member, one warning: {text}");
+        assert!(
+            warned[0].starts_with("⚠ ") && warned[0].contains(&t.b),
+            "{text}"
+        );
+        assert!(text.contains("Out-of-scope changes:\n  b.txt\n"), "{text}");
+    }
+}
+
+#[test]
+fn a_member_inside_an_advisory_scope_lands_without_a_warning() {
+    let fx = Fixture::new("", false);
+    let t = train_with_second_member(fx, &DOCS_ONLY, "docs/b.txt");
+    for text in assert_checks_and_lands(&t) {
+        assert!(!text.contains("scope-guard"), "{text}");
+    }
+}
+
+const PUBLISH_CODEBOOK: &str = "[publish_identity]\nallowed_emails = [\"test@example.com\"]\n";
+
+#[test]
+fn a_member_publishing_a_foreign_identity_is_refused() {
+    let fx = Fixture::new(PUBLISH_CODEBOOK, false);
+    let t = train_with_second_author(fx, "Test", "private@example.org");
+    assert_guard_refuses(&t, &t.b, 1, &["publish-identity", "private@example.org"]);
+}
+
+#[test]
+fn members_with_an_allowed_identity_land() {
+    let t = happy_train(Fixture::new(PUBLISH_CODEBOOK, false));
+    assert_checks_and_lands(&t);
+}
+
+const ATTRIBUTION: &str = "[attribution]\npublic_name = \"Maker\"\n";
+
+#[test]
+fn a_member_with_the_maker_in_the_author_slot_is_refused() {
+    let fx = Fixture::new(ATTRIBUTION, false);
+    let t = train_with_second_author(fx, "Maker", "test@example.com");
+    let commit = &t.hb[..12];
+    assert_guard_refuses(&t, &t.b, 1, &["Maker <test@example.com>", commit]);
+}
+
+#[test]
+fn members_authored_by_the_operator_land() {
+    let t = happy_train(Fixture::new(ATTRIBUTION, false));
+    assert_checks_and_lands(&t);
+}
+
+/// A train whose second member is tagged `security:high` once the train is
+/// built. Tagged earlier and without its verdict, the member has no merge
+/// message: `cs done --print-merge-message` already refuses it.
+fn train_with_a_late_security_tag() -> Train {
+    let t = happy_train(Fixture::new("", false));
+    let mut tag = t.fx.cs();
+    let out = tag.args(["tag", &t.b, "--add", "security:high"]).output();
+    let out = out.unwrap();
+    assert!(out.status.success(), "cs tag failed: {}", combined(&out));
+    t
+}
+
+#[test]
+fn a_security_member_without_its_review_verdict_is_refused() {
+    let t = train_with_a_late_security_tag();
+    assert_guard_refuses(&t, &t.b, 1, &["review-verdict.md"]);
+}
+
+#[test]
+fn a_security_member_with_its_review_verdict_lands() {
+    let t = train_with_a_late_security_tag();
+    let review = t.fx.repo.join(".cosmon/state/molecules").join(&t.b);
+    fs::create_dir_all(&review).unwrap();
+    fs::write(review.join("review-verdict.md"), "verdict: approved\n").unwrap();
+    assert_checks_and_lands(&t);
+}
+
+const REMOTE_BLOCKLIST: &str =
+    "[git_remote_blocklist]\nforbidden_substrings = [\"example.org/mirror\"]\n";
+
+/// The remotes belong to the repository, so this refusal names no member.
+#[test]
+fn a_forbidden_remote_refuses_the_train_before_it_lands() {
+    let t = happy_train(Fixture::new(REMOTE_BLOCKLIST, false));
+    let url = "https://example.org/mirror.git";
+    git_ok(&t.fx.repo, &["remote", "add", "mirror", url]);
+    let before = landing_state(&t);
+    t.assert_refused_naming(&t.check(), url, &t.base);
+    t.assert_refused_naming(&t.land(), url, &t.base);
+    assert_eq!(landing_state(&t), before);
+}
+
+#[test]
+fn a_remote_outside_the_blocklist_lets_the_train_land() {
+    let t = happy_train(Fixture::new(REMOTE_BLOCKLIST, false));
+    let url = "https://example.org/allowed.git";
+    git_ok(&t.fx.repo, &["remote", "add", "allowed", url]);
+    assert_checks_and_lands(&t);
+}
+
+/// `pre_done` still runs at each closure, after the base has moved. Both
+/// commands say so beforehand, and the closure it refuses no longer claims
+/// that nothing was merged.
+#[test]
+fn a_pre_done_refusal_after_the_landing_says_the_branch_is_on_the_base() {
+    const NOT_MERGED: &str = "not merged, nothing torn down";
+    let t = happy_train(Fixture::new("[hooks]\npre_done = \"exit 9\"\n", false));
+    grant_train_trust(&t.fx);
+    let refuse_closure = |json: bool| {
+        let mut cmd = t.fx.cs();
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.args(["done", &t.a, "--no-auto-propel"]).output();
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let merged = |stdout: &str| {
+        let line = stdout.lines().last().unwrap();
+        let report: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(report["outcome"], "pre_done_refused");
+        report["merged"].clone()
+    };
+
+    // Before the landing the old wording is right, and stays.
+    assert!(refuse_closure(false).contains(NOT_MERGED));
+    assert_eq!(merged(&refuse_closure(true)), false);
+
+    let check = t.check();
+    let text = combined(&check);
+    assert!(check.status.success(), "{text}");
+    assert!(
+        text.contains("`[hooks] pre_done` is not part of these checks"),
+        "{text}"
+    );
+
+    let landed = t.land();
+    let text = combined(&landed);
+    assert_eq!(landed.status.code(), Some(1), "{text}");
+    assert_eq!(rev(&t.fx.repo, "main"), t.tip, "the base has moved");
+    assert!(!t.fx.is_closed(&t.a) && !t.fx.is_closed(&t.b));
+    assert!(
+        text.contains("`[hooks] pre_done` is not part of these checks"),
+        "{text}"
+    );
+    assert!(!text.contains(NOT_MERGED), "{text}");
+    assert!(
+        text.contains("already on main, nothing torn down"),
+        "{text}"
+    );
+    assert_eq!(merged(&refuse_closure(true)), true);
+}
+
+/// A closure that stops between the `merged_at` stamp and the teardown leaves
+/// a member half closed. An uncommitted file in the member's worktree stops it
+/// there: `cs done` looks at the worktree only when it is about to remove it.
+#[test]
+fn a_rerun_finishes_a_member_whose_closure_stopped_after_the_stamp() {
+    let t = happy_train(Fixture::new("", false));
+    let worktree = t.fx.repo.join(".worktrees").join(&t.b);
+    let branch = format!("feat/{}", t.b);
+    let path = worktree.to_str().unwrap();
+    git_ok(&t.fx.repo, &["worktree", "add", "-q", path, &branch]);
+    fs::write(worktree.join("b.txt"), "not committed\n").unwrap();
+
+    let stopped = t.land();
+    let text = combined(&stopped);
+    assert_eq!(stopped.status.code(), Some(1), "{text}");
+    assert!(text.contains("uncommitted changes"), "{text}");
+    let merged_at = t.fx.state(&t.b)["merged_at"].clone();
+    assert!(!merged_at.is_null(), "stopped after the stamp: {text}");
+    assert!(worktree.exists() && rev(&t.fx.repo, &branch) == t.hb);
+
+    git_ok(&worktree, &["checkout", "-q", "--", "b.txt"]);
+    let rerun = t.land();
+    let text = combined(&rerun);
+    assert!(rerun.status.success(), "{text}");
+    assert!(!worktree.exists(), "the worktree must be gone: {text}");
+    let left = git(&t.fx.repo, &["rev-parse", "--verify", "-q", &branch]);
+    assert!(!left.status.success(), "the branch must be gone: {text}");
+    assert_eq!(t.fx.state(&t.b)["merged_at"], merged_at);
+    assert!(
+        text.contains("closed 1 member(s), 1 already closed"),
+        "{text}"
+    );
+
+    // Control: once both are closed, a rerun closes neither again.
+    let again = t.land();
+    let text = combined(&again);
+    assert!(again.status.success(), "{text}");
+    assert!(
+        text.contains("closed 0 member(s), 2 already closed"),
+        "{text}"
+    );
+}
+
+const BUILD: &str = "scripts/build.sh";
+
+/// A trusted galaxy whose build script carries the git attribute `attribute`.
+fn galaxy_with_attributed_script(attribute: &str) -> Fixture {
+    let config = format!("[gates]\nbuild_command = \"sh {BUILD}\"\n");
+    let fx = Fixture::new(&config, true);
+    fs::create_dir(fx.repo.join("scripts")).unwrap();
+    fs::write(fx.repo.join(BUILD), "# $Format:%H$\nexit 0\n").unwrap();
+    let attributes = format!("{BUILD} {attribute}\n");
+    fs::write(fx.repo.join(".gitattributes"), attributes).unwrap();
+    git_ok(&fx.repo, &["add", "-A"]);
+    git_ok(&fx.repo, &["commit", "-qm", "add the build script"]);
+    grant_train_trust(&fx);
+    fx
+}
+
+/// `export-ignore` takes a file out of an archive, not out of the checkout the
+/// landing leaves behind.
+#[test]
+fn a_train_changing_an_export_ignored_script_is_refused() {
+    let fx = galaxy_with_attributed_script("export-ignore");
+    let t = train_with_second_member(fx, &[], BUILD);
+    t.assert_refused_naming(&t.check(), BUILD, &t.base);
+    t.assert_refused_naming(&t.land(), BUILD, &t.base);
+}
+
+#[test]
+fn a_train_leaving_an_export_ignored_script_alone_lands() {
+    let fx = galaxy_with_attributed_script("export-ignore");
+    let t = train_with_second_member(fx, &[], "b.txt");
+    assert_checks_and_lands(&t);
+}
+
+/// `export-subst` rewrites a file inside an archive. The grant is made from a
+/// checkout, which holds the file as it was committed.
+#[test]
+fn a_grant_over_an_export_subst_script_covers_the_train() {
+    const CHANGED: &str = "# $Format:%H$\nexit 0 # changed\n";
+    let fx = galaxy_with_attributed_script("export-subst");
+    let a = fx.completed_molecule("member a");
+    let b = fx.completed_molecule("member b");
+    let ha = fx.commit_on_branch(&a, "main", BUILD, CHANGED);
+    let hb = fx.commit_on_branch(&b, "main", "b.txt", "b\n");
+    let t = assemble(fx, a, b, ha, hb);
+    t.assert_refused_naming(&t.land(), BUILD, &t.base);
+
+    git_ok(&t.fx.repo, &["checkout", "-q", "--detach", &t.tip]);
+    grant_train_trust(&t.fx);
+    git_ok(&t.fx.repo, &["checkout", "-q", "main"]);
+    assert_checks_and_lands(&t);
+}

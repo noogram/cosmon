@@ -1748,7 +1748,7 @@ fn current_branch_name(repo_root: &Path) -> Option<String> {
 /// Substring matching (not regex) is intentional: the patterns are short,
 /// literal repository identifiers, and the matching rule must be obvious
 /// to a tired agent reading the error message at 3am.
-fn check_git_remote_blocklist(
+pub(crate) fn check_git_remote_blocklist(
     repo_root: &Path,
     blocklist: &GitRemoteBlocklistConfig,
 ) -> anyhow::Result<()> {
@@ -2286,20 +2286,20 @@ fn check_protected_paths(
 /// to a hard `cs done` abort. Unlike the anti-leak gates, an out-of-scope
 /// change is a quality/integrity signal, not a confidentiality breach, so the
 /// honest default warns rather than aborting a legitimate adjacent-file
-/// refactor.
+/// refactor. The warning is returned, for the caller to say whose it is.
 fn check_scope_guard(
     repo_root: &Path,
     branch: &str,
     base: &str,
     perimeter: &[String],
     strict: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     if perimeter.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let changed = git_diff_names(repo_root, &format!("{base}...{branch}"));
     if changed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     // Compile the declared perimeter into a matcher. A malformed glob is
@@ -2321,7 +2321,7 @@ fn check_scope_guard(
     let partition =
         cosmon_core::scope_guard::partition_changed_paths(&changed, |p| set.is_match(p));
     if partition.is_clean() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut msg = format!(
@@ -2351,7 +2351,128 @@ fn check_scope_guard(
          `strict = true` in `.cosmon/config.toml` to make an out-of-scope merge a hard\n\
          abort.\n",
     );
-    eprintln!("⚠ {msg}");
+    Ok(Some(msg))
+}
+
+/// The commits the guards before a merge read, named by their two ends.
+///
+/// Why not a branch and its base: `cs land-train` moves the base before any
+/// member is closed, and `<base>..<branch>` is empty from then on, so every
+/// guard would pass on nothing. `cs done` names the two branches. A train
+/// names, for each member, the train just before its merge and its pinned
+/// head, which are the same two commits a serial `cs done` would compare.
+pub(crate) struct GuardedRange<'a> {
+    /// What the commits are about to be merged into.
+    pub(crate) from: &'a str,
+    /// The last of the commits.
+    pub(crate) to: &'a str,
+    /// Whether `to` names a commit: a molecule may have no branch.
+    pub(crate) exists: bool,
+    /// Whether the caller merges the commits. `cs done --no-merge` does not,
+    /// and only the publish-identity and the scope guard then apply.
+    pub(crate) merging: bool,
+}
+
+/// Run the guards that read the commits of `mol` before they are merged, in
+/// order. Advice goes to `warn` as it comes; the first refusal is returned.
+///
+/// One function for both callers, so that a guard added here holds in a train
+/// as well.
+///
+/// # Errors
+///
+/// The refusal of the first guard the commits do not pass.
+pub(crate) fn check_branch_guards(
+    repo_root: &Path,
+    mol: &MoleculeData,
+    cfg: &ProjectConfig,
+    range: &GuardedRange<'_>,
+    protected_paths: &[String],
+    warn: &mut dyn FnMut(&str),
+) -> anyhow::Result<()> {
+    let (base, branch) = (range.from, range.to);
+    // 1b'. Range non-emptiness precondition (delib-20260717-194b, F5 / adversary
+    //      A6). Every range-scoped gate below scans `<base>..<branch>`. If base
+    //      MISresolves, that range is empty and every gate passes *vacuously* —
+    //      scanning nothing, disabling them all at once. Fail CLOSED: when the
+    //      branch is NOT already reachable from base (so it genuinely carries
+    //      unlanded work) yet `rev-list --count <base>..<branch>` is zero, the
+    //      base resolved to something unrelated. Refuse rather than let the
+    //      publish-identity gate and the author-slot assertion sleep through an
+    //      empty scan. A probe that could not run (`None`) is NOT treated as a
+    //      zero — only a genuine, git-reported zero-but-unmerged branch aborts.
+    if range.merging && range.exists && !is_branch_merged(repo_root, branch, base) {
+        if let Some(0) = rev_list_count(repo_root, base, branch) {
+            return Err(anyhow::anyhow!(
+                "cs done aborts: branch {branch} is not reachable from base \
+                 `{base}`, yet `git rev-list --count {base}..{branch}` \
+                 is 0 — the base branch misresolved and every range-scoped publish gate \
+                 would pass scanning an empty range (delib-20260717-194b, F5 / adversary \
+                 A6). Refusing to integrate on a vacuous range. Verify the base branch \
+                 (COSMON_BASE_BRANCH / origin/HEAD) and rerun `cs done` from the main \
+                 checkout."
+            ));
+        }
+    }
+
+    check_publish_identity_blocklist(repo_root, branch, base, &cfg.publish_identity)?;
+
+    // 1c''. Author-slot assertion (delib-20260717-194b, F4 — the load-bearing
+    //       backstop). The publish-identity blocklist above ships EMPTY in every
+    //       internal galaxy, so it catches nothing there. This assertion is
+    //       independent of that codebook (T3): it keys on the operator's own git
+    //       identity, resolved from the repo config, and demands that every
+    //       commit the merge would publish is operator-authored AND
+    //       operator-committed. The maker (Noogram) and the real adapter belong
+    //       ONLY on `Co-Authored-By:` trailers — never in the author slot. This
+    //       is the catch for the codex-author leak (P2): even when birth-time
+    //       identity pinning (F2/F3) silently no-ops (tmux boundary, config
+    //       precedence, a late amend), this post-facto scan closes the hole.
+    //
+    //       Gated on a configured `[attribution]` block: a galaxy that adopts
+    //       native attribution promises operator-authored feature commits, so
+    //       the invariant fires for it without asking it to fill a blocklist. A
+    //       zero-config galaxy stays byte-identical (F9). A configured galaxy
+    //       fails closed when operator identity cannot be resolved: silently
+    //       skipping would disable the assertion where it is needed most.
+    if range.merging && !cfg.attribution.is_empty() {
+        let operator = require_operator_identity(repo_root)?;
+        assert_operator_authored_commits(repo_root, base, branch, &operator)?;
+    }
+
+    // 1c'. Scope-guard (P3 of task-20260712-3819). When the molecule declared
+    //      a change-perimeter via `--var scope_allow=<globs>`, surface any
+    //      file the merge would introduce outside it. Advisory by default
+    //      (§8b), a hard abort under `[scope_guard] strict = true`. Inert when
+    //      the molecule declared no perimeter, so this is a zero-cost return
+    //      for every molecule that predates the knob.
+    let scope_perimeter = mol
+        .variables
+        .get(SCOPE_ALLOW_VAR)
+        .map(|raw| cosmon_core::scope_guard::parse_scope_perimeter(raw))
+        .unwrap_or_default();
+    let advice = check_scope_guard(
+        repo_root,
+        branch,
+        base,
+        &scope_perimeter,
+        cfg.scope_guard.strict,
+    )?;
+    if let Some(advice) = advice {
+        warn(&advice);
+    }
+
+    // 1c'''. Protected paths (issue #94). A molecule born with
+    //        `cs nucleate --protect <path>` declared reference inputs its
+    //        worker must not modify. Refuse, before the trunk lock and the
+    //        merge, a branch that changed any of them — unless the operator
+    //        overrides with `--allow-protected-change`. Unlike the scope guard
+    //        this is never advisory: a rewritten reference turns every later
+    //        validation against it into a tautology. The list is empty for
+    //        every molecule that declared nothing, which keeps this inert.
+    if range.merging && range.exists {
+        check_protected_paths(repo_root, branch, base, protected_paths)?;
+    }
     Ok(())
 }
 
@@ -3146,98 +3267,24 @@ fn run_with_remote_before_lock(
         }
     }
 
-    // 1b'. Range non-emptiness precondition (delib-20260717-194b, F5 / adversary
-    //      A6). Every range-scoped gate below scans `<base>..<branch>`. If base
-    //      MISresolves, that range is empty and every gate passes *vacuously* —
-    //      scanning nothing, disabling them all at once. Fail CLOSED: when the
-    //      branch is NOT already reachable from base (so it genuinely carries
-    //      unlanded work) yet `rev-list --count <base>..<branch>` is zero, the
-    //      base resolved to something unrelated. Refuse rather than let the
-    //      publish-identity gate and the author-slot assertion sleep through an
-    //      empty scan. A probe that could not run (`None`) is NOT treated as a
-    //      zero — only a genuine, git-reported zero-but-unmerged branch aborts.
-    if !args.no_merge
-        && branch_exists(&repo_root, &branch_name)
-        && !is_branch_merged(&repo_root, &branch_name, &base_branch)
-    {
-        if let Some(0) = rev_list_count(&repo_root, &base_branch, &branch_name) {
-            return Err(anyhow::anyhow!(
-                "cs done aborts: branch {branch_name} is not reachable from base \
-                 `{base_branch}`, yet `git rev-list --count {base_branch}..{branch_name}` \
-                 is 0 — the base branch misresolved and every range-scoped publish gate \
-                 would pass scanning an empty range (delib-20260717-194b, F5 / adversary \
-                 A6). Refusing to integrate on a vacuous range. Verify the base branch \
-                 (COSMON_BASE_BRANCH / origin/HEAD) and rerun `cs done` from the main \
-                 checkout."
-            ));
-        }
-    }
-
-    check_publish_identity_blocklist(
-        &repo_root,
-        &branch_name,
-        &base_branch,
-        &project_cfg.publish_identity,
-    )?;
-
-    // 1c''. Author-slot assertion (delib-20260717-194b, F4 — the load-bearing
-    //       backstop). The publish-identity blocklist above ships EMPTY in every
-    //       internal galaxy, so it catches nothing there. This assertion is
-    //       independent of that codebook (T3): it keys on the operator's own git
-    //       identity, resolved from the repo config, and demands that every
-    //       commit the merge would publish is operator-authored AND
-    //       operator-committed. The maker (Noogram) and the real adapter belong
-    //       ONLY on `Co-Authored-By:` trailers — never in the author slot. This
-    //       is the catch for the codex-author leak (P2): even when birth-time
-    //       identity pinning (F2/F3) silently no-ops (tmux boundary, config
-    //       precedence, a late amend), this post-facto scan closes the hole.
-    //
-    //       Gated on a configured `[attribution]` block: a galaxy that adopts
-    //       native attribution promises operator-authored feature commits, so
-    //       the invariant fires for it without asking it to fill a blocklist. A
-    //       zero-config galaxy stays byte-identical (F9). A configured galaxy
-    //       fails closed when operator identity cannot be resolved: silently
-    //       skipping would disable the assertion where it is needed most.
-    if !args.no_merge && !project_cfg.attribution.is_empty() {
-        let operator = require_operator_identity(&repo_root)?;
-        assert_operator_authored_commits(&repo_root, &base_branch, &branch_name, &operator)?;
-    }
-
-    // 1c'. Scope-guard (P3 of task-20260712-3819). When the molecule declared
-    //      a change-perimeter via `--var scope_allow=<globs>`, surface any
-    //      file the merge would introduce outside it. Advisory by default
-    //      (§8b), a hard abort under `[scope_guard] strict = true`. Inert when
-    //      the molecule declared no perimeter, so this is a zero-cost return
-    //      for every molecule that predates the knob.
-    let scope_perimeter = mol
-        .variables
-        .get(SCOPE_ALLOW_VAR)
-        .map(|raw| cosmon_core::scope_guard::parse_scope_perimeter(raw))
-        .unwrap_or_default();
-    check_scope_guard(
-        &repo_root,
-        &branch_name,
-        &base_branch,
-        &scope_perimeter,
-        project_cfg.scope_guard.strict,
-    )?;
-
-    // 1c'''. Protected paths (issue #94). A molecule born with
-    //        `cs nucleate --protect <path>` declared reference inputs its
-    //        worker must not modify. Refuse, before the trunk lock and the
-    //        merge, a branch that changed any of them — unless the operator
-    //        overrides with `--allow-protected-change`. Unlike the scope guard
-    //        this is never advisory: a rewritten reference turns every later
-    //        validation against it into a tautology. The list is empty for
-    //        every molecule that declared nothing, which keeps this inert.
     let protected_paths: &[String] = if args.allow_protected_change {
         &[]
     } else {
         &mol.protected_paths
     };
-    if !args.no_merge && branch_exists(&repo_root, &branch_name) {
-        check_protected_paths(&repo_root, &branch_name, &base_branch, protected_paths)?;
-    }
+    check_branch_guards(
+        &repo_root,
+        &mol,
+        &project_cfg,
+        &GuardedRange {
+            from: &base_branch,
+            to: &branch_name,
+            exists: branch_exists(&repo_root, &branch_name),
+            merging: !args.no_merge,
+        },
+        protected_paths,
+        &mut |advice: &str| eprintln!("⚠ {advice}"),
+    )?;
 
     // 1d. Pre-done gate — the blocking `[hooks] pre_done` hook
     //     (showroom delib-20260701-bfdf, torvalds D1).
@@ -3298,7 +3345,17 @@ fn run_with_remote_before_lock(
                         Some(short_detail(&format!("pre_done gate `{hook_cmd}` refused"))),
                         ContradictsStamp::No,
                     );
-                    report_pre_done_failure(ctx, &mol_id, hook_cmd, &e.to_string());
+                    // A train lands before its members are closed, so the
+                    // branch can be on the base already.
+                    let landed = is_branch_merged(&repo_root, &branch_name, &base_branch)
+                        && !branch_never_had_commits(&repo_root, &branch_name, &base_branch);
+                    report_pre_done_failure(
+                        ctx,
+                        &mol_id,
+                        hook_cmd,
+                        &e.to_string(),
+                        landed.then_some(base_branch.as_str()),
+                    );
                 })?;
             }
         }
@@ -8946,7 +9003,10 @@ fn reverse_dependency_closure(metadata: &CargoMetadata, seed: &BTreeSet<String>)
 /// Security-tagged work may only cross `done` with an explicit durable review
 /// verdict. The tag trigger is monotone in `ops::tag`, so a worker cannot
 /// evade this gate by removing `needs-review`, `security`, or `security:*`.
-fn require_security_review_verdict(state_dir: &Path, mol: &MoleculeData) -> anyhow::Result<()> {
+pub(crate) fn require_security_review_verdict(
+    state_dir: &Path,
+    mol: &MoleculeData,
+) -> anyhow::Result<()> {
     let review_required = mol.tags.iter().any(|tag| {
         tag.as_str() == "needs-review"
             || tag.as_str() == "security"
@@ -9245,13 +9305,23 @@ fn run_pre_done_hook(repo_root: &Path, hook_cmd: &str, mol_id: &MoleculeId) -> a
 /// the operator is never misled into believing work shipped. In `--json`
 /// mode it emits the same `{ok:false, merged:false, teardown:false}` shape
 /// as the merge-failure path, with `outcome: "pre_done_refused"`.
-fn report_pre_done_failure(ctx: &Context, mol_id: &MoleculeId, hook_cmd: &str, reason: &str) {
+///
+/// `landed_on` names the base when the branch is already on it, as after
+/// `cs land-train`: the refusal then stops the closure, not the landing, and
+/// `merged` is true.
+fn report_pre_done_failure(
+    ctx: &Context,
+    mol_id: &MoleculeId,
+    hook_cmd: &str,
+    reason: &str,
+    landed_on: Option<&str>,
+) {
     if ctx.json {
         let out = serde_json::json!({
             "command": "done",
             "molecule": mol_id.as_str(),
             "ok": false,
-            "merged": false,
+            "merged": landed_on.is_some(),
             "teardown": false,
             "outcome": "pre_done_refused",
             "hook": hook_cmd,
@@ -9259,7 +9329,11 @@ fn report_pre_done_failure(ctx: &Context, mol_id: &MoleculeId, hook_cmd: &str, r
         });
         println!("{}", serde_json::to_string(&out).unwrap_or_default());
     } else {
-        println!("❌ {mol_id} PRE-DONE GATE REFUSED — not merged, nothing torn down");
+        let merged = landed_on.map_or_else(
+            || "not merged".to_owned(),
+            |base| format!("the branch is already on {base}"),
+        );
+        println!("❌ {mol_id} PRE-DONE GATE REFUSED — {merged}, nothing torn down");
         println!("  hook: {hook_cmd}");
         for line in reason.lines() {
             println!("  {line}");

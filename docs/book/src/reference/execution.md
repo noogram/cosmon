@@ -241,7 +241,9 @@ SEE ALSO: cs complete (state transition only), cs tackle (counterpart).
 
 Land-train — land a gated train and close its members, or run `--check` before gating
 
-The train is built off-trunk by the operator: one `git merge --no-ff` per member, each with the message `cs done --print-merge-message` prints, merging the member's pinned head. Use `--check` to validate those pins and the train before gating. Under the trunk lock the base moves by a compare-and-swap fast-forward to the train tip, after every check passed; the lock is released, then each member is closed by `cs done <id> --expect-head <head>`. A rerun after a kill skips the landing and closes only the members still open.
+The train is built off-trunk by the operator: one `git merge --no-ff` per member, each with the message `cs done --print-merge-message` prints, merging the member's pinned head. Use `--check` to validate those pins and the train before gating. Under the trunk lock the base moves by a compare-and-swap fast-forward to the train tip, after every check passed; the lock is released, then each member is closed by `cs done <id> --expect-head <head>`. A rerun after a kill skips the landing and closes only the members still open or left half closed.
+
+The checks include the guards `cs done` runs before its merge, for each member over its own commits. `[hooks] pre_done` is not one of them: it runs when each member is closed, after the base has moved.
 
 **Usage:** `cs land-train [OPTIONS] --train-base <REV> --train-tip <REV> --member <ID=HEAD>`
 
@@ -263,7 +265,11 @@ appends are tolerated; pass the text with -m "$(...)", not -F, so a sign-off
 hook sees what it sees for `cs done`); each member is Completed and its branch
 is still at its pinned head; each local blocker is merged or earlier in the
 train; `[harvest_authority] required` is false; a shell-surface change is covered
-by a trust grant; and the checkout permits the fast-forward.
+by a trust grant; and the checkout permits the fast-forward. Each member's own
+commits also pass the guards `cs done` runs before its merge: security review
+verdict, publish identity, operator authorship, `scope_allow`, protected paths.
+`[hooks] pre_done` is not checked: it runs when each member is closed, after the
+base has moved, and a refusal there leaves the train landed.
 
 `--check` leaves refs, the index, the working tree and Cosmon state in place.
 Landing checks again under the trunk lock. The base then moves by
