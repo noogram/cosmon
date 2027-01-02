@@ -329,6 +329,9 @@ killed during the gate, or whose refused merge it could not undo.
   Such a range can hold files of other molecules that no gate checks. The refusal
   then says to declare an `integrity_command` that checks the whole tree, which
   is the first rung of the cascade.
+- **Confidentiality scan.** It comes after the cascade, over the same range
+  (ADR-128, amendment of 2027-01-02). A merge it refuses stays on the base
+  without a passed gate, so the next run owes both again.
 - **Gate passed, closure missing.** A run that died between the two is finished
   without a second gate; the hook it had not reached runs.
 - **Limits.** A landing by hand after a `cs done` that died before it merged gets
