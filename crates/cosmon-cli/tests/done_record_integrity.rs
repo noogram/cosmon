@@ -223,7 +223,8 @@ impl Galaxy {
             &mission.branch,
             mission.worktree.to_str().unwrap(),
         ]);
-        fs::write(mission.worktree.join("worker.txt"), "worker\n").unwrap();
+        // Its own content: a second mission starts from a base that holds the first.
+        fs::write(mission.worktree.join("worker.txt"), &mission.id).unwrap();
         for args in [&["add", "worker.txt"][..], &["commit", "-qm", "worker"]] {
             let out = self.git_in(&mission.worktree, args);
             assert!(out.status.success(), "git {args:?}: {}", combined(&out));
