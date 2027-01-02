@@ -53,6 +53,9 @@ fn cs_isolated(repo: &Path) -> Command {
     let mut cmd = cs();
     cmd.env("COSMON_STATE_DIR", &state_dir)
         .env("COSMON_CONFIG", &config_path)
+        // A cargo configuration may send build files to a shared cache. The
+        // gate's `cargo check` must leave nothing outside this repository.
+        .env("CARGO_BUILD_BUILD_DIR", repo.join("target"))
         .current_dir(&state_dir);
     cmd
 }
@@ -2084,4 +2087,90 @@ fn an_owed_gate_that_cannot_check_a_file_names_a_way_out_that_works() {
     .unwrap();
     let closed = done();
     assert!(closed.status.success(), "{}", all_output(&closed));
+}
+
+/// The worker moves a module from `app` to `lib` and leaves `mod` behind in
+/// `app`. Only `app` is broken, so the gate refuses only if it looks at the
+/// crate that lost the file and not just at the one that gained it.
+#[test]
+fn a_module_moved_between_crates_puts_the_crate_it_left_through_the_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo, None);
+    git_ok(repo, &["config", "diff.renames", "true"]);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("app/src/lib.rs"), "pub mod moved;\n").unwrap();
+    fs::write(repo.join("app/src/moved.rs"), "pub fn moved() {}\n").unwrap();
+    fs::create_dir_all(repo.join("lib/src")).unwrap();
+    fs::write(
+        repo.join("lib/Cargo.toml"),
+        "[package]\nname = \"done-gate-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("lib/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let mol_id = nucleate_terminal(repo);
+    git_ok(repo, &["add", "lib"]);
+    let (branch, _) = stage_clean_merge(repo, &mol_id);
+    git_ok(repo, &["checkout", "-q", &branch]);
+    git_ok(repo, &["mv", "app/src/moved.rs", "lib/src/moved.rs"]);
+    fs::write(repo.join("lib/src/lib.rs"), "pub mod moved;\n").unwrap();
+    git_ok(repo, &["commit", "-qam", "move the module to lib"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .output()
+        .expect("cs done");
+    let text = all_output(&out);
+    assert!(
+        !out.status.success(),
+        "app no longer compiles, so the merge must be refused: {text}"
+    );
+    assert!(
+        text.contains("cargo check") && text.contains("done-gate-fixture"),
+        "the gate must be what refused, on the crate that lost the file: {text}"
+    );
+    assert!(
+        !git(repo, &["cat-file", "-e", "main:lib/src/moved.rs"])
+            .status
+            .success(),
+        "the merge must be undone: {text}"
+    );
+}
+
+/// Renaming a crate removes every source of its old directory. Those sources
+/// belong to no crate any more, which must not read as a crate left unchecked.
+#[test]
+fn a_renamed_crate_still_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    setup_repo(repo, None);
+    let mol_id = nucleate_terminal(repo);
+    let (branch, _) = stage_clean_merge(repo, &mol_id);
+    git_ok(repo, &["checkout", "-q", &branch]);
+    git_ok(repo, &["mv", "app", "application"]);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"application\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    git_ok(repo, &["commit", "-qam", "rename the crate"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
+
+    let out = cs_isolated(repo)
+        .args(["done", &mol_id, "--no-auto-propel"])
+        .output()
+        .expect("cs done");
+    let text = all_output(&out);
+    assert!(out.status.success(), "a renamed crate must land: {text}");
+    assert!(
+        git(repo, &["cat-file", "-e", "main:application/src/lib.rs"])
+            .status
+            .success(),
+        "{text}"
+    );
 }

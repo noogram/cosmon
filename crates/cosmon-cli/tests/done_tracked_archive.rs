@@ -3,7 +3,7 @@
 //! A tracked archive must not leave the next sibling harvest with a dirty index.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,7 @@ fn cs(repo: &Path, args: &[&str]) -> Output {
         .expect("spawn cs")
 }
 
-fn terminal_molecule(repo: &Path) -> String {
+fn nucleate(repo: &Path) -> String {
     let out = cs(
         repo,
         &[
@@ -63,23 +63,48 @@ fn terminal_molecule(repo: &Path) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("nucleate JSON");
-    let id = value["id"].as_str().expect("molecule id").to_owned();
-    let out = cs(repo, &["collapse", &id, "--reason", "fixture"]);
+    value["id"].as_str().expect("molecule id").to_owned()
+}
+
+/// End a molecule with `cs complete` or `cs collapse`, which writes its archive.
+fn end(repo: &Path, how: &str, id: &str) {
+    let out = cs(repo, &[how, id, "--reason", "fixture"]);
     assert!(
         out.status.success(),
-        "collapse: {}",
+        "{how}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn terminal_molecule(repo: &Path) -> String {
+    let id = nucleate(repo);
+    end(repo, "collapse", &id);
     id
+}
+
+fn init_git(repo: &Path) {
+    git_ok(repo, &["init", "-q", "-b", "main"]);
+    git_ok(repo, &["config", "user.name", "cosmon"]);
+    git_ok(repo, &["config", "user.email", "cosmon@example.invalid"]);
+    git_ok(repo, &["config", "commit.gpgsign", "false"]);
+}
+
+/// Give a molecule a branch with one commit.
+fn worker_commit(repo: &Path, id: &str, file: &str) {
+    git_ok(
+        repo,
+        &["checkout", "-q", "-b", &format!("feat/{id}"), "main"],
+    );
+    fs::write(repo.join(file), id).expect("worker file");
+    git_ok(repo, &["add", file]);
+    git_ok(repo, &["commit", "-qm", "worker output"]);
+    git_ok(repo, &["checkout", "-q", "main"]);
 }
 
 fn tracked_archive_fixture() -> (tempfile::TempDir, String, String) {
     let tmp = tempfile::tempdir().expect("temp repo");
     let repo = tmp.path();
-    git_ok(repo, &["init", "-q", "-b", "main"]);
-    git_ok(repo, &["config", "user.name", "cosmon"]);
-    git_ok(repo, &["config", "user.email", "cosmon@example.invalid"]);
-    git_ok(repo, &["config", "commit.gpgsign", "false"]);
+    init_git(repo);
 
     let cosmon = repo.join(".cosmon");
     fs::create_dir_all(cosmon.join("state/archive/events")).expect("archive dir");
@@ -136,11 +161,7 @@ fn tracked_archive_fixture() -> (tempfile::TempDir, String, String) {
     let a = terminal_molecule(repo);
     let b = terminal_molecule(repo);
     for (id, file) in [(&a, "a.txt"), (&b, "b.txt")] {
-        git_ok(repo, &["checkout", "-q", "-b", &format!("feat/{id}")]);
-        fs::write(repo.join(file), id).expect("worker file");
-        git_ok(repo, &["add", file]);
-        git_ok(repo, &["commit", "-qm", "worker output"]);
-        git_ok(repo, &["checkout", "-q", "main"]);
+        worker_commit(repo, id, file);
     }
 
     (tmp, a, b)
@@ -283,4 +304,189 @@ fn sibling_harvest_cannot_enter_trunk_during_post_harvest_commit() {
     );
     let retry = cs(repo, &["--json", "done", &b, "--no-auto-propel"]);
     assert!(retry.status.success(), "sibling retry: {retry:?}");
+}
+
+/// A galaxy as `cs init` makes it, with nothing configured, committed.
+fn initialised_galaxy() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("galaxy");
+    fs::create_dir(&repo).expect("galaxy dir");
+    init_git(&repo);
+    let init = Command::new(env!("CARGO_BIN_EXE_cs"))
+        .args(["--json", "init"])
+        .arg(&repo)
+        .arg("--yes")
+        .current_dir(&repo)
+        .env_remove("COSMON_STATE_DIR")
+        .env_remove("COSMON_CONFIG")
+        .env_remove("COSMON_PARENT_MOL_ID")
+        .env_remove("COSMON_MOL_DIR")
+        .output()
+        .expect("spawn cs init");
+    assert!(
+        init.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "-qm", "base"]);
+    (tmp, repo)
+}
+
+fn land(repo: &Path, id: &str) {
+    let done = cs(repo, &["done", id, "--no-auto-propel"]);
+    assert!(
+        done.status.success(),
+        "done {id}: stdout={} stderr={}",
+        String::from_utf8_lossy(&done.stdout),
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+/// The first molecule answers in `réponse.md`, which its archive keeps. The
+/// second must land, with that file committed and nothing left in the checkout.
+fn a_molecule_lands_after_an_accented_response(first_is_harvested: bool) {
+    let (_tmp, repo) = initialised_galaxy();
+    let first = nucleate(&repo);
+    let second = nucleate(&repo);
+    worker_commit(&repo, &first, "a.txt");
+    worker_commit(&repo, &second, "b.txt");
+    let responses = repo
+        .join(".cosmon/state/fleets/default/molecules")
+        .join(&first)
+        .join("responses");
+    fs::create_dir_all(&responses).expect("responses dir");
+    fs::write(responses.join("r\u{e9}ponse.md"), "oui\n").expect("response");
+
+    if first_is_harvested {
+        end(&repo, "complete", &first);
+        land(&repo, &first);
+    } else {
+        end(&repo, "collapse", &first);
+    }
+    end(&repo, "complete", &second);
+    land(&repo, &second);
+
+    let listed = git(
+        &repo,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "main",
+            "--",
+            ".cosmon/state/archive",
+        ],
+    );
+    assert!(listed.status.success());
+    let listed = String::from_utf8(listed.stdout).expect("UTF-8 names");
+    let archived: Vec<&str> = listed
+        .split('\0')
+        .filter(|path| path.contains("/responses/"))
+        .collect();
+    // A file system may store the accent in another form than the one written,
+    // so the whole name is not compared.
+    assert!(
+        matches!(archived[..], [path] if path.ends_with("ponse.md") && !path.is_ascii()),
+        "the accented response must be committed: {archived:?}"
+    );
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(status.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        "",
+        "the checkout must be clean"
+    );
+}
+
+#[test]
+fn a_harvested_molecule_with_an_accented_response_does_not_block_the_next() {
+    a_molecule_lands_after_an_accented_response(true);
+}
+
+#[test]
+fn a_collapsed_molecule_with_an_accented_response_does_not_block_the_next() {
+    a_molecule_lands_after_an_accented_response(false);
+}
+
+/// Everything the index records: mode, content and stage of each path.
+fn index_of(repo: &Path) -> String {
+    let out = git(repo, &["ls-files", "--stage", "-z"]);
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).replace('\0', "\n")
+}
+
+/// Make the state flush of `cs done` fail because of `cause`: the base has not
+/// moved, and the index is the one the operator left.
+fn a_refused_flush_leaves_the_index(cause: impl FnOnce(&Path)) {
+    let (tmp, id, _) = tracked_archive_fixture();
+    let repo = tmp.path();
+    // The operator staged one change outside the state and one inside, then
+    // went on editing the second: neither version of it may be lost.
+    let note = ".cosmon/state/archive/note.md";
+    fs::write(repo.join("base.txt"), "staged\n").expect("edit");
+    fs::write(repo.join(note), "staged\n").expect("note");
+    git_ok(repo, &["add", "base.txt", note]);
+    fs::write(repo.join(note), "edited later\n").expect("later edit");
+    cause(repo);
+    let index = index_of(repo);
+    let base = git(repo, &["rev-parse", "main"]).stdout;
+
+    let done = cs(repo, &["done", &id, "--no-auto-propel"]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&done.stdout),
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(
+        !done.status.success() && text.contains("flush state dir before merge failed"),
+        "fixture: the flush must be what fails: {text}"
+    );
+    assert_eq!(index_of(repo), index, "the index moved: {text}");
+    assert_eq!(
+        git(repo, &["rev-parse", "main"]).stdout,
+        base,
+        "the base moved: {text}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(note)).expect("note"),
+        "edited later\n"
+    );
+}
+
+/// The last of several new files cannot be added: git refuses a repository
+/// without a commit, whoever runs it.
+#[test]
+fn a_flush_refused_on_its_last_file_leaves_the_index_as_it_was() {
+    a_refused_flush_leaves_the_index(|repo| {
+        let embedded = repo.join(".cosmon/state/archive/zz");
+        fs::create_dir(&embedded).expect("embedded repository");
+        git_ok(&embedded, &["init", "-q"]);
+    });
+}
+
+/// Every file can be added and the commit is refused.
+#[cfg(unix)]
+#[test]
+fn a_flush_refused_by_a_hook_leaves_the_index_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    a_refused_flush_leaves_the_index(|repo| {
+        let hooks = repo.join(".git/refusing-hooks");
+        fs::create_dir(&hooks).expect("hooks dir");
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("hook");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("executable hook");
+        let hooks = hooks.to_str().expect("UTF-8 path");
+        git_ok(repo, &["config", "core.hooksPath", hooks]);
+    });
+}
+
+/// Another git command holds the index. The flush must refuse before it
+/// commits: afterwards it could not bring the index in line with its commit.
+#[test]
+fn a_flush_refused_by_an_index_lock_leaves_the_index_and_the_base() {
+    a_refused_flush_leaves_the_index(|repo| {
+        fs::write(repo.join(".git/index.lock"), "").expect("index lock");
+    });
 }

@@ -47,8 +47,9 @@ The runtime never advances `main` beyond a failed combined-state gate.
 
 This is the response to failure #1. C1 provides a two-stage refusing control.
 Every merge runs a bounded, pre-stamp, **diff-scoped** combined-target compile
-gate under the trunk lock. It maps `git diff --name-only <pre-merge>..HEAD` to
-the changed crates, then checks those crates **and their reverse dependants**
+gate under the trunk lock. It maps
+`git diff --name-only --no-renames <pre-merge>..HEAD` to the changed crates,
+then checks those crates **and their reverse dependants**
 with `cargo check -p … --all-targets`; the reverse closure catches a changed
 signature in crate A that breaks a test target in caller B. A documentation-only
 merge does not run Cargo. Root workspace/dependency changes and `cosmon-core`

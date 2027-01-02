@@ -76,6 +76,8 @@ pub mod base_branch;
 pub mod done_authority;
 // The jailed-`sh` seam for repository-supplied hook commands.
 pub mod egress_delegate;
+// Every list of paths read from git, byte for byte.
+mod git_paths;
 // The census of everywhere `cs` can put text in a worker's composer
 // (COSMON #26 residual).
 //
