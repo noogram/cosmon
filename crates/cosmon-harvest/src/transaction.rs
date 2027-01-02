@@ -9992,11 +9992,10 @@ fn commit_molecule_artifacts(
         commit_args.push(coauthor_trailers.join("\n"));
     }
     commit_args.push("--".into());
-    for p in &pathspec_refs {
-        commit_args.push(p.to_string_lossy().into_owned());
-    }
+    // The names go as they are: a lossy conversion names a file git does not know.
     let commit = Command::new("git")
         .args(&commit_args)
+        .args(&pathspec_refs)
         .current_dir(repo_root)
         .output()?;
     if commit.status.success() {
