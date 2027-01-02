@@ -296,6 +296,20 @@ fn a_refused_landing_closes_once_the_base_drops_the_term() {
     mission.assert_closed(1);
 }
 
+/// The base's reflog proves whose merge it is. When that reflog is gone, only
+/// the journal says that this landing is still owed its gate and its hook.
+#[test]
+fn a_refused_landing_is_still_owed_when_the_reflog_is_gone() {
+    let galaxy = Galaxy::new("clean\n");
+    let mission = galaxy.mission(&[("docs/leak.md", &leak())]);
+    mission.assert_refused_for("docs/leak.md");
+    fs::remove_file(galaxy.repo.join(".git/logs/refs/heads/main")).unwrap();
+    mission.assert_refused_for("docs/leak.md");
+    galaxy.write("docs/leak.md", "clean\n");
+    galaxy.commit_all("operator: drop the term");
+    mission.assert_closed(1);
+}
+
 /// The second merge brings one clean file. The other file of the first merge
 /// is still there and no scan has passed on it.
 #[test]
