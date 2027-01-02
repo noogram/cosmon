@@ -2,7 +2,8 @@
 
 **Status:** Accepted (2026-10-20). Increment 1 (host-independent stop
 channel) implemented in `task-20261019-3b02`; increment 2 (`HerdrBackend`)
-not started.
+not started. Completed 2027-01-02: what `cs done` keeps after a refusal
+(amendment at the end).
 
 **Decider:** Noogram (operator decision of 2026-10-20).
 
@@ -243,3 +244,39 @@ that keeps the default `SIGTERM` disposition dies; a `SIGKILL`ed supervisor give
 same-name launches A and B under tmux, stopping A leaves B's process and
 receipt intact; a child that reads the terminal under a pseudo-terminal is
 not stopped by `SIGTTIN`.
+
+## Amendment — what `cs done` keeps after a refused stop (2027-01-02)
+
+Section 4 says that a refusal leaves the launch unresolved and that a later
+invocation short-circuits on its receipt. `cs done` warned and killed nothing,
+but then went on: it cleared `process`, and with it the launch identity the
+later invocation needs, purged the fleet entry, and removed the worktree and the
+branch of a worker that might still be writing. This amendment completes the
+decision; it changes none of it.
+
+- **Kept together.** Without a terminal receipt, `cs done` keeps the molecule's
+  `process` record, its fleet entry, its worktree and its branch. What does not
+  touch the worker still happens: the merge, `merged_at`, the archive entry, the
+  bookkeeping commit. The exit code stays 0, with a warning.
+- **The fleet entry stays too**, unlike after `cs purge`. `cs purge` is asked to
+  remove that entry. `cs done` is asked to close a molecule, and its worker may
+  still be running: dropping the entry would hide it from `cs ensemble`.
+- **The same rule on both paths.** `cs done --if-completed` on a molecule that is
+  already merged asks for the same stop and keeps the same things. The resident
+  sweep and the `pane-died` hook enter there.
+- **The output says** what was left in place and what to run next. Once the
+  worker has exited, `cs done <id>` finds the receipt and finishes the teardown.
+- **A supervisor that was killed** leaves no receipt, ever (section 6), so that
+  rerun is refused each time. The operator checks that no process of the worker
+  is left and runs `cs done <id> --no-kill`, which asks for no stop and tears
+  down. Cosmon does not decide this by itself.
+- **Sealed harvests.** Under `[harvest_authority] required = true` the grant
+  binds the options of the first run. A replay of a finalized harvest used to
+  return at once; it now finishes the teardown when the launch is still recorded
+  or the worktree is still there, and lands nothing again. `--no-kill` is refused
+  there as a changed option, so after a killed supervisor the worktree and the
+  branch are removed by hand.
+
+Tests: `crates/cosmon-cli/tests/done_record_integrity.rs`, and
+`finalized_retry_finishes_the_teardown_of_an_unresolved_launch` in
+`crates/cosmon-harvest/src/transaction.rs`.

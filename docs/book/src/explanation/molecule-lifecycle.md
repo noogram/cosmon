@@ -127,6 +127,13 @@ and inspects the feature branch against the base branch.
    `.worktrees/<id>`, and deletes `feat/<id>` once Git confirms the branch is
    reachable from the base. Guards preserve a branch whose committed work did
    not land.
+   One worker is not torn down this way: a supervised one
+   (`worker_exit_receipts = true`) that could not be stopped. It may still be
+   writing, so Cosmon keeps its session, its fleet entry, its worktree and its
+   branch, and says so in a warning. The merge and the archive entry stand. Once the worker has exited,
+   run `cs done <id>` again: it finds the exit receipt and finishes the teardown.
+   If the worker's supervisor was killed, no receipt will come. Check that no
+   process of the worker is left, then run `cs done <id> --no-kill`.
 4. Cosmon then makes a best-effort auto-commit of molecule artifacts when
    there are eligible changes. This evidence convenience does not substitute
    for the worker's code commit, and it does not turn a cross-galaxy empty

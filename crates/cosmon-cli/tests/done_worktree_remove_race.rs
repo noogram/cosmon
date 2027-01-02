@@ -223,6 +223,33 @@ impl Galaxy {
         }
     }
 
+    /// Replace the shim by a git with a translation. Its first removal fails on
+    /// the subtree [`Galaxy::lock_subtree`] locked, and the shim unlocks it
+    /// before it returns: what is left can be removed, and only a retry does it.
+    /// The shim alone decides the language: it asks the real git for English and
+    /// translates the message unless its caller asked for `LC_ALL=C`. So no
+    /// installed message catalogue changes the result.
+    fn translate_git(&self) {
+        let real_git = Command::new("which").arg("git").output().unwrap();
+        let real_git = String::from_utf8(real_git.stdout).unwrap();
+        fs::write(
+            self.root.join("bin/git"),
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n *'worktree remove'*)\n\
+                 LC_ALL=C '{git}' \"$@\" 2> '{err}'\n status=$?\n\
+                 chmod 755 '{locked}'\n\
+                 if [ \"$LC_ALL\" = C ]; then cat '{err}' >&2\n\
+                 else sed 's/failed to delete/echec de la suppression de/' '{err}' >&2; fi\n\
+                 exit $status;;\nesac\nexec '{git}' \"$@\"\n",
+                git = real_git.trim(),
+                err = self.root.join("git.err").display(),
+                locked = self.worktree.join("target/locked").display(),
+            ),
+        )
+        .unwrap();
+    }
+
     fn stop_writer(&mut self) {
         let _ = fs::write(self.root.join("stop"), "");
         if let Some(mut w) = self.writer.take() {
@@ -333,4 +360,40 @@ fn symlinked_target_is_unlinked_and_its_destination_survives() {
         "must survive",
         "the link target must be untouched.\n{text}"
     );
+}
+
+/// `cs done` in `locale`, with a git whose first removal leaves a directory
+/// that a retry can remove.
+fn assert_removal_is_retried(locale: &str) {
+    let g = Galaxy::new(None);
+    g.lock_subtree();
+    g.translate_git();
+    let out = g
+        .cs()
+        .env("LC_ALL", locale)
+        .args(["done", &g.id, "--no-auto-propel"])
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(out.status.success(), "cs done must succeed.\n{text}");
+    let said = fs::read_to_string(g.root.join("git.err")).unwrap();
+    assert!(said.contains("failed to delete"), "premise: {said}");
+    assert!(
+        !g.worktree.exists(),
+        "the removal must be retried under {locale}.\n{text}"
+    );
+    assert!(!text.contains("worktree remove failed"), "{text}");
+}
+
+/// The retry recognizes git's message, so git must be asked for it in English
+/// whatever language the operator reads.
+#[test]
+fn a_translated_git_does_not_prevent_the_retry() {
+    assert_removal_is_retried("fr_FR.UTF-8");
+}
+
+/// Control: the same removal without a translation.
+#[test]
+fn an_untranslated_git_is_retried() {
+    assert_removal_is_retried("C");
 }
