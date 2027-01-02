@@ -208,7 +208,7 @@ list them. Before it removes a worktree, `cs done` copies them to
 modes and links are kept; a link is copied as a link. The directory holds its
 own `.gitignore`, so the copies reach no commit, also in a galaxy that tracks
 its molecules. They are there to be read and deleted by hand: nothing in cosmon
-removes them.
+removes them. They may hold secrets, since a `.env` is copied like any other file.
 
 The report names the number of files, their size and the destination, and in one
 line what was not copied because it can be rebuilt:
